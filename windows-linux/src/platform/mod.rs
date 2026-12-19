@@ -255,6 +255,16 @@ pub struct StateOptions {
 pub trait Desktop {
     fn list_apps(&mut self) -> Result<String>;
     fn get_app_state(&mut self, app: &str, options: &StateOptions) -> Result<String>;
+    /// `get_app_state` listing only the elements whose name or value
+    /// contains `query` (ignoring case), found by the accessibility provider
+    /// instead of by reading the whole app. The outline has get_app_state's
+    /// shape, ready for the same text filter, and registers the ids it
+    /// prints. `None` when this backend cannot search that way (or not for
+    /// this app right now): the caller then reads the app whole and filters.
+    fn search_app_state(&mut self, app: &str, options: &StateOptions, query: &str) -> Option<Result<String>> {
+        let _ = (app, options, query);
+        None
+    }
     fn activate_app(&mut self, app: &str) -> Result<String>;
     /// Bring one specific window of `app` forward: `activate_app` with a
     /// `window_id` from get_app_state. Only Windows lists window ids.

@@ -126,6 +126,18 @@ pub fn offscreen_line(skipped: usize) -> String {
     format!("… {skipped} off-screen elements skipped; scroll, or pass offscreen=true to list them")
 }
 
+/// `offscreen_line` for a read whose provider already left most off-screen
+/// elements out, so only those the walk met itself were counted: the count
+/// is a lower bound, and some may have been left out even when it is 0.
+/// Only the Windows backend has such a provider filter.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn offscreen_line_at_least(skipped: usize) -> String {
+    if skipped == 0 {
+        return "… off-screen elements, if any, were skipped; scroll, or pass offscreen=true to list them".to_string();
+    }
+    format!("… at least {skipped} off-screen elements skipped; scroll, or pass offscreen=true to list them")
+}
+
 /// Header line when a modal dialog scoped the outline to its own controls.
 pub const DIALOG_NOTE: &str = "note: a dialog is open — only its controls are listed; dismiss it (for example with Escape) to reach the window behind";
 

@@ -36,7 +36,7 @@ pub struct Timing {
 }
 
 pub const TIMING: Timing = Timing {
-    reaction: Duration::from_millis(600),
+    reaction: Duration::from_millis(300),
     quiet: Duration::from_millis(150),
     timeout: Duration::from_secs(2),
     poll: Duration::from_millis(20),
@@ -228,6 +228,111 @@ pub fn settle(watch: Option<Watch>) -> Option<Settled> {
     ))
 }
 
+/// How `wait_for` paces its reads between event bursts.
+#[derive(Clone, Copy, Debug)]
+pub struct ChangeTiming {
+    /// After the app raised events, read once they held still this long.
+    pub quiet: Duration,
+    /// Or once the first of them is this old, for an app that never goes
+    /// quiet (a spinner while content loads).
+    pub most_debounce: Duration,
+    /// Read again after this long even when nothing was raised: not every
+    /// change raises an event.
+    pub safety: Duration,
+    /// Never read sooner than this after the last read began, nor sooner
+    /// than the last read took.
+    pub min_gap: Duration,
+    pub poll: Duration,
+}
+
+pub const CHANGE_TIMING: ChangeTiming = ChangeTiming {
+    quiet: Duration::from_millis(50),
+    most_debounce: Duration::from_millis(300),
+    safety: Duration::from_secs(1),
+    min_gap: Duration::from_millis(100),
+    poll: Duration::from_millis(10),
+};
+
+/// Wait until it is worth reading the app again: its event count moved away
+/// from `since` (the count when the last read began) and then held still, or
+/// the safety interval passed, but never before the minimum gap after a read
+/// that took `last_read`. Ends early at `limit` or when `stopped`. Returns
+/// how long it waited.
+pub fn wait_for_change(
+    probe: &mut dyn FnMut() -> u64,
+    since: u64,
+    last_read: Duration,
+    limit: Duration,
+    timing: &ChangeTiming,
+    clock: &mut dyn Clock,
+    stopped: &dyn Fn() -> bool,
+) -> Duration {
+    let started = clock.elapsed();
+    let gap = timing.min_gap.max(last_read);
+    let mut previous = since;
+    let mut first_change: Option<Duration> = None;
+    let mut last_change = started;
+    loop {
+        let now = clock.elapsed();
+        let elapsed = now.saturating_sub(started);
+        let current = probe();
+        if current != previous {
+            previous = current;
+            last_change = now;
+            first_change.get_or_insert(now);
+        }
+        if elapsed >= limit || stopped() {
+            return elapsed;
+        }
+        if elapsed >= gap {
+            if let Some(first) = first_change
+                && (now.saturating_sub(last_change) >= timing.quiet
+                    || now.saturating_sub(first) >= timing.most_debounce)
+            {
+                return elapsed;
+            }
+            if elapsed >= timing.safety {
+                return elapsed;
+            }
+        }
+        clock.sleep(timing.poll.min(limit.saturating_sub(elapsed)).max(Duration::from_millis(1)));
+    }
+}
+
+/// How many events the hooked app has raised since this process started
+/// hooking; it only ever grows. Always 0 where there is no event source.
+pub fn generation() -> u64 {
+    #[cfg(windows)]
+    {
+        winevents::generation()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Hook `pid`'s events, so `generation` follows it. False when there is no
+/// event source (anything but Windows, or the hook could not be installed):
+/// the caller then polls on a timer.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn hooked(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        winevents::hook(pid).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// `wait_for_change` on the real clock and the hooked app's event count.
+pub fn wait_for_change_now(since: u64, last_read: Duration, limit: Duration, stopped: &dyn Fn() -> bool) -> Duration {
+    let mut probe = generation;
+    wait_for_change(&mut probe, since, last_read, limit, &CHANGE_TIMING, &mut RealClock(Instant::now()), stopped)
+}
+
 #[cfg(windows)]
 mod winevents {
     //! One background thread owns a WinEvent hook and the message loop that
@@ -236,7 +341,7 @@ mod winevents {
 
     use std::collections::VecDeque;
     use std::hash::{Hash, Hasher};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -245,8 +350,10 @@ mod winevents {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_MAX, EVENT_MIN, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
-        PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+        DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_END, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_END,
+        EVENT_SYSTEM_SOUND, EVENT_UIA_EVENTID_END, EVENT_UIA_EVENTID_START, EVENT_UIA_PROPID_END,
+        EVENT_UIA_PROPID_START, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
     };
 
     use super::Event;
@@ -263,6 +370,26 @@ mod winevents {
     static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
     /// The hooked process, or 0.
     static HOOKED: AtomicU32 = AtomicU32::new(0);
+    /// Every event ever counted, so a waiter can tell that something happened
+    /// without scanning `EVENTS`.
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    /// The event ranges hooked: system events (foreground, menus, dialogs),
+    /// object events except EVENT_OBJECT_LOCATIONCHANGE, and the UIA event and
+    /// property ranges native UIA providers raise. A location change fires for
+    /// every caret blink and every pixel a window or cursor moves; it says
+    /// nothing a read would show, and only kept waits from going quiet.
+    const RANGES: [(u32, u32); 5] = [
+        (EVENT_SYSTEM_SOUND, EVENT_SYSTEM_END),
+        (EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE - 1),
+        (EVENT_OBJECT_LOCATIONCHANGE + 1, EVENT_OBJECT_END),
+        (EVENT_UIA_EVENTID_START, EVENT_UIA_EVENTID_END),
+        (EVENT_UIA_PROPID_START, EVENT_UIA_PROPID_END),
+    ];
+
+    pub fn generation() -> u64 {
+        GENERATION.load(Ordering::SeqCst)
+    }
 
     struct HookThread {
         thread_id: u32,
@@ -292,6 +419,7 @@ mod winevents {
     ) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (event, hwnd.0 as usize, object, child).hash(&mut hasher);
+        GENERATION.fetch_add(1, Ordering::SeqCst);
         let at = Instant::now();
         let mut events = events();
         while events
@@ -312,26 +440,38 @@ mod winevents {
             if ready.send(GetCurrentThreadId()).is_err() {
                 return;
             }
-            let mut hook: Option<HWINEVENTHOOK> = None;
+            let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
                 if message.hwnd.0.is_null() && message.message == WM_WATCH {
-                    if let Some(old) = hook.take() {
+                    for old in hooks.drain(..) {
                         let _ = UnhookWinEvent(old);
                     }
                     events().clear();
                     let pid = message.wParam.0 as u32;
-                    let handle = SetWinEventHook(
-                        EVENT_MIN,
-                        EVENT_MAX,
-                        None,
-                        Some(on_event),
-                        pid,
-                        0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                    );
-                    hook = (!handle.is_invalid()).then_some(handle);
-                    HOOKED.store(if hook.is_some() { pid } else { 0 }, Ordering::SeqCst);
-                    let _ = replies.send(hook.is_some());
+                    for (min, max) in RANGES {
+                        let handle = SetWinEventHook(
+                            min,
+                            max,
+                            None,
+                            Some(on_event),
+                            pid,
+                            0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        );
+                        if !handle.is_invalid() {
+                            hooks.push(handle);
+                        }
+                    }
+                    // The object range is the one that matters; without it
+                    // the count would say nothing about the app.
+                    let hooked = hooks.len() == RANGES.len();
+                    if !hooked {
+                        for old in hooks.drain(..) {
+                            let _ = UnhookWinEvent(old);
+                        }
+                    }
+                    HOOKED.store(if hooked { pid } else { 0 }, Ordering::SeqCst);
+                    let _ = replies.send(hooked);
                     continue;
                 }
                 // Out-of-context WinEvents arrive through this dispatch.
@@ -422,7 +562,7 @@ mod tests {
     fn nothing_happening_ends_after_the_reaction_window() {
         let settled = run(|_| 0);
         assert!(!settled.reacted && !settled.timed_out);
-        assert_eq!(settled.elapsed, Duration::from_millis(600));
+        assert_eq!(settled.elapsed, Duration::from_millis(300));
     }
 
     #[test]
@@ -444,9 +584,66 @@ mod tests {
 
     #[test]
     fn a_late_reaction_inside_the_window_still_counts() {
-        let settled = run(|ms| if ms >= 500 { 1 } else { 0 });
+        let settled = run(|ms| if ms >= 250 { 1 } else { 0 });
         assert!(settled.reacted);
-        assert_eq!(settled.elapsed, Duration::from_millis(660));
+        assert_eq!(settled.elapsed, Duration::from_millis(260 + 160));
+    }
+
+    /// `wait_for_change` with a count that follows `at(ms)` on a fake clock.
+    fn change(at: impl Fn(u64) -> u64, since: u64, last_read: u64, limit: u64) -> Duration {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        struct Shared(std::rc::Rc<std::cell::Cell<Duration>>);
+        impl Clock for Shared {
+            fn elapsed(&mut self) -> Duration {
+                self.0.get()
+            }
+            fn sleep(&mut self, duration: Duration) {
+                self.0.set(self.0.get() + duration);
+            }
+        }
+        let reader = clock.clone();
+        let mut probe = move || at(reader.get().as_millis() as u64);
+        super::wait_for_change(
+            &mut probe,
+            since,
+            Duration::from_millis(last_read),
+            Duration::from_millis(limit),
+            &super::CHANGE_TIMING,
+            &mut Shared(clock),
+            &|| false,
+        )
+    }
+
+    #[test]
+    fn with_no_events_the_next_read_waits_for_the_safety_interval() {
+        assert_eq!(change(|_| 7, 7, 40, 5000), Duration::from_secs(1));
+        assert_eq!(change(|_| 7, 7, 40, 300), Duration::from_millis(300), "the deadline comes first");
+    }
+
+    #[test]
+    fn a_burst_is_read_once_it_is_quiet_but_not_before_the_minimum_gap() {
+        // One burst at 20-40 ms: quiet by 90 ms, but the gap is 100 ms.
+        let burst = |ms: u64| match ms {
+            0..20 => 0,
+            20..40 => 3,
+            _ => 5,
+        };
+        assert_eq!(change(burst, 0, 30, 5000), Duration::from_millis(100));
+        // The gap is the last read's length when that is longer.
+        assert_eq!(change(burst, 0, 400, 5000), Duration::from_millis(400));
+        // A burst at 300-340 ms is read at 390 ms.
+        assert_eq!(change(|ms| if ms < 300 { 0 } else if ms < 340 { 1 } else { 2 }, 0, 30, 5000), Duration::from_millis(390));
+    }
+
+    #[test]
+    fn events_raised_during_the_last_read_count() {
+        assert_eq!(change(|_| 9, 4, 30, 5000), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn an_app_that_never_goes_quiet_is_read_at_the_debounce_cap() {
+        // The count first moves at 10 ms, so the cap ends the wait at 310 ms.
+        assert_eq!(change(|ms| ms / 10, 0, 30, 5000), Duration::from_millis(310));
     }
 
     #[test]

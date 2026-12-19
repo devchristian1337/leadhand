@@ -204,16 +204,7 @@ impl Context {
         let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
             .ok()
             .and_then(|desk| object_name(HANDLE(desk.0)));
-        let input_desktop = match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
-            Ok(desk) => {
-                let name = object_name(HANDLE(desk.0));
-                unsafe {
-                    let _ = CloseDesktop(desk);
-                }
-                name.ok_or_else(|| "its name could not be read".to_string())
-            }
-            Err(error) => Err(error.message()),
-        };
+        let input_desktop = Self::input_desktop();
 
         Self {
             user: our_user.as_deref().and_then(|block| account_name(user_sid(block))),
@@ -228,6 +219,31 @@ impl Context {
             desktop,
             input_desktop,
         }
+    }
+
+    /// The desktop receiving input now, or why it could not be opened. This
+    /// is the part of a probe that changes while the process runs: the screen
+    /// locks, or a UAC prompt takes the secure desktop.
+    fn input_desktop() -> std::result::Result<String, String> {
+        match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+            Ok(desk) => {
+                let name = object_name(HANDLE(desk.0));
+                unsafe {
+                    let _ = CloseDesktop(desk);
+                }
+                name.ok_or_else(|| "its name could not be read".to_string())
+            }
+            Err(error) => Err(error.message()),
+        }
+    }
+
+    /// A probe whose token, account, session and package parts are read once
+    /// per process (they cannot change under a running process), with the
+    /// input desktop read afresh on every call.
+    pub fn probe_cached() -> Self {
+        static FIXED: std::sync::OnceLock<Context> = std::sync::OnceLock::new();
+        let fixed = FIXED.get_or_init(Self::probe);
+        Self { input_desktop: Self::input_desktop(), ..fixed.clone() }
     }
 
     fn user_label(&self) -> String {
@@ -366,10 +382,11 @@ fn context_words(integrity: Option<u32>, restricted: bool, app_container: bool) 
 }
 
 /// One sentence for a tool result that came back empty or black, when this
-/// process's token or desktop explains it. Probed afresh each time: the input
-/// desktop changes when the screen locks or a UAC prompt opens.
+/// process's token or desktop explains it. The token-derived part is read
+/// once; the input desktop is probed afresh each time, since it changes when
+/// the screen locks or a UAC prompt opens.
 pub fn desktop_warning() -> Option<String> {
-    let problems = Context::probe().desktop_problems();
+    let problems = Context::probe_cached().desktop_problems();
     (!problems.is_empty()).then(|| {
         format!(
             "this server process may not have access to the interactive desktop: it {}. Results read from \

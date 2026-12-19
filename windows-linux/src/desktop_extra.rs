@@ -680,20 +680,39 @@ pub fn matching_lines(listing: &str) -> Vec<&str> {
 /// Poll `probe` (a filtered read returning its listing) every `interval` until
 /// the condition holds or `timeout` passes. Checks once even at 0 ms. `stopped`
 /// ends the wait early (the user pressed Escape twice). Returns the elapsed
-/// time and the last listing, or an error to show the model.
+/// time and the last listing, or an error to show the model. wait_for paces
+/// its polls itself through `poll_until_with`.
+#[cfg(test)]
 pub fn poll_until(
     state: WaitState,
     timeout: Duration,
     interval: Duration,
+    probe: impl FnMut() -> Result<String>,
+    stopped: impl Fn() -> bool,
+) -> std::result::Result<(Duration, String), PollEnd> {
+    poll_until_with(state, timeout, probe, stopped, |_, left| {
+        std::thread::sleep(interval.min(left).max(Duration::from_millis(1)));
+    })
+}
+
+/// `poll_until`, with `pause` deciding when to probe again. It gets how long
+/// the last probe took and how long is left before the timeout, and returns
+/// when the next probe should run (at the latest once that time is up).
+pub fn poll_until_with(
+    state: WaitState,
+    timeout: Duration,
     mut probe: impl FnMut() -> Result<String>,
     stopped: impl Fn() -> bool,
+    mut pause: impl FnMut(Duration, Duration),
 ) -> std::result::Result<(Duration, String), PollEnd> {
     let started = Instant::now();
     loop {
         if stopped() {
             return Err(PollEnd::Stopped);
         }
+        let probing = Instant::now();
         let listing = probe().map_err(PollEnd::Failed)?;
+        let took = probing.elapsed();
         let count = match_count(&listing).unwrap_or(0);
         let done = match state {
             WaitState::Appear => count > 0,
@@ -706,7 +725,7 @@ pub fn poll_until(
         if elapsed >= timeout {
             return Err(PollEnd::TimedOut(elapsed, listing));
         }
-        std::thread::sleep(interval.min(timeout.saturating_sub(elapsed)).max(Duration::from_millis(1)));
+        pause(took, timeout.saturating_sub(elapsed));
     }
 }
 

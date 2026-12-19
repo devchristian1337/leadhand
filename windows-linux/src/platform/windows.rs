@@ -61,6 +61,11 @@ use crate::keys::{self, Key, Named};
 /// One wheel notch, as Windows defines it.
 const WHEEL_DELTA: i32 = 120;
 
+/// How long one UI Automation call may wait on an app that does not answer.
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = 3000;
+/// How long UI Automation may wait to connect to an app's provider.
+const UIA_CONNECTION_TIMEOUT_MS: u32 = 1000;
+
 /// What an id from the latest `get_app_state` stands for.
 enum Entry {
     /// An accessibility element, with what it was when listed and the
@@ -112,6 +117,24 @@ struct Batch {
     /// for a File Explorer window. What is off screen is still left out by
     /// the walk, by the same rules; it is just already fetched.
     tree: UICacheRequest,
+    /// `tree` without what UIA reports off screen, left out by the provider
+    /// so it is never fetched: a long page or list costs its visible part.
+    /// Menus, tooltips, windows and dialogs stay in even when they report
+    /// off screen, as the walk never skips them. Used when the walk would
+    /// prune off-screen elements anyway; the walk's own check still runs
+    /// on what comes back. `None` if the condition could not be built.
+    visible_tree: Option<UICacheRequest>,
+    /// What `check_hit` reads of the element under a point and of each
+    /// parent it steps through, cached so each step is one call.
+    hit: Option<HitRequests>,
+}
+
+struct HitRequests {
+    /// The element under the point: identity, bounds, and what to call it
+    /// in a refusal.
+    at_point: UICacheRequest,
+    /// A parent on the way up: identity and bounds only.
+    step: UICacheRequest,
 }
 
 /// The properties `Node::cached` reads.
@@ -147,15 +170,29 @@ impl WindowsDesktop {
     /// about a fifth faster: a File Explorer window's 264 elements in 98 ms
     /// instead of 122 ms, and that one request is nearly all of get_app_state.
     /// Its defaults match the old client's (focus is still set before a
-    /// pattern call; same connection and transaction timeouts), so acting is
-    /// unchanged. The crate's client stays as the fallback.
+    /// pattern call), so acting is unchanged. The crate's client stays as the
+    /// fallback.
+    ///
+    /// The newer client also takes shorter timeouts (`IUIAutomation2`): a
+    /// hung app answers a call in at most 3 s instead of UIA's default 20 s,
+    /// and one that never connects gives up after 1 s instead of 2 s. A whole
+    /// tree request that runs out of time falls back to smaller requests.
     fn automation() -> uiautomation::Result<UIAutomation> {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation};
+        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+        use windows::core::Interface;
         // Initialises COM for this thread (multithreaded) as before.
         let fallback = UIAutomation::new()?;
         let newer: windows::core::Result<IUIAutomation> =
             unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) };
+        if let Ok(newer) = &newer
+            && let Ok(timeouts) = newer.cast::<IUIAutomation2>()
+        {
+            unsafe {
+                let _ = timeouts.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+                let _ = timeouts.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS);
+            }
+        }
         Ok(newer.map(UIAutomation::from).unwrap_or(fallback))
     }
 
@@ -176,6 +213,49 @@ impl WindowsDesktop {
         Some(request)
     }
 
+    /// `tree_request` filtered to the control view minus what reports off
+    /// screen (see `Batch::visible_tree`).
+    fn visible_tree_request(automation: &UIAutomation) -> Option<UICacheRequest> {
+        let request = Self::tree_request(automation)?;
+        let control_type = |id: i32| automation.create_property_condition(UIProperty::ControlType, Variant::from(id), None);
+        let on_screen = automation.create_property_condition(UIProperty::IsOffscreen, Variant::from(false), None).ok()?;
+        // Menu, ToolTip and Window, as `Node::floats` lists them.
+        let floats = automation.create_or_condition(
+            automation.create_or_condition(control_type(50009).ok()?, control_type(50022).ok()?).ok()?,
+            control_type(50032).ok()?,
+        ).ok()?;
+        let mut kept = automation.create_or_condition(on_screen, floats).ok()?;
+        // IsDialog needs Windows 10 1809; without it, dialogs that are not
+        // windows go the way of any other element.
+        if let Ok(dialog) = automation.create_property_condition(UIProperty::IsDialog, Variant::from(true), None) {
+            kept = automation.create_or_condition(kept, dialog).ok()?;
+        }
+        let filter = automation.create_and_condition(automation.get_control_view_condition().ok()?, kept).ok()?;
+        request.set_tree_filter(filter).ok()?;
+        Some(request)
+    }
+
+    fn hit_requests(automation: &UIAutomation) -> Option<HitRequests> {
+        let request = |properties: &[UIProperty]| -> Option<UICacheRequest> {
+            let request = automation.create_cache_request().ok()?;
+            // The raw view, as the walker that steps through it.
+            request.set_tree_filter(automation.create_true_condition().ok()?).ok()?;
+            for property in properties {
+                request.add_property(*property).ok()?;
+            }
+            Some(request)
+        };
+        Some(HitRequests {
+            at_point: request(&[
+                UIProperty::RuntimeId,
+                UIProperty::BoundingRectangle,
+                UIProperty::Name,
+                UIProperty::LocalizedControlType,
+            ])?,
+            step: request(&[UIProperty::RuntimeId, UIProperty::BoundingRectangle])?,
+        })
+    }
+
     fn batch_request(automation: &UIAutomation) -> Option<Batch> {
         let request = Self::property_request(automation)?;
         // Rows as `Node::is_row` defines them: ListItem, TreeItem, DataItem.
@@ -190,6 +270,8 @@ impl WindowsDesktop {
         Some(Batch {
             request,
             tree: Self::tree_request(automation)?,
+            visible_tree: Self::visible_tree_request(automation),
+            hit: Self::hit_requests(automation),
             all: automation.create_true_condition().ok()?,
             without_hidden_rows,
             hidden_rows,
@@ -247,8 +329,7 @@ impl WindowsDesktop {
                     if !scrolled {
                         return Err(error);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    (x, y) = Self::center(element)?;
+                    (x, y) = Self::await_scrolled(id, *window, element, (x, y))?;
                     Self::check_on_screen(id, *window, x, y)?;
                     self.check_hit(id, element, x, y)?;
                 }
@@ -259,13 +340,110 @@ impl WindowsDesktop {
         Ok((x, y))
     }
 
+    /// After ScrollIntoView: the element's centre once it is on screen and
+    /// has held still for one 20 ms step, or wherever it is after 300 ms.
+    /// Scrolling is animated in many apps, and a fixed pause was either
+    /// longer than needed or too short.
+    fn await_scrolled(id: u32, window: HWND, element: &UIElement, before: (f64, f64)) -> Result<(f64, f64)> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(20);
+        const MOST: std::time::Duration = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let mut last = before;
+        loop {
+            std::thread::sleep(STEP);
+            let now = Self::center(element)?;
+            let still = (now.0 - last.0).abs() < 0.5 && (now.1 - last.1).abs() < 0.5;
+            if (still && Self::check_on_screen(id, window, now.0, now.1).is_ok()) || started.elapsed() >= MOST {
+                return Ok(now);
+            }
+            last = now;
+        }
+    }
+
     /// What a press at the point would land on, from UI Automation's own hit
     /// test. An element's bounds say where it would be; inside a scrolled
     /// page or list that point can belong to a sticky header, a dialog or
     /// another checkbox, and clicking it there acts on that instead. Accepts
     /// the element, anything inside it, or a small wrapper around it; refuses
     /// anything else. A hit test that does not answer changes nothing.
+    ///
+    /// Identity is the runtime id, and the element under the point and each
+    /// parent are fetched with it (and their bounds) in one cached call per
+    /// step, so a typical check costs a handful of calls instead of up to
+    /// about seventy. Going up from the hit stops once a parent no longer
+    /// covers the point (the element, whose centre it is, would), and after
+    /// 25 steps. Without the cached requests or runtime ids it falls back to
+    /// `check_hit_live`.
     fn check_hit(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
+        let Some(requests) = self.batch.as_ref().and_then(|batch| batch.hit.as_ref()) else {
+            return self.check_hit_live(id, element, x, y);
+        };
+        let Ok(target) = element.get_runtime_id() else {
+            return self.check_hit_live(id, element, x, y);
+        };
+        let point = UIPoint::new(x.round() as i32, y.round() as i32);
+        let Ok(hit) = self.automation.element_from_point_build_cache(point, &requests.at_point) else {
+            return Ok(());
+        };
+        let Some(hit_id) = cached_runtime_id(&hit) else {
+            return self.check_hit_live(id, element, x, y);
+        };
+        if hit_id == target {
+            return Ok(());
+        }
+        let Ok(walker) = self.automation.get_raw_view_walker() else {
+            return Ok(());
+        };
+        let covers = |node: &UIElement| {
+            bounds_of(node.get_cached_bounding_rectangle())
+                .filter(Bounds::has_area)
+                .is_none_or(|bounds| bounds.contains(x, y))
+        };
+        // The element itself, or something inside it.
+        let mut at = hit.clone();
+        for _ in 0..25 {
+            let Ok(parent) = walker.get_parent_build_cache(&at, &requests.step) else { break };
+            if cached_runtime_id(&parent).as_ref() == Some(&target) {
+                return Ok(());
+            }
+            if !covers(&parent) {
+                break;
+            }
+            at = parent;
+        }
+        // A small wrapper around the element.
+        let area = |bounds: Option<Bounds>| bounds.map_or(f64::MAX, |bounds| bounds.width * bounds.height);
+        let mut at = element.clone();
+        for _ in 0..8 {
+            let Ok(parent) = walker.get_parent_build_cache(&at, &requests.step) else { break };
+            if cached_runtime_id(&parent).as_ref() == Some(&hit_id) {
+                let own = area(bounds_of(element.get_bounding_rectangle()));
+                if area(bounds_of(hit.get_cached_bounding_rectangle())) <= own.max(48.0 * 48.0) * 4.0 {
+                    return Ok(());
+                }
+                break;
+            }
+            at = parent;
+        }
+        let kind = hit.get_cached_localized_control_type().unwrap_or_default();
+        let name = hit.get_cached_name().unwrap_or_default();
+        Err(Self::covered_error(id, x, y, kind, name))
+    }
+
+    fn covered_error(id: u32, x: f64, y: f64, kind: String, name: String) -> DesktopError {
+        let what = match (kind.is_empty(), name.trim().is_empty()) {
+            (_, false) => format!("{} \"{}\"", if kind.is_empty() { "an element" } else { kind.as_str() }, name.trim().chars().take(50).collect::<String>()),
+            (false, true) => kind,
+            (true, true) => "another element".to_string(),
+        };
+        DesktopError::new(format!(
+            "not clicked: e{id} is covered at ({x:.0}, {y:.0}) by {what}, or is scrolled out of view, so nothing was \
+             pressed. Scroll it into view or close what is in front, then call get_app_state again"
+        ))
+    }
+
+    /// `check_hit` through live calls, one per property per step.
+    fn check_hit_live(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
         let Ok(hit) = self.automation.element_from_point(UIPoint::new(x.round() as i32, y.round() as i32)) else {
             return Ok(());
         };
@@ -299,15 +477,7 @@ impl WindowsDesktop {
         }
         let kind = hit.get_localized_control_type().unwrap_or_default();
         let name = hit.get_name().unwrap_or_default();
-        let what = match (kind.is_empty(), name.trim().is_empty()) {
-            (_, false) => format!("{} \"{}\"", if kind.is_empty() { "an element" } else { kind.as_str() }, name.trim().chars().take(50).collect::<String>()),
-            (false, true) => kind,
-            (true, true) => "another element".to_string(),
-        };
-        Err(DesktopError::new(format!(
-            "not clicked: e{id} is covered at ({x:.0}, {y:.0}) by {what}, or is scrolled out of view, so nothing was \
-             pressed. Scroll it into view or close what is in front, then call get_app_state again"
-        )))
+        Err(Self::covered_error(id, x, y, kind, name))
     }
 
     /// A control can be listed with bounds far outside its window: an input
@@ -404,17 +574,7 @@ impl WindowsDesktop {
         if ex_style & WS_EX_TRANSPARENT.0 != 0 && ex_style & WS_EX_LAYERED.0 != 0 {
             return true;
         }
-        let mut cloaked = 0u32;
-        unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        }
-        .is_ok()
-            && cloaked != 0
+        Self::is_cloaked(hwnd)
     }
 
     /// The next visible top-level window below `hwnd` in z-order whose frame
@@ -473,9 +633,10 @@ impl WindowsDesktop {
     /// the click on checkboxes, list rows and tabs.
     fn press_through_patterns(id: u32, element: &UIElement, minimized: bool) -> Option<String> {
         if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
-            // Wait for the agent pointer to land before invoking, matching Mac.
+            // Show the agent pointer heading there, without waiting for it to
+            // land: Invoke needs no pointer, so its flight is only a visual.
             if !minimized && let Ok((x, y)) = Self::center(element) {
-                AgentCursor::shared().press(x, y);
+                AgentCursor::shared().glide(x, y);
             }
             if invoke.invoke().is_ok() {
                 return Some(format!("pressed e{id}"));
@@ -508,8 +669,67 @@ impl WindowsDesktop {
         !super::secure_field_input_allowed() && element.is_password().unwrap_or(false)
     }
 
-    /// Top-level visible windows belonging to `pid`.
+    /// Whether DWM keeps the window off screen: on another virtual desktop,
+    /// or a suspended or not yet shown UWP frame. It is visible to Win32 but
+    /// shows nothing and takes no input.
+    fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+    }
+
+    /// Top-level visible windows belonging to `pid`, leaving out cloaked and
+    /// zero-sized ones, which show nothing to read or click. The window the
+    /// user is in comes first when it is one of them, otherwise the largest
+    /// one that is not minimized; the rest keep their z-order.
     fn top_level_windows(pid: u32) -> Vec<HWND> {
+        let mut found = Self::enum_windows_of(pid);
+        found.retain(|window| {
+            let mut rect = RECT::default();
+            let sized = unsafe { GetWindowRect(*window, &mut rect) }.is_ok()
+                && rect.right > rect.left
+                && rect.bottom > rect.top;
+            sized && !Self::is_cloaked(*window)
+        });
+        let foreground = unsafe { GetForegroundWindow() };
+        let area = |window: HWND| {
+            if unsafe { IsIconic(window) }.as_bool() {
+                return 0i64;
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+                return 0;
+            }
+            i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top)
+        };
+        let first = found.iter().position(|window| window.0 == foreground.0).or_else(|| {
+            // The first of equally large windows keeps its place.
+            let mut best: Option<(usize, i64)> = None;
+            for (index, window) in found.iter().enumerate() {
+                let size = area(*window);
+                if size > 0 && best.is_none_or(|(_, most)| size > most) {
+                    best = Some((index, size));
+                }
+            }
+            best.map(|(index, _)| index)
+        });
+        if let Some(index) = first {
+            let window = found.remove(index);
+            found.insert(0, window);
+        }
+        found
+    }
+
+    /// Top-level visible windows belonging to `pid`, in z-order.
+    fn enum_windows_of(pid: u32) -> Vec<HWND> {
         struct Search {
             pid: u32,
             found: Vec<HWND>,
@@ -1184,9 +1404,38 @@ impl WindowsDesktop {
         (nodes, 0)
     }
 
+    /// The whole-tree request a walk uses: without the off-screen part when
+    /// it will `prune` that anyway. The flag says the off-screen part was
+    /// left out.
+    fn tree_for(&self, prune: bool) -> Option<(&UICacheRequest, bool)> {
+        let batch = self.batch.as_ref()?;
+        match &batch.visible_tree {
+            Some(visible) if prune => Some((visible, true)),
+            _ => Some((&batch.tree, false)),
+        }
+    }
+
     /// A top-level window as the root of a walk, with its whole tree when
-    /// the provider can hand it over in one go.
-    fn window_node(&self, window: HWND) -> Option<Node> {
+    /// the provider can hand it over in one go; without its off-screen part
+    /// when the walk will `prune` it. The flag says that part was left out.
+    fn window_node(&self, window: HWND, prune: bool) -> Option<(Node, bool)> {
+        let handle = Handle::from(window.0 as isize);
+        if let Some((tree, filtered)) = self.tree_for(prune)
+            && filtered
+            && let Ok(element) = self.automation.element_from_handle_build_cache(handle, tree)
+        {
+            // A window that reports itself off screen as a whole (some
+            // providers do while it is partly outside the display) would
+            // come back empty; read it whole instead.
+            if element.get_cached_children().is_ok_and(|children| !children.is_empty()) {
+                return Some((Node::in_tree(element), true));
+            }
+        }
+        self.whole_window_node(window).map(|node| (node, false))
+    }
+
+    /// `window_node` with nothing left out.
+    fn whole_window_node(&self, window: HWND) -> Option<Node> {
         let handle = Handle::from(window.0 as isize);
         if let Some(batch) = &self.batch {
             if let Ok(element) = self.automation.element_from_handle_build_cache(handle, &batch.tree) {
@@ -1345,17 +1594,34 @@ impl WindowsDesktop {
             .collect()
     }
 
-    /// Whether a dialog found during the walk still blocks its window when
-    /// read again live: it still exists, is still a modal dialog, and is on
-    /// screen inside the window. UIA trees (Chrome's above all, right after a
-    /// tab switch) can hand back a dialog that is already gone or hidden; that
-    /// one must not scope the read to nothing (#44).
-    fn dialog_still_blocks(window: HWND, dialog: &UIElement) -> bool {
-        let live = Node::live(dialog.clone());
-        if !live.dialog || live.offscreen {
+    /// A dialog found during the walk, read again with its whole tree, when
+    /// it still blocks its window: it still exists, is still a modal dialog,
+    /// and is on screen inside the window. UIA trees (Chrome's above all,
+    /// right after a tab switch) can hand back a dialog that is already gone
+    /// or hidden; that one must not scope the read to nothing (#44). One
+    /// cached request both checks it and fetches what the second pass walks.
+    fn refresh_dialog(&self, window: HWND, dialog: &UIElement, prune: bool) -> Option<Node> {
+        let cached = || {
+            let batch = self.batch.as_ref()?;
+            let (tree, filtered) = self.tree_for(prune)?;
+            if let Ok(element) = dialog.build_updated_cache(tree) {
+                return Some(Node::in_tree(element));
+            }
+            if filtered && let Ok(element) = dialog.build_updated_cache(&batch.tree) {
+                return Some(Node::in_tree(element));
+            }
+            dialog.build_updated_cache(&batch.request).ok().map(Node::cached)
+        };
+        let fresh = cached().unwrap_or_else(|| Node::live(dialog.clone()));
+        Self::dialog_still_blocks(window, &fresh).then_some(fresh)
+    }
+
+    /// Whether a freshly read dialog blocks its window (see `refresh_dialog`).
+    fn dialog_still_blocks(window: HWND, dialog: &Node) -> bool {
+        if !dialog.dialog || dialog.offscreen {
             return false;
         }
-        let Some(bounds) = live.bounds.filter(Bounds::has_area) else {
+        let Some(bounds) = dialog.bounds.filter(Bounds::has_area) else {
             return false;
         };
         let mut rect = RECT::default();
@@ -1371,6 +1637,135 @@ impl WindowsDesktop {
         bounds.overlaps(&frame)
     }
 
+    /// The condition `search_windows` hands the provider: a control-view
+    /// element whose name or value contains `query`, ignoring case.
+    fn search_condition(&self, query: &str) -> Option<UICondition> {
+        let automation = &self.automation;
+        let flags = Some(uiautomation::types::PropertyConditionFlags::All);
+        let name = automation.create_property_condition(UIProperty::Name, Variant::from(query), flags).ok()?;
+        let value = automation.create_property_condition(UIProperty::ValueValue, Variant::from(query), flags).ok()?;
+        let either = automation.create_or_condition(name, value).ok()?;
+        automation.create_and_condition(automation.get_control_view_condition().ok()?, either).ok()
+    }
+
+    /// Modal dialogs inside a window, found by the provider, that still block
+    /// it (`dialog_still_blocks`), as the walk's first pass would find them.
+    fn search_dialogs(&self, root: &UIElement, window: HWND, batch: &Batch) -> Option<Vec<Node>> {
+        let automation = &self.automation;
+        let modal_window = automation.create_and_condition(
+            automation.create_property_condition(UIProperty::ControlType, Variant::from(50032), None).ok()?,
+            automation.create_property_condition(UIProperty::WindowIsModal, Variant::from(true), None).ok()?,
+        ).ok()?;
+        let candidates = match automation.create_property_condition(UIProperty::IsDialog, Variant::from(true), None) {
+            Ok(dialog) => automation.create_or_condition(modal_window, dialog).ok()?,
+            Err(_) => modal_window,
+        };
+        let found = root.find_all_build_cache(TreeScope::Descendants, &candidates, &batch.request).ok()?;
+        Some(
+            found
+                .into_iter()
+                .map(Node::cached)
+                .filter(|node| Self::dialog_still_blocks(window, node))
+                .collect(),
+        )
+    }
+
+    /// `get_app_state` for a query the provider can search (see
+    /// `Desktop::search_app_state`): the same windows and dialog scoping,
+    /// but only the matching elements are fetched, registered and printed,
+    /// and those off screen are counted rather than listed. `None` when the
+    /// provider cannot run the search, so the caller reads the app whole.
+    fn search_windows(&mut self, app: &str, pid: u32, all: &[HWND], options: &StateOptions, query: &str) -> Option<SearchResult> {
+        let batch = self.batch.as_ref()?;
+        let condition = self.search_condition(query)?;
+        let request = batch.request.clone();
+        let blocking = Self::blocking_dialogs(all);
+        let mut scoped = !blocking.is_empty();
+        let windows: Vec<WindowInfo> = if scoped { blocking } else { all.to_vec() }
+            .into_iter()
+            .enumerate()
+            .map(|(index, hwnd)| WindowInfo { hwnd, index, title: String::new(), minimized: unsafe { IsIconic(hwnd) }.as_bool() })
+            .collect();
+
+        // What to search in each window: the window itself, or the dialogs
+        // that block it.
+        let mut scopes: Vec<(WindowInfo, Node, Option<String>)> = Vec::new();
+        let mut blockers: Vec<String> = Vec::new();
+        for window in &windows {
+            let Ok(root) = self.automation.element_from_handle_build_cache(Handle::from(window.hwnd.0 as isize), &request) else {
+                continue;
+            };
+            let root = Node::cached(root);
+            let window = WindowInfo { title: root.name.clone(), ..window.clone() };
+            if scoped {
+                blockers.push(outline::dialog_label("Window", &window.title, Some(&format!("window_id={}", window_id(window.hwnd)))));
+                scopes.push((window, root, None));
+                continue;
+            }
+            let dialogs = self.search_dialogs(&root.element, window.hwnd, batch)?;
+            if dialogs.is_empty() {
+                scopes.push((window, root, None));
+                continue;
+            }
+            for dialog in dialogs {
+                blockers.push(outline::dialog_label(
+                    &dialog.control_type,
+                    &dialog.name,
+                    Some(&format!("window {} (window_id={})", window.index, window_id(window.hwnd))),
+                ));
+                let label = truncate(&dialog.name, 120);
+                scopes.push((window.clone(), dialog, Some(label)));
+            }
+        }
+        // A dialog inside a window scopes the read just as a blocking window does.
+        scoped = scoped || scopes.iter().any(|(_, _, dialog)| dialog.is_some());
+
+        let mut walk = Walk::new(*options, false);
+        let mut sections: Vec<(String, usize)> = Vec::new();
+        let mut hits = 0usize;
+        // Matches left out as off screen.
+        let mut skipped = 0usize;
+        for (window, scope, dialog) in &scopes {
+            let found = scope.element.find_all_build_cache(TreeScope::Subtree, &condition, &request).ok()?;
+            let mut header = format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd));
+            if let Some(dialog) = dialog {
+                header.push_str(&format!(" — dialog \"{dialog}\""));
+            }
+            sections.push((header, walk.rows.len()));
+            let prune = !options.offscreen && !window.minimized;
+            let clip = if window.minimized { None } else { scope.bounds.filter(Bounds::has_area) };
+            for element in found {
+                let node = Node::cached(element);
+                if prune && outline::is_off_screen(node.bounds, clip, node.offscreen, node.floats(), node.is_row()) {
+                    skipped += 1;
+                    continue;
+                }
+                hits += 1;
+                if let Some(row) = self.describe(&mut walk, &node, 1, window.hwnd, false) {
+                    walk.rows.push(row);
+                }
+            }
+        }
+
+        let mut lines = vec![format!("{app} (pid {pid}), {} window(s)", all.len())];
+        if scoped {
+            lines.push(outline::dialog_note(&blockers));
+        }
+        for (index, (header, start)) in sections.iter().enumerate() {
+            let end = sections.get(index + 1).map_or(walk.rows.len(), |next| next.1);
+            lines.push(String::new());
+            lines.push(header.clone());
+            lines.extend(walk.rows[*start..end].iter().cloned());
+        }
+        if skipped > 0 {
+            lines.push(format!(
+                "… {skipped} matching off-screen element{} skipped; scroll, or pass offscreen=true to list them",
+                if skipped == 1 { "" } else { "s" }
+            ));
+        }
+        Some(SearchResult { outline: lines.join("\n"), hits })
+    }
+
     /// Run OCR on one of `pid`'s windows (the largest when `window` is None).
     fn read_text(pid: u32, window: Option<HWND>) -> std::result::Result<Vec<OcrText>, String> {
         let wanted = window.map(|window| window.0 as usize as u32);
@@ -1379,7 +1774,14 @@ impl WindowsDesktop {
     }
 }
 
+/// What `search_windows` found: the outline, and how many matches it lists.
+struct SearchResult {
+    outline: String,
+    hits: usize,
+}
+
 /// One element's properties, read in a batch (`cached`) or one by one (`live`).
+#[derive(Clone)]
 struct Node {
     element: UIElement,
     control_type: String,
@@ -1408,6 +1810,17 @@ fn is_blocking_dialog(control_type: &str, window_pattern: bool, modal: bool, is_
     } else {
         is_dialog
     }
+}
+
+/// An element's runtime id from its cache (`UIProperty::RuntimeId`).
+fn cached_runtime_id(element: &UIElement) -> Option<Vec<i32>> {
+    let value = element.get_cached_property_value(UIProperty::RuntimeId).ok()?;
+    match value.get_value().ok()? {
+        uiautomation::variants::Value::ArrayI4(ids) => Some(ids),
+        uiautomation::variants::Value::SAFEARRAY(array) => array.try_into().ok(),
+        _ => None,
+    }
+    .filter(|ids: &Vec<i32>| !ids.is_empty())
 }
 
 fn variant_bool(value: uiautomation::Result<Variant>) -> bool {
@@ -2300,8 +2713,18 @@ impl Desktop for WindowsDesktop {
         let mut sections: Vec<(String, usize)> = Vec::new();
         // Which dialogs scoped the read, named in the note (#44).
         let mut blockers: Vec<String> = Vec::new();
+        // Whether the walk prunes what is off screen in a window (see `walk`),
+        // so the provider may leave it out to begin with.
+        let prune = |window: &WindowInfo| !options.offscreen && !window.minimized;
+        // The provider left off-screen elements out of some window, so the
+        // walk could not count them all.
+        let mut filtered = false;
+        // Each window's root with its tree, kept for a second pass.
+        let mut roots: HashMap<isize, Node> = HashMap::new();
         for window in &windows {
-            let Some(root) = self.window_node(window.hwnd) else { continue };
+            let Some((root, left_out)) = self.window_node(window.hwnd, prune(window)) else { continue };
+            filtered |= left_out;
+            roots.insert(window.hwnd.0 as isize, root.clone());
             let window = WindowInfo { title: root.name.clone(), ..window.clone() };
             if scoped {
                 blockers.push(outline::dialog_label(
@@ -2323,9 +2746,12 @@ impl Desktop for WindowsDesktop {
         // second Chrome window, say) take input as before and stay whole (#44).
         let mut ocr_window = scoped.then(|| windows[0].hwnd);
         let mut ocr_clip: Option<Bounds> = None;
-        let dialogs: Vec<(WindowInfo, UIElement)> = std::mem::take(&mut walk.dialogs)
+        let dialogs: Vec<(WindowInfo, Node)> = std::mem::take(&mut walk.dialogs)
             .into_iter()
-            .filter(|(window, dialog)| Self::dialog_still_blocks(window.hwnd, dialog))
+            .filter_map(|(window, dialog)| {
+                let fresh = self.refresh_dialog(window.hwnd, &dialog, prune(&window))?;
+                Some((window, fresh))
+            })
             .collect();
         if !dialogs.is_empty() {
             self.registry.clear();
@@ -2334,10 +2760,12 @@ impl Desktop for WindowsDesktop {
             blockers.clear();
             scoped = true;
             for window in &windows {
-                let in_window: Vec<&(WindowInfo, UIElement)> =
+                let in_window: Vec<&(WindowInfo, Node)> =
                     dialogs.iter().filter(|(owner, _)| owner.hwnd == window.hwnd).collect();
                 if in_window.is_empty() {
-                    let Some(root) = self.window_node(window.hwnd) else { continue };
+                    // Walked again from the tree the first pass fetched: no
+                    // window is read twice.
+                    let Some(root) = roots.get(&(window.hwnd.0 as isize)).cloned() else { continue };
                     let window = WindowInfo { title: root.name.clone(), ..window.clone() };
                     sections.push((
                         format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd)),
@@ -2346,18 +2774,9 @@ impl Desktop for WindowsDesktop {
                     self.walk_root(&mut walk, &root, &window);
                     continue;
                 }
-                for (window, dialog) in in_window {
-                    let dialog = dialog.clone();
-                    let root = match &self.batch {
-                        Some(batch) => {
-                            dialog
-                                .build_updated_cache(&batch.tree)
-                                .map(Node::in_tree)
-                                .or_else(|_| dialog.build_updated_cache(&batch.request).map(Node::cached))
-                                .unwrap_or_else(|_| Node::live(dialog))
-                        }
-                        None => Node::live(dialog),
-                    };
+                for (window, root) in in_window {
+                    // Read with its tree when it was checked.
+                    let root = root.clone();
                     if ocr_window.is_none() {
                         ocr_window = Some(window.hwnd);
                         ocr_clip = root.bounds.filter(Bounds::has_area);
@@ -2424,7 +2843,9 @@ impl Desktop for WindowsDesktop {
             lines.push(header.clone());
             lines.extend(walk.rows[*start..end].iter().cloned());
         }
-        if walk.skipped > 0 {
+        if filtered {
+            lines.push(outline::offscreen_line_at_least(walk.skipped));
+        } else if walk.skipped > 0 {
             lines.push(outline::offscreen_line(walk.skipped));
         }
         if !ocr_rows.is_empty() {
@@ -2446,6 +2867,34 @@ impl Desktop for WindowsDesktop {
             });
         }
         Ok(lines.join("\n"))
+    }
+
+    fn search_app_state(&mut self, app: &str, options: &StateOptions, query: &str) -> Option<Result<String>> {
+        // OCR text is pixels: only a full read can search it.
+        if options.ocr == OcrMode::Always {
+            return None;
+        }
+        self.registry.clear();
+        let pid = match apps::resolve_pid(app) {
+            Ok(pid) => pid,
+            Err(error) => return Some(Err(error)),
+        };
+        crate::settle::observe(pid);
+        let all = Self::top_level_windows(pid);
+        if all.is_empty() {
+            return Some(Err(DesktopError::new(format!("{app} (pid {pid}) has no visible window"))));
+        }
+        let found = self.search_windows(app, pid, &all, options, query);
+        match found {
+            // Under ocr auto a full read might still find the text on screen
+            // when the tree has nothing; let it look.
+            Some(SearchResult { hits: 0, .. }) if options.ocr == OcrMode::Auto => None,
+            Some(result) => Some(Ok(result.outline)),
+            None => {
+                self.registry.clear();
+                None
+            }
+        }
     }
 
     fn activate_app(&mut self, app: &str) -> Result<String> {
@@ -3014,24 +3463,28 @@ impl Desktop for WindowsDesktop {
         let label = format!("scrolled {direction:?} by {amount}").to_lowercase();
         if let Some(id) = element {
             let resolved = self.resolve(id)?;
+            // Neither of these touches the user's cursor: the control's own
+            // ScrollPattern first (which works in a minimized window too), then
+            // wheel messages posted to its window. ScrollPattern needs no
+            // point, so it is tried before the hit test that finding one takes.
+            if !identity::remote_control()
+                && let Target::Element { element: target, minimized, .. } = &resolved
+                && self.uia_scroll(target, horizontal, vertical)
+            {
+                if !minimized && let Ok((x, y)) = Self::center(target) {
+                    AgentCursor::shared().glide(x, y);
+                }
+                return Ok(format!("{label} in background (UI Automation)"));
+            }
             let point = self.target_point(id, &resolved);
             if let Ok((x, y)) = point {
                 AgentCursor::shared().show(x, y);
             }
-            // Neither of these touches the user's cursor: the control's own
-            // ScrollPattern first (which works in a minimized window too), then
-            // wheel messages posted to its window.
-            if !identity::remote_control() {
-                if let Target::Element { element: target, .. } = &resolved
-                    && self.uia_scroll(target, horizontal, vertical)
-                {
-                    return Ok(format!("{label} in background (UI Automation)"));
-                }
-                if let Ok((x, y)) = point
-                    && Self::post_wheel(x, y, horizontal, vertical)
-                {
-                    return Ok(format!("{label} in background"));
-                }
+            if !identity::remote_control()
+                && let Ok((x, y)) = point
+                && Self::post_wheel(x, y, horizontal, vertical)
+            {
+                return Ok(format!("{label} in background"));
             }
             // Last resort: the wheel goes to whatever is under the real
             // pointer, so the pointer has to move there.
