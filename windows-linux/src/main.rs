@@ -763,13 +763,15 @@ fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
     if steps.len() > MAX_STEPS {
         return Err(format!("{} steps is more than the {MAX_STEPS} one call may run — split them", steps.len()));
     }
-    let known: Vec<String> = match tools::tool_defs() {
+    // The tool list is fixed for the life of the process; build it once.
+    static KNOWN: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(|| match tools::tool_defs() {
         Value::Array(defs) => defs
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
             .collect(),
-        _ => Vec::new(),
-    };
+        _ => Default::default(),
+    });
     let mut plan = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         let number = index + 1;
@@ -782,7 +784,7 @@ fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
         if matches!(tool, "run_script" | "start_recording" | "stop_recording") {
             return Err(format!("step {number}: {tool} cannot run inside run_steps"));
         }
-        if !known.iter().any(|name| name == tool) {
+        if !known.contains(tool) {
             return Err(format!("step {number}: unknown tool '{tool}'"));
         }
         let mut step_args = match step.get("args") {
@@ -821,10 +823,26 @@ fn run_steps(
         Err(error) => return text_result(format!("error: {error}; nothing was run"), true),
     };
     let total = plan.len();
+    // return_state goes to the last step, but only the actions in
+    // STATEFUL_ACTIONS (and browser steps, which read their page) act on it.
+    // After any other last step (wait, activate_app, launch_app…), read the
+    // app here instead of dropping the request. A read as the last step
+    // already is the state.
+    let append_state = args.get("return_state").and_then(Value::as_bool) == Some(true)
+        && desktop.is_some()
+        && plan.last().is_some_and(|(tool, _)| {
+            !STATEFUL_ACTIONS.contains(&tool.as_str())
+                && !tool.starts_with("browser_")
+                && !matches!(tool.as_str(), "get_app_state" | "wait_for")
+        });
+    let mut watch: Option<settle::Watch> = None;
     let mut content: Vec<Value> = Vec::new();
     let mut failed: Option<(usize, String)> = None;
     for (index, (tool, step_args)) in plan.into_iter().enumerate() {
         let number = index + 1;
+        if append_state && number == total {
+            watch = desktop.as_deref_mut().and_then(watch_for_state);
+        }
         let result = call_tool(
             &json!({ "name": tool, "arguments": step_args }),
             desktop.as_deref_mut(),
@@ -855,6 +873,14 @@ fn run_steps(
             format!("stopped at step {number} of {total}: {tool} failed, so steps {}–{total} did not run", number + 1)
         }
     };
+    if append_state
+        && failed.is_none()
+        && let Some(desktop) = desktop.as_deref_mut()
+    {
+        let query = args.get("state_query").cloned().unwrap_or(Value::Null);
+        let state = state_after_action(desktop, &json!({ "state_query": query }), watch);
+        content.push(json!({ "type": "text", "text": state.trim_start().to_string() }));
+    }
     content.insert(0, json!({ "type": "text", "text": summary }));
     json!({ "isError": failed.is_some(), "content": content })
 }
@@ -1126,7 +1152,7 @@ fn last_read() -> Option<(String, StateOptions)> {
 /// Start counting the events of the app `return_state` will read, before the
 /// action runs. Only Windows has an event source; elsewhere this is `None` and
 /// the settle is a fixed pause.
-fn watch_for_state(desktop: &mut dyn Desktop) -> Option<settle::Watch> {
+fn watch_for_state(desktop: &mut (dyn Desktop + '_)) -> Option<settle::Watch> {
     if !cfg!(windows) {
         return None;
     }
@@ -1135,7 +1161,7 @@ fn watch_for_state(desktop: &mut dyn Desktop) -> Option<settle::Watch> {
 }
 
 /// The text `return_state` appends after an action.
-fn state_after_action(desktop: &mut dyn Desktop, args: &Value, watch: Option<settle::Watch>) -> String {
+fn state_after_action(desktop: &mut (dyn Desktop + '_), args: &Value, watch: Option<settle::Watch>) -> String {
     let Some((app, options)) = last_read() else {
         return "\n\n(return_state: no app has been read yet — call get_app_state first)".to_string();
     };
@@ -1229,13 +1255,35 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
     };
     let app = resolve_app_query(app)?;
     check_app_policy(desktop, &app)?;
-    let options = StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr: OcrMode::parse(None)? };
-    let outcome = desktop_extra::poll_until(
+    // OCR only when asked for: each poll would otherwise capture and read the
+    // window again.
+    let ocr = match arg_str(args, "ocr") {
+        Some(mode) => OcrMode::parse(Some(mode))?,
+        None => OcrMode::Never,
+    };
+    let options = StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr };
+    // Resolved once here; the reads below find it in the pid cache.
+    let pid = desktop.resolve_pid(&app)?;
+    // Where the app's accessibility events can be counted, read again only
+    // once they say something changed (or a safety interval passed);
+    // elsewhere, every 200 ms.
+    let evented = settle::hooked(pid);
+    let since = std::cell::Cell::new(settle::generation());
+    let outcome = desktop_extra::poll_until_with(
         state,
         std::time::Duration::from_millis(timeout),
-        std::time::Duration::from_millis(200),
-        || read_app_state(desktop, &app, options, Some(query)),
+        || {
+            since.set(settle::generation());
+            read_app_state(desktop, &app, options, Some(query))
+        },
         user_stop::stopped,
+        |took, left| {
+            if evented {
+                settle::wait_for_change_now(since.get(), took, left, &user_stop::stopped);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(200).min(left).max(std::time::Duration::from_millis(1)));
+            }
+        },
     );
     match outcome {
         Ok((elapsed, listing)) => Ok(format!(
@@ -1770,6 +1818,23 @@ mod tests {
         .unwrap();
         let text = text_of(&filtered);
         assert!(text.contains("[e1] Button \"Save\"") && !text.contains("Cancel"), "{text}");
+
+        // run_steps whose last step ignores return_state (wait) still ends
+        // with the app's state.
+        let mut browser = crate::browser::BrowserBridge::inert();
+        let result = super::run_steps(
+            &json!({ "steps": [
+                { "tool": "click", "args": { "element_id": "e1" } },
+                { "tool": "wait", "args": { "seconds": 0.01 } }
+            ], "return_state": true, "state_query": "cancel" }),
+            Some(&mut desktop),
+            &mut browser,
+        );
+        assert_eq!(result["isError"], json!(false));
+        let texts: Vec<&str> = result["content"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!(texts[3].starts_with("state after the action"), "{}", texts[3]);
+        assert!(texts[3].contains("Cancel") && !texts[3].contains("Save"), "{}", texts[3]);
     }
 
     #[test]
