@@ -1516,12 +1516,147 @@ impl WindowsDesktop {
         bounds.overlaps(&frame)
     }
 
+    /// The condition `search_windows` hands the provider: a control-view
+    /// element whose name or value contains `query`, ignoring case.
+    fn search_condition(&self, query: &str) -> Option<UICondition> {
+        let automation = &self.automation;
+        let flags = Some(uiautomation::types::PropertyConditionFlags::All);
+        let name = automation.create_property_condition(UIProperty::Name, Variant::from(query), flags).ok()?;
+        let value = automation.create_property_condition(UIProperty::ValueValue, Variant::from(query), flags).ok()?;
+        let either = automation.create_or_condition(name, value).ok()?;
+        automation.create_and_condition(automation.get_control_view_condition().ok()?, either).ok()
+    }
+
+    /// Modal dialogs inside a window, found by the provider, that still block
+    /// it (`dialog_still_blocks`), as the walk's first pass would find them.
+    fn search_dialogs(&self, root: &UIElement, window: HWND, batch: &Batch) -> Option<Vec<Node>> {
+        let automation = &self.automation;
+        let modal_window = automation.create_and_condition(
+            automation.create_property_condition(UIProperty::ControlType, Variant::from(50032), None).ok()?,
+            automation.create_property_condition(UIProperty::WindowIsModal, Variant::from(true), None).ok()?,
+        ).ok()?;
+        let candidates = match automation.create_property_condition(UIProperty::IsDialog, Variant::from(true), None) {
+            Ok(dialog) => automation.create_or_condition(modal_window, dialog).ok()?,
+            Err(_) => modal_window,
+        };
+        let found = root.find_all_build_cache(TreeScope::Descendants, &candidates, &batch.request).ok()?;
+        Some(
+            found
+                .into_iter()
+                .map(Node::cached)
+                .filter(|node| Self::dialog_still_blocks(window, node))
+                .collect(),
+        )
+    }
+
+    /// `get_app_state` for a query the provider can search (see
+    /// `Desktop::search_app_state`): the same windows and dialog scoping,
+    /// but only the matching elements are fetched, registered and printed,
+    /// and those off screen are counted rather than listed. `None` when the
+    /// provider cannot run the search, so the caller reads the app whole.
+    fn search_windows(&mut self, app: &str, pid: u32, all: &[HWND], options: &StateOptions, query: &str) -> Option<SearchResult> {
+        let batch = self.batch.as_ref()?;
+        let condition = self.search_condition(query)?;
+        let request = batch.request.clone();
+        let blocking = Self::blocking_dialogs(all);
+        let mut scoped = !blocking.is_empty();
+        let windows: Vec<WindowInfo> = if scoped { blocking } else { all.to_vec() }
+            .into_iter()
+            .enumerate()
+            .map(|(index, hwnd)| WindowInfo { hwnd, index, title: String::new(), minimized: unsafe { IsIconic(hwnd) }.as_bool() })
+            .collect();
+
+        // What to search in each window: the window itself, or the dialogs
+        // that block it.
+        let mut scopes: Vec<(WindowInfo, Node, Option<String>)> = Vec::new();
+        let mut blockers: Vec<String> = Vec::new();
+        for window in &windows {
+            let Ok(root) = self.automation.element_from_handle_build_cache(Handle::from(window.hwnd.0 as isize), &request) else {
+                continue;
+            };
+            let root = Node::cached(root);
+            let window = WindowInfo { title: root.name.clone(), ..window.clone() };
+            if scoped {
+                blockers.push(outline::dialog_label("Window", &window.title, Some(&format!("window_id={}", window_id(window.hwnd)))));
+                scopes.push((window, root, None));
+                continue;
+            }
+            let dialogs = self.search_dialogs(&root.element, window.hwnd, batch)?;
+            if dialogs.is_empty() {
+                scopes.push((window, root, None));
+                continue;
+            }
+            for dialog in dialogs {
+                blockers.push(outline::dialog_label(
+                    &dialog.control_type,
+                    &dialog.name,
+                    Some(&format!("window {} (window_id={})", window.index, window_id(window.hwnd))),
+                ));
+                let label = truncate(&dialog.name, 120);
+                scopes.push((window.clone(), dialog, Some(label)));
+            }
+        }
+        // A dialog inside a window scopes the read just as a blocking window does.
+        scoped = scoped || scopes.iter().any(|(_, _, dialog)| dialog.is_some());
+
+        let mut walk = Walk::new(*options, false);
+        let mut sections: Vec<(String, usize)> = Vec::new();
+        let mut hits = 0usize;
+        // Matches left out as off screen.
+        let mut skipped = 0usize;
+        for (window, scope, dialog) in &scopes {
+            let found = scope.element.find_all_build_cache(TreeScope::Subtree, &condition, &request).ok()?;
+            let mut header = format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd));
+            if let Some(dialog) = dialog {
+                header.push_str(&format!(" — dialog \"{dialog}\""));
+            }
+            sections.push((header, walk.rows.len()));
+            let prune = !options.offscreen && !window.minimized;
+            let clip = if window.minimized { None } else { scope.bounds.filter(Bounds::has_area) };
+            for element in found {
+                let node = Node::cached(element);
+                if prune && outline::is_off_screen(node.bounds, clip, node.offscreen, node.floats(), node.is_row()) {
+                    skipped += 1;
+                    continue;
+                }
+                hits += 1;
+                if let Some(row) = self.describe(&mut walk, &node, 1, window.hwnd, false) {
+                    walk.rows.push(row);
+                }
+            }
+        }
+
+        let mut lines = vec![format!("{app} (pid {pid}), {} window(s)", all.len())];
+        if scoped {
+            lines.push(outline::dialog_note(&blockers));
+        }
+        for (index, (header, start)) in sections.iter().enumerate() {
+            let end = sections.get(index + 1).map_or(walk.rows.len(), |next| next.1);
+            lines.push(String::new());
+            lines.push(header.clone());
+            lines.extend(walk.rows[*start..end].iter().cloned());
+        }
+        if skipped > 0 {
+            lines.push(format!(
+                "… {skipped} matching off-screen element{} skipped; scroll, or pass offscreen=true to list them",
+                if skipped == 1 { "" } else { "s" }
+            ));
+        }
+        Some(SearchResult { outline: lines.join("\n"), hits })
+    }
+
     /// Run OCR on one of `pid`'s windows (the largest when `window` is None).
     fn read_text(pid: u32, window: Option<HWND>) -> std::result::Result<Vec<OcrText>, String> {
         let wanted = window.map(|window| window.0 as usize as u32);
         let (image, frame) = crate::capture::capture_window_image(pid, wanted).map_err(|error| error.0)?;
         super::ocr::recognize(&image, &frame)
     }
+}
+
+/// What `search_windows` found: the outline, and how many matches it lists.
+struct SearchResult {
+    outline: String,
+    hits: usize,
 }
 
 /// One element's properties, read in a batch (`cached`) or one by one (`live`).
@@ -2446,6 +2581,34 @@ impl Desktop for WindowsDesktop {
             });
         }
         Ok(lines.join("\n"))
+    }
+
+    fn search_app_state(&mut self, app: &str, options: &StateOptions, query: &str) -> Option<Result<String>> {
+        // OCR text is pixels: only a full read can search it.
+        if options.ocr == OcrMode::Always {
+            return None;
+        }
+        self.registry.clear();
+        let pid = match apps::resolve_pid(app) {
+            Ok(pid) => pid,
+            Err(error) => return Some(Err(error)),
+        };
+        crate::settle::observe(pid);
+        let all = Self::top_level_windows(pid);
+        if all.is_empty() {
+            return Some(Err(DesktopError::new(format!("{app} (pid {pid}) has no visible window"))));
+        }
+        let found = self.search_windows(app, pid, &all, options, query);
+        match found {
+            // Under ocr auto a full read might still find the text on screen
+            // when the tree has nothing; let it look.
+            Some(SearchResult { hits: 0, .. }) if options.ocr == OcrMode::Auto => None,
+            Some(result) => Some(Ok(result.outline)),
+            None => {
+                self.registry.clear();
+                None
+            }
+        }
     }
 
     fn activate_app(&mut self, app: &str) -> Result<String> {

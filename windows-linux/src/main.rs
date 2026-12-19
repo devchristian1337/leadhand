@@ -1070,6 +1070,34 @@ fn filter_app_state(outline: &str, query: &str, limit: usize) -> String {
     out
 }
 
+/// Every role an outline row can name (UIA control types as the Windows
+/// backend prints them). A query inside one of them may be meant for the
+/// role, which only the text filter over a full read can match.
+const ROLE_NAMES: [&str; 42] = [
+    "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu",
+    "MenuBar", "MenuItem", "ProgressBar", "RadioButton", "ScrollBar", "Slider", "Spinner", "StatusBar", "Tab",
+    "TabItem", "Text", "ToolBar", "ToolTip", "Tree", "TreeItem", "Custom", "Group", "Thumb", "DataGrid",
+    "DataItem", "Document", "SplitButton", "Window", "Pane", "Header", "HeaderItem", "Table", "TitleBar",
+    "Separator", "SemanticZoom", "AppBar", "Unknown",
+];
+
+/// Whether a query can only mean an element's name or value, so the
+/// provider's own name/value search finds exactly what the text filter over
+/// a full read would. Not when it could match a role ("button", "item"),
+/// an id ("e12"), the disabled marker, or the row syntax (quotes, brackets,
+/// `=`).
+fn provider_searchable(query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || needle.contains(['"', '[', ']', '=', '(', ')', '…']) {
+        return false;
+    }
+    if ROLE_NAMES.iter().any(|role| role.to_lowercase().contains(&needle)) || "(disabled)".contains(&needle) {
+        return false;
+    }
+    let id = needle.strip_prefix('e').is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    !id
+}
+
 /// The app and options of the latest `get_app_state`, which `return_state`
 /// reads again after an action: element ids only ever come from that snapshot,
 /// so it is the app the action was aimed at.
@@ -1132,7 +1160,16 @@ fn read_app_state(
         Some(_) => StateOptions { max_elements: QUERY_WALK_ELEMENTS, ..options },
         None => options,
     };
-    let outline = desktop.get_app_state(app, &walk)?;
+    // Let the provider find the matches when the query is about names and
+    // values only; a full read is the fallback.
+    let searched = match query {
+        Some(query) if provider_searchable(query) => desktop.search_app_state(app, &options, query.trim()),
+        _ => None,
+    };
+    let outline = match searched {
+        Some(outline) => outline?,
+        None => desktop.get_app_state(app, &walk)?,
+    };
     *LAST_READ.lock().unwrap_or_else(|poison| poison.into_inner()) =
         Some(LastRead { app: app.to_string(), options });
     Ok(match query {
@@ -1923,6 +1960,16 @@ mod tests {
 
         let nothing = super::run_steps(&json!({ "steps": [{ "tool": "nope" }] }), Some(&mut desktop), &mut browser);
         assert_eq!(text_of(&nothing), "error: step 1: unknown tool 'nope'; nothing was run");
+    }
+
+    #[test]
+    fn only_name_and_value_queries_go_to_the_provider() {
+        for query in ["Save", "  save as  ", "Quarterly report.xlsx", "zoom 100%"] {
+            assert!(super::provider_searchable(query), "{query}");
+        }
+        for query in ["button", "item", "tton", "e12", "disabled", "Button \"Save\"", "[e3]", "= 5", "", "  "] {
+            assert!(!super::provider_searchable(query), "{query}");
+        }
     }
 
     #[test]
