@@ -124,6 +124,17 @@ struct Batch {
     /// prune off-screen elements anyway; the walk's own check still runs
     /// on what comes back. `None` if the condition could not be built.
     visible_tree: Option<UICacheRequest>,
+    /// What `check_hit` reads of the element under a point and of each
+    /// parent it steps through, cached so each step is one call.
+    hit: Option<HitRequests>,
+}
+
+struct HitRequests {
+    /// The element under the point: identity, bounds, and what to call it
+    /// in a refusal.
+    at_point: UICacheRequest,
+    /// A parent on the way up: identity and bounds only.
+    step: UICacheRequest,
 }
 
 /// The properties `Node::cached` reads.
@@ -224,6 +235,27 @@ impl WindowsDesktop {
         Some(request)
     }
 
+    fn hit_requests(automation: &UIAutomation) -> Option<HitRequests> {
+        let request = |properties: &[UIProperty]| -> Option<UICacheRequest> {
+            let request = automation.create_cache_request().ok()?;
+            // The raw view, as the walker that steps through it.
+            request.set_tree_filter(automation.create_true_condition().ok()?).ok()?;
+            for property in properties {
+                request.add_property(*property).ok()?;
+            }
+            Some(request)
+        };
+        Some(HitRequests {
+            at_point: request(&[
+                UIProperty::RuntimeId,
+                UIProperty::BoundingRectangle,
+                UIProperty::Name,
+                UIProperty::LocalizedControlType,
+            ])?,
+            step: request(&[UIProperty::RuntimeId, UIProperty::BoundingRectangle])?,
+        })
+    }
+
     fn batch_request(automation: &UIAutomation) -> Option<Batch> {
         let request = Self::property_request(automation)?;
         // Rows as `Node::is_row` defines them: ListItem, TreeItem, DataItem.
@@ -239,6 +271,7 @@ impl WindowsDesktop {
             request,
             tree: Self::tree_request(automation)?,
             visible_tree: Self::visible_tree_request(automation),
+            hit: Self::hit_requests(automation),
             all: automation.create_true_condition().ok()?,
             without_hidden_rows,
             hidden_rows,
@@ -296,8 +329,7 @@ impl WindowsDesktop {
                     if !scrolled {
                         return Err(error);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    (x, y) = Self::center(element)?;
+                    (x, y) = Self::await_scrolled(id, *window, element, (x, y))?;
                     Self::check_on_screen(id, *window, x, y)?;
                     self.check_hit(id, element, x, y)?;
                 }
@@ -308,13 +340,110 @@ impl WindowsDesktop {
         Ok((x, y))
     }
 
+    /// After ScrollIntoView: the element's centre once it is on screen and
+    /// has held still for one 20 ms step, or wherever it is after 300 ms.
+    /// Scrolling is animated in many apps, and a fixed pause was either
+    /// longer than needed or too short.
+    fn await_scrolled(id: u32, window: HWND, element: &UIElement, before: (f64, f64)) -> Result<(f64, f64)> {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(20);
+        const MOST: std::time::Duration = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let mut last = before;
+        loop {
+            std::thread::sleep(STEP);
+            let now = Self::center(element)?;
+            let still = (now.0 - last.0).abs() < 0.5 && (now.1 - last.1).abs() < 0.5;
+            if (still && Self::check_on_screen(id, window, now.0, now.1).is_ok()) || started.elapsed() >= MOST {
+                return Ok(now);
+            }
+            last = now;
+        }
+    }
+
     /// What a press at the point would land on, from UI Automation's own hit
     /// test. An element's bounds say where it would be; inside a scrolled
     /// page or list that point can belong to a sticky header, a dialog or
     /// another checkbox, and clicking it there acts on that instead. Accepts
     /// the element, anything inside it, or a small wrapper around it; refuses
     /// anything else. A hit test that does not answer changes nothing.
+    ///
+    /// Identity is the runtime id, and the element under the point and each
+    /// parent are fetched with it (and their bounds) in one cached call per
+    /// step, so a typical check costs a handful of calls instead of up to
+    /// about seventy. Going up from the hit stops once a parent no longer
+    /// covers the point (the element, whose centre it is, would), and after
+    /// 25 steps. Without the cached requests or runtime ids it falls back to
+    /// `check_hit_live`.
     fn check_hit(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
+        let Some(requests) = self.batch.as_ref().and_then(|batch| batch.hit.as_ref()) else {
+            return self.check_hit_live(id, element, x, y);
+        };
+        let Ok(target) = element.get_runtime_id() else {
+            return self.check_hit_live(id, element, x, y);
+        };
+        let point = UIPoint::new(x.round() as i32, y.round() as i32);
+        let Ok(hit) = self.automation.element_from_point_build_cache(point, &requests.at_point) else {
+            return Ok(());
+        };
+        let Some(hit_id) = cached_runtime_id(&hit) else {
+            return self.check_hit_live(id, element, x, y);
+        };
+        if hit_id == target {
+            return Ok(());
+        }
+        let Ok(walker) = self.automation.get_raw_view_walker() else {
+            return Ok(());
+        };
+        let covers = |node: &UIElement| {
+            bounds_of(node.get_cached_bounding_rectangle())
+                .filter(Bounds::has_area)
+                .is_none_or(|bounds| bounds.contains(x, y))
+        };
+        // The element itself, or something inside it.
+        let mut at = hit.clone();
+        for _ in 0..25 {
+            let Ok(parent) = walker.get_parent_build_cache(&at, &requests.step) else { break };
+            if cached_runtime_id(&parent).as_ref() == Some(&target) {
+                return Ok(());
+            }
+            if !covers(&parent) {
+                break;
+            }
+            at = parent;
+        }
+        // A small wrapper around the element.
+        let area = |bounds: Option<Bounds>| bounds.map_or(f64::MAX, |bounds| bounds.width * bounds.height);
+        let mut at = element.clone();
+        for _ in 0..8 {
+            let Ok(parent) = walker.get_parent_build_cache(&at, &requests.step) else { break };
+            if cached_runtime_id(&parent).as_ref() == Some(&hit_id) {
+                let own = area(bounds_of(element.get_bounding_rectangle()));
+                if area(bounds_of(hit.get_cached_bounding_rectangle())) <= own.max(48.0 * 48.0) * 4.0 {
+                    return Ok(());
+                }
+                break;
+            }
+            at = parent;
+        }
+        let kind = hit.get_cached_localized_control_type().unwrap_or_default();
+        let name = hit.get_cached_name().unwrap_or_default();
+        Err(Self::covered_error(id, x, y, kind, name))
+    }
+
+    fn covered_error(id: u32, x: f64, y: f64, kind: String, name: String) -> DesktopError {
+        let what = match (kind.is_empty(), name.trim().is_empty()) {
+            (_, false) => format!("{} \"{}\"", if kind.is_empty() { "an element" } else { kind.as_str() }, name.trim().chars().take(50).collect::<String>()),
+            (false, true) => kind,
+            (true, true) => "another element".to_string(),
+        };
+        DesktopError::new(format!(
+            "not clicked: e{id} is covered at ({x:.0}, {y:.0}) by {what}, or is scrolled out of view, so nothing was \
+             pressed. Scroll it into view or close what is in front, then call get_app_state again"
+        ))
+    }
+
+    /// `check_hit` through live calls, one per property per step.
+    fn check_hit_live(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
         let Ok(hit) = self.automation.element_from_point(UIPoint::new(x.round() as i32, y.round() as i32)) else {
             return Ok(());
         };
@@ -348,15 +477,7 @@ impl WindowsDesktop {
         }
         let kind = hit.get_localized_control_type().unwrap_or_default();
         let name = hit.get_name().unwrap_or_default();
-        let what = match (kind.is_empty(), name.trim().is_empty()) {
-            (_, false) => format!("{} \"{}\"", if kind.is_empty() { "an element" } else { kind.as_str() }, name.trim().chars().take(50).collect::<String>()),
-            (false, true) => kind,
-            (true, true) => "another element".to_string(),
-        };
-        Err(DesktopError::new(format!(
-            "not clicked: e{id} is covered at ({x:.0}, {y:.0}) by {what}, or is scrolled out of view, so nothing was \
-             pressed. Scroll it into view or close what is in front, then call get_app_state again"
-        )))
+        Err(Self::covered_error(id, x, y, kind, name))
     }
 
     /// A control can be listed with bounds far outside its window: an input
@@ -1689,6 +1810,17 @@ fn is_blocking_dialog(control_type: &str, window_pattern: bool, modal: bool, is_
     } else {
         is_dialog
     }
+}
+
+/// An element's runtime id from its cache (`UIProperty::RuntimeId`).
+fn cached_runtime_id(element: &UIElement) -> Option<Vec<i32>> {
+    let value = element.get_cached_property_value(UIProperty::RuntimeId).ok()?;
+    match value.get_value().ok()? {
+        uiautomation::variants::Value::ArrayI4(ids) => Some(ids),
+        uiautomation::variants::Value::SAFEARRAY(array) => array.try_into().ok(),
+        _ => None,
+    }
+    .filter(|ids: &Vec<i32>| !ids.is_empty())
 }
 
 fn variant_bool(value: uiautomation::Result<Variant>) -> bool {
@@ -3139,24 +3271,28 @@ impl Desktop for WindowsDesktop {
         let label = format!("scrolled {direction:?} by {amount}").to_lowercase();
         if let Some(id) = element {
             let resolved = self.resolve(id)?;
+            // Neither of these touches the user's cursor: the control's own
+            // ScrollPattern first (which works in a minimized window too), then
+            // wheel messages posted to its window. ScrollPattern needs no
+            // point, so it is tried before the hit test that finding one takes.
+            if !identity::remote_control()
+                && let Target::Element { element: target, minimized, .. } = &resolved
+                && self.uia_scroll(target, horizontal, vertical)
+            {
+                if !minimized && let Ok((x, y)) = Self::center(target) {
+                    AgentCursor::shared().glide(x, y);
+                }
+                return Ok(format!("{label} in background (UI Automation)"));
+            }
             let point = self.target_point(id, &resolved);
             if let Ok((x, y)) = point {
                 AgentCursor::shared().show(x, y);
             }
-            // Neither of these touches the user's cursor: the control's own
-            // ScrollPattern first (which works in a minimized window too), then
-            // wheel messages posted to its window.
-            if !identity::remote_control() {
-                if let Target::Element { element: target, .. } = &resolved
-                    && self.uia_scroll(target, horizontal, vertical)
-                {
-                    return Ok(format!("{label} in background (UI Automation)"));
-                }
-                if let Ok((x, y)) = point
-                    && Self::post_wheel(x, y, horizontal, vertical)
-                {
-                    return Ok(format!("{label} in background"));
-                }
+            if !identity::remote_control()
+                && let Ok((x, y)) = point
+                && Self::post_wheel(x, y, horizontal, vertical)
+            {
+                return Ok(format!("{label} in background"));
             }
             // Last resort: the wheel goes to whatever is under the real
             // pointer, so the pointer has to move there.
