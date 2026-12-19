@@ -984,6 +984,9 @@ fn wait_request(args: &Value) -> Result<f64, DesktopError> {
                 }
                 millis = Some((key.as_str(), number()?));
             }
+            // Keys every tool accepts, or that run_steps moves onto the last
+            // step; they are not wait's to reject.
+            "return_state" | "state_query" | "session_id" | "cursor" => {}
             _ => {
                 return Err(DesktopError::new(format!(
                     "wait has no argument '{key}' — it takes seconds or ms"

@@ -131,7 +131,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "wait_for",
-            "description": "Wait until an element matching query appears in an app (state appear, the default) or until nothing matches any more (state gone), instead of guessing with wait. It reads the app like get_app_state with that query every 200 ms and returns as soon as the condition holds, with the matching elements and fresh ids (they replace every earlier id). Times out with an error, so a run_steps list stops there. Read-only; sends no input.",
+            "description": "Wait until an element matching query appears in an app (state appear, the default) or until nothing matches any more (state gone), instead of guessing with wait. It reads the app like get_app_state with that query again whenever the app reports a change (at least once a second) and returns as soon as the condition holds, with the matching elements and fresh ids (they replace every earlier id). Times out with an error, so a run_steps list stops there. Read-only; sends no input.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
