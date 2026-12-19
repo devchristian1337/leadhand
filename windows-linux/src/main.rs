@@ -932,12 +932,53 @@ fn zoom_region(args: &Value) -> Result<Value, DesktopError> {
     Ok(image_result(capture.bytes, format.mime_type(), text))
 }
 
+/// The wait `wait` was asked for, in seconds: `seconds`, or `ms` /
+/// `milliseconds`, default one second. Anything else is an error rather than
+/// ignored, so `{"ms": 500}` cannot quietly wait a whole second.
+fn wait_request(args: &Value) -> Result<f64, DesktopError> {
+    let map = match args {
+        Value::Null => return Ok(1.0),
+        Value::Object(map) => map,
+        _ => return Err(DesktopError::new("wait takes an object: {\"seconds\": n} or {\"ms\": n}")),
+    };
+    let mut seconds = None;
+    let mut millis: Option<(&str, f64)> = None;
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        let number = || {
+            value.as_f64().ok_or_else(|| DesktopError::new(format!("{key} must be a number, not {value}")))
+        };
+        match key.as_str() {
+            "seconds" => seconds = Some(number()?),
+            "ms" | "milliseconds" => {
+                if let Some((other, _)) = millis {
+                    return Err(DesktopError::new(format!("give {other} or {key}, not both")));
+                }
+                millis = Some((key.as_str(), number()?));
+            }
+            _ => {
+                return Err(DesktopError::new(format!(
+                    "wait has no argument '{key}' — it takes seconds or ms"
+                )));
+            }
+        }
+    }
+    match (seconds, millis) {
+        (Some(_), Some((key, _))) => Err(DesktopError::new(format!("give seconds or {key}, not both"))),
+        (Some(seconds), None) => Ok(seconds),
+        (None, Some((_, ms))) => Ok(ms / 1000.0),
+        (None, None) => Ok(1.0),
+    }
+}
+
 /// Blocks the request loop on purpose: the client is waiting on this call, and
 /// a pause the model asked for is exactly the time nothing else should happen.
 fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
-    let requested = args.get("seconds").and_then(Value::as_f64).unwrap_or(1.0);
+    let requested = wait_request(args)?;
     if !requested.is_finite() || requested <= 0.0 {
-        return Err(DesktopError::new("seconds must be a positive number"));
+        return Err(DesktopError::new("the wait must be a positive number"));
     }
     let seconds = requested.min(30.0);
     // Sliced so Escape pressed twice by the person ends the wait at once.
@@ -954,10 +995,8 @@ fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
         }
         std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
     }
-    Ok(format!(
-        "waited {seconds:.1}s{}",
-        if seconds < requested { " (capped at 30s)" } else { "" }
-    ))
+    let waited = if seconds < 1.0 { format!("{:.0}ms", seconds * 1000.0) } else { format!("{seconds:.1}s") };
+    Ok(format!("waited {waited}{}", if seconds < requested { " (capped at 30s)" } else { "" }))
 }
 
 /// How many elements a read with a `query` may walk. The query narrows what is
@@ -1696,6 +1735,23 @@ mod tests {
     }
 
     #[test]
+    fn wait_takes_seconds_or_ms_and_rejects_anything_else() {
+        assert_eq!(super::wait_request(&json!({})).unwrap(), 1.0);
+        assert_eq!(super::wait_request(&json!({ "seconds": 2.5 })).unwrap(), 2.5);
+        assert_eq!(super::wait_request(&json!({ "ms": 500 })).unwrap(), 0.5);
+        assert_eq!(super::wait_request(&json!({ "milliseconds": 250 })).unwrap(), 0.25);
+        assert_eq!(super::wait_request(&json!({ "seconds": null })).unwrap(), 1.0);
+        let both = super::wait_request(&json!({ "seconds": 1, "ms": 500 })).unwrap_err();
+        assert!(both.0.contains("not both"), "{}", both.0);
+        let unknown = super::wait_request(&json!({ "secs": 1 })).unwrap_err();
+        assert!(unknown.0.contains("'secs'"), "{}", unknown.0);
+        let text = super::wait_request(&json!({ "seconds": "2" })).unwrap_err();
+        assert!(text.0.contains("seconds must be a number"), "{}", text.0);
+        assert!(super::wait_seconds(&json!({ "ms": 0 })).is_err());
+        assert_eq!(super::wait_seconds(&json!({ "ms": 20 })).unwrap(), "waited 20ms");
+    }
+
+    #[test]
     fn launch_app_checks_its_arguments_before_looking_for_apps() {
         let missing = super::launch_app(&json!({})).unwrap_err();
         assert_eq!(missing.0, "missing required argument 'app'");
@@ -1826,7 +1882,7 @@ mod tests {
         );
         assert_eq!(result["isError"], json!(false));
         let texts: Vec<&str> = result["content"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
-        assert_eq!(texts, ["ran all 4 steps", "1. click: clicked e1", "2. type_text: typed", "3. wait: waited 0.0s", "4. press_key: pressed"]);
+        assert_eq!(texts, ["ran all 4 steps", "1. click: clicked e1", "2. type_text: typed", "3. wait: waited 10ms", "4. press_key: pressed"]);
     }
 
     #[test]

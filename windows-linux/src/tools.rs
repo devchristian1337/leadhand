@@ -947,9 +947,18 @@ fn all_tool_defs() -> Value {
                 "properties": {
                     "seconds": {
                         "type": "number",
-                        "description": "Seconds to wait (default 1, maximum 30)"
+                        "description": "Seconds to wait (default 1, maximum 30). Give this or ms, not both"
+                    },
+                    "ms": {
+                        "type": "number",
+                        "description": "Milliseconds to wait, instead of seconds (maximum 30000)"
+                    },
+                    "milliseconds": {
+                        "type": "number",
+                        "description": "Same as ms"
                     }
-                }
+                },
+                "additionalProperties": false
             },
             "annotations": {
                 "title": "Wait",
