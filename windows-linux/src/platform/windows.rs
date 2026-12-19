@@ -61,6 +61,11 @@ use crate::keys::{self, Key, Named};
 /// One wheel notch, as Windows defines it.
 const WHEEL_DELTA: i32 = 120;
 
+/// How long one UI Automation call may wait on an app that does not answer.
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = 3000;
+/// How long UI Automation may wait to connect to an app's provider.
+const UIA_CONNECTION_TIMEOUT_MS: u32 = 1000;
+
 /// What an id from the latest `get_app_state` stands for.
 enum Entry {
     /// An accessibility element, with what it was when listed and the
@@ -147,15 +152,29 @@ impl WindowsDesktop {
     /// about a fifth faster: a File Explorer window's 264 elements in 98 ms
     /// instead of 122 ms, and that one request is nearly all of get_app_state.
     /// Its defaults match the old client's (focus is still set before a
-    /// pattern call; same connection and transaction timeouts), so acting is
-    /// unchanged. The crate's client stays as the fallback.
+    /// pattern call), so acting is unchanged. The crate's client stays as the
+    /// fallback.
+    ///
+    /// The newer client also takes shorter timeouts (`IUIAutomation2`): a
+    /// hung app answers a call in at most 3 s instead of UIA's default 20 s,
+    /// and one that never connects gives up after 1 s instead of 2 s. A whole
+    /// tree request that runs out of time falls back to smaller requests.
     fn automation() -> uiautomation::Result<UIAutomation> {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation};
+        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+        use windows::core::Interface;
         // Initialises COM for this thread (multithreaded) as before.
         let fallback = UIAutomation::new()?;
         let newer: windows::core::Result<IUIAutomation> =
             unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) };
+        if let Ok(newer) = &newer
+            && let Ok(timeouts) = newer.cast::<IUIAutomation2>()
+        {
+            unsafe {
+                let _ = timeouts.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+                let _ = timeouts.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS);
+            }
+        }
         Ok(newer.map(UIAutomation::from).unwrap_or(fallback))
     }
 
@@ -404,17 +423,7 @@ impl WindowsDesktop {
         if ex_style & WS_EX_TRANSPARENT.0 != 0 && ex_style & WS_EX_LAYERED.0 != 0 {
             return true;
         }
-        let mut cloaked = 0u32;
-        unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        }
-        .is_ok()
-            && cloaked != 0
+        Self::is_cloaked(hwnd)
     }
 
     /// The next visible top-level window below `hwnd` in z-order whose frame
@@ -473,9 +482,10 @@ impl WindowsDesktop {
     /// the click on checkboxes, list rows and tabs.
     fn press_through_patterns(id: u32, element: &UIElement, minimized: bool) -> Option<String> {
         if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
-            // Wait for the agent pointer to land before invoking, matching Mac.
+            // Show the agent pointer heading there, without waiting for it to
+            // land: Invoke needs no pointer, so its flight is only a visual.
             if !minimized && let Ok((x, y)) = Self::center(element) {
-                AgentCursor::shared().press(x, y);
+                AgentCursor::shared().glide(x, y);
             }
             if invoke.invoke().is_ok() {
                 return Some(format!("pressed e{id}"));
@@ -508,8 +518,67 @@ impl WindowsDesktop {
         !super::secure_field_input_allowed() && element.is_password().unwrap_or(false)
     }
 
-    /// Top-level visible windows belonging to `pid`.
+    /// Whether DWM keeps the window off screen: on another virtual desktop,
+    /// or a suspended or not yet shown UWP frame. It is visible to Win32 but
+    /// shows nothing and takes no input.
+    fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+    }
+
+    /// Top-level visible windows belonging to `pid`, leaving out cloaked and
+    /// zero-sized ones, which show nothing to read or click. The window the
+    /// user is in comes first when it is one of them, otherwise the largest
+    /// one that is not minimized; the rest keep their z-order.
     fn top_level_windows(pid: u32) -> Vec<HWND> {
+        let mut found = Self::enum_windows_of(pid);
+        found.retain(|window| {
+            let mut rect = RECT::default();
+            let sized = unsafe { GetWindowRect(*window, &mut rect) }.is_ok()
+                && rect.right > rect.left
+                && rect.bottom > rect.top;
+            sized && !Self::is_cloaked(*window)
+        });
+        let foreground = unsafe { GetForegroundWindow() };
+        let area = |window: HWND| {
+            if unsafe { IsIconic(window) }.as_bool() {
+                return 0i64;
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+                return 0;
+            }
+            i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top)
+        };
+        let first = found.iter().position(|window| window.0 == foreground.0).or_else(|| {
+            // The first of equally large windows keeps its place.
+            let mut best: Option<(usize, i64)> = None;
+            for (index, window) in found.iter().enumerate() {
+                let size = area(*window);
+                if size > 0 && best.is_none_or(|(_, most)| size > most) {
+                    best = Some((index, size));
+                }
+            }
+            best.map(|(index, _)| index)
+        });
+        if let Some(index) = first {
+            let window = found.remove(index);
+            found.insert(0, window);
+        }
+        found
+    }
+
+    /// Top-level visible windows belonging to `pid`, in z-order.
+    fn enum_windows_of(pid: u32) -> Vec<HWND> {
         struct Search {
             pid: u32,
             found: Vec<HWND>,
