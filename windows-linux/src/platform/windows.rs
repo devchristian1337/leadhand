@@ -1780,8 +1780,22 @@ fn vk_input(vk: u16, extended: bool, up: bool) -> INPUT {
 }
 
 /// Send a plan as one `SendInput` batch, so the user's own keystrokes cannot
-/// interleave with the chord and modifiers are always released.
-fn send_key_plan(plan: &KeyPlan) -> Result<()> {
+/// interleave with the chord and modifiers are always released. Returns how
+/// many key events that was, for `user_keys::wait_routed`.
+fn send_key_plan(plan: &KeyPlan) -> Result<usize> {
+    let inputs = key_plan_inputs(plan);
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(DesktopError::new(
+            "the system rejected the synthetic key press — a higher-integrity window (an elevated \
+             app or UAC prompt) may have focus",
+        ));
+    }
+    Ok(inputs.len())
+}
+
+/// The key events of one press of a plan: modifiers down, the key, modifiers up.
+fn key_plan_inputs(plan: &KeyPlan) -> Vec<INPUT> {
     let mut inputs = Vec::new();
     for vk in &plan.modifiers {
         inputs.push(vk_input(*vk, false, false));
@@ -1802,14 +1816,7 @@ fn send_key_plan(plan: &KeyPlan) -> Result<()> {
     for vk in plan.modifiers.iter().rev() {
         inputs.push(vk_input(*vk, false, true));
     }
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        return Err(DesktopError::new(
-            "the system rejected the synthetic key press — a higher-integrity window (an elevated \
-             app or UAC prompt) may have focus",
-        ));
-    }
-    Ok(())
+    inputs
 }
 
 /// Every character of `text` as a KEYEVENTF_UNICODE press, except line breaks
@@ -1856,6 +1863,130 @@ fn read_field(field: &UIElement) -> Option<String> {
         .ok()
 }
 
+/// Characters per run when typing. Win11 Notepad turned one uninterrupted
+/// burst of "Benchmark munim fastest" into "Benchmark munim ttttttt": an app
+/// can fall behind a burst and garble it, not only drop its tail.
+const TYPING_RUN: usize = 12;
+
+/// The longest one run waits to show up in the field before the next is sent.
+const RUN_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// `text` in runs of at most `size` whole characters. A char is never split
+/// (so neither is a surrogate pair), nor is a "\r\n", which is one Return.
+fn text_runs(text: &str, size: usize) -> Vec<&str> {
+    let size = size.max(1);
+    let mut runs = Vec::new();
+    let (mut start, mut count) = (0, 0);
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, character)) = chars.next() {
+        count += 1;
+        let end = at + character.len_utf8();
+        let crlf = character == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n');
+        if count >= size && !crlf {
+            runs.push(&text[start..end]);
+            (start, count) = (end, 0);
+        }
+    }
+    if start < text.len() {
+        runs.push(&text[start..]);
+    }
+    runs
+}
+
+/// Type `text` into the focused control a run at a time. After each run, wait
+/// until the hook has seen its keys routed, then until `field` (read back as
+/// `before` just now) shows it, polling briefly. A field that cannot be read,
+/// or that never moves (an editor whose accessible value does not follow the
+/// document), is paced by time instead: about a millisecond a character.
+fn send_paced(text: &str, field: Option<&UIElement>, before: Option<&str>) -> Result<()> {
+    use std::time::{Duration, Instant};
+    // A Tab moves focus out of the field, so the field cannot show what follows it.
+    let mut watch = field.filter(|_| before.is_some() && !text.contains('\t'));
+    let mut last = before.map(typed::comparable_len).unwrap_or(0);
+    let mut last_value = before.map(str::to_string);
+    let mut moved_once = false;
+    for run in text_runs(text, TYPING_RUN) {
+        let inputs = text_inputs(run);
+        let mark = super::user_keys::agent_keys_mark();
+        send_inputs(&inputs)?;
+        if let Some(mark) = mark {
+            let limit = Duration::from_millis((200 + inputs.len() as u64 * 2).min(1000));
+            super::user_keys::wait_routed(mark, inputs.len() as u64, limit);
+        }
+        let Some(field) = watch else {
+            std::thread::sleep(Duration::from_millis(run.chars().count() as u64));
+            continue;
+        };
+        let target = last + typed::comparable_len(run);
+        let start = Instant::now();
+        let mut moved = false;
+        loop {
+            if let Some(now) = read_field(field) {
+                let length = typed::comparable_len(&now);
+                if last_value.as_deref() != Some(now.as_str()) {
+                    moved = true;
+                    last = length;
+                    last_value = Some(now);
+                }
+                if length >= target {
+                    break;
+                }
+            }
+            if start.elapsed() >= RUN_WAIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        moved_once |= moved;
+        if !moved_once {
+            // Nothing typed so far has shown up: do not spend RUN_WAIT on
+            // every run of an editor that never reports what it holds.
+            watch = None;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a late autocomplete is worth a second look: only single-line
+/// fields complete what is typed (an address bar, a search box, a combo box's
+/// edit), not documents or multi-line edits.
+fn single_line_field(field: &UIElement, value: Option<&str>) -> bool {
+    if value.is_some_and(|value| value.contains(['\r', '\n'])) {
+        return false;
+    }
+    match field.get_control_type() {
+        Ok(ControlType::ComboBox) => true,
+        Ok(ControlType::Edit) => {
+            let hwnd: HWND = field.get_native_window_handle().map(Into::into).unwrap_or(HWND(std::ptr::null_mut()));
+            // ES_MULTILINE on a Win32 or RichEdit control; elements without a
+            // window of their own (browser inputs) are judged by the value.
+            hwnd.0.is_null() || unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & 0x0004 == 0
+        }
+        _ => false,
+    }
+}
+
+/// Let the thread that owns the focused control handle what is queued for it
+/// (the focus change just made, say) before keys arrive. `borrow_foreground`
+/// does this when it brings a window forward; this is for the window already
+/// in front.
+fn settle_focused() {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return;
+        }
+        let thread = GetWindowThreadProcessId(foreground, None);
+        let mut info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+            cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let focused = windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(thread, &mut info).is_ok()
+            && !info.hwndFocus.0.is_null();
+        settle_activation(if focused { info.hwndFocus } else { foreground }, 10);
+    }
+}
+
 /// The fixed pause the foreground used to be held for after a burst, now the
 /// least time to watch a field that does not yet hold the text.
 fn typing_settle(text: &str) -> std::time::Duration {
@@ -1863,11 +1994,15 @@ fn typing_settle(text: &str) -> std::time::Duration {
 }
 
 /// Watch `field` until it holds `text` or a budget scaled to the text runs
-/// out. There is no "stopped changing" shortcut: a browser fills in its
-/// accessibility tree only once the page's main thread is free, so while a
-/// slow page works through the burst the value can sit still for a second or
-/// more and then jump to the whole text. Anything short of verified waits at
-/// least `settle`, the fixed pause typing always had.
+/// out. A field that sits still is not by itself the answer: a browser fills
+/// in its accessibility tree only once the page's main thread is free, so
+/// while a slow page works through the keys the value can sit still and then
+/// jump to the whole text. Two cases end early (`typed::judge_typed`): a field
+/// that has not changed at all for `typed::UNCHANGED_LIMIT` (VS Code and other
+/// editors whose accessible value never follows the document), which is
+/// unverified rather than incomplete; and one that grew by everything sent but
+/// holds something else and has been still for `typed::STABLE_LIMIT`. Anything
+/// short of verified waits at least `settle`, the fixed pause typing always had.
 fn await_typed(field: Option<&UIElement>, text: &str, before: Option<&str>, settle: std::time::Duration) -> typed::TypedCheck {
     use std::time::{Duration, Instant};
     let start = Instant::now();
@@ -1882,12 +2017,28 @@ fn await_typed(field: Option<&UIElement>, text: &str, before: Option<&str>, sett
         return unverified(typed::check_typed(text, before, None));
     };
     let budget = Duration::from_millis((1500 + text.chars().count() as u64 * 10).min(6000));
+    // Changed from what the field held before typing, or from the first read
+    // when it could not be read before.
+    let baseline = before.map(str::to_string).or_else(|| last.clone());
+    let mut changed = last != baseline;
+    let mut still_since = start;
     loop {
-        let check = typed::check_typed(text, before, last.as_deref());
-        match check {
+        let seen = typed::Watched {
+            after: last.as_deref(),
+            changed,
+            stable: still_since.elapsed(),
+            elapsed: start.elapsed(),
+            budget,
+        };
+        match typed::judge_typed(text, before, &seen) {
+            None => {}
             // An autocomplete fills in right after the keystroke that set it
-            // off: look once more before calling the field exactly typed (#69).
-            typed::TypedCheck::Verified => {
+            // off: look once more before calling the field exactly typed
+            // (#69), in the single-line fields that complete.
+            Some(check @ typed::TypedCheck::Verified) => {
+                if !single_line_field(field, last.as_deref()) {
+                    return check;
+                }
                 std::thread::sleep(Duration::from_millis(80));
                 let late = read_field(field).map(|now| typed::check_typed(text, before, Some(&now)));
                 return match late {
@@ -1895,17 +2046,20 @@ fn await_typed(field: Option<&UIElement>, text: &str, before: Option<&str>, sett
                     _ => check,
                 };
             }
-            typed::TypedCheck::Completed { .. } => return check,
-            // Nothing waiting can change (a Tab in the text, say).
-            typed::TypedCheck::Unverified(_) => return unverified(check),
-            typed::TypedCheck::Incomplete { .. } if start.elapsed() >= budget => return check,
-            typed::TypedCheck::Incomplete { .. } => {}
+            // Nothing waiting can change (a Tab in the text, say), or the
+            // field never moved.
+            Some(check @ typed::TypedCheck::Unverified(_)) => return unverified(check),
+            Some(check) => return check,
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(20));
         // A read that fails now and then (a browser rebuilding its tree) is
         // not a change; keep the last value seen.
-        if let Some(now) = read_field(field) {
+        if let Some(now) = read_field(field)
+            && last.as_deref() != Some(now.as_str())
+        {
+            changed |= baseline.as_deref() != Some(now.as_str());
             last = Some(now);
+            still_since = Instant::now();
         }
     }
 }
@@ -2711,7 +2865,8 @@ impl Desktop for WindowsDesktop {
             }
             let field = named.or_else(|| self.typing_field());
             let before = field.as_ref().and_then(read_field);
-            send_inputs(&text_inputs(text))?;
+            settle_focused();
+            send_paced(text, field.as_ref(), before.as_deref())?;
             let check = await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text));
             return Ok(typed::describe_typed(text.chars().count(), "", &check));
         }
@@ -2766,21 +2921,19 @@ impl Desktop for WindowsDesktop {
         // the keystrokes is not the app having handled them (#47).
         let field = named.or_else(|| self.typing_field());
         let before = field.as_ref().and_then(read_field);
-        let inputs = text_inputs(text);
-        let mark = super::user_keys::agent_keys_mark();
-        let sent = send_inputs(&inputs);
-        // Keep the target in front until every key has been routed (the tail
-        // of a burst still being routed would go to the user's window), then
-        // until its field holds the text: an app that loses the foreground
-        // can drop keys it has not handled yet.
+        if lent.is_none() {
+            // No window was brought forward, so nothing waited for the focus
+            // just set to be handled before the keys arrive.
+            settle_focused();
+        }
+        // A run at a time, each routed and shown in the field before the
+        // next (see send_paced). Keep the target in front until every key has
+        // been routed (the tail still being routed would go to the user's
+        // window), then until its field holds the text: an app that loses the
+        // foreground can drop keys it has not handled yet.
+        let sent = send_paced(text, field.as_ref(), before.as_deref());
         let check = match &sent {
-            Ok(()) => {
-                if let Some(mark) = mark {
-                    let limit = std::time::Duration::from_millis((500 + inputs.len() as u64 * 2).min(5000));
-                    super::user_keys::wait_routed(mark, inputs.len() as u64, limit);
-                }
-                await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text))
-            }
+            Ok(()) => await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text)),
             Err(_) => typed::TypedCheck::Unverified("not sent"),
         };
         if let Some(lent) = lent {
@@ -2792,18 +2945,57 @@ impl Desktop for WindowsDesktop {
     }
 
     fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<String> {
+        self.press_key_repeat(key, modifiers, 1, &mut || true)
+    }
+
+    /// Every press within one loan of the foreground: bringing the target
+    /// forward and handing it back costs over 100 ms, and paying it per press
+    /// made `repeat` slow and flickered the user's window.
+    fn press_key_repeat(
+        &mut self,
+        key: &str,
+        modifiers: &[String],
+        repeat: u32,
+        between: &mut dyn FnMut() -> bool,
+    ) -> Result<String> {
         let plan = key_plan(key, modifiers, layout_vk)?;
+        let press_all = |between: &mut dyn FnMut() -> bool| -> (Result<()>, u64) {
+            let mut events = 0u64;
+            for at in 0..repeat.max(1) {
+                if at > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    if !between() {
+                        break;
+                    }
+                }
+                match send_key_plan(&plan) {
+                    Ok(count) => events += count as u64,
+                    Err(error) => return (Err(error), events),
+                }
+            }
+            (Ok(()), events)
+        };
         let receiving = if identity::remote_control() {
-            send_key_plan(&plan)?;
+            press_all(between).0?;
             unsafe { GetForegroundWindow() }
         } else {
             super::user_keys::wait_for_pause();
             let previous = unsafe { GetForegroundWindow() };
             let lent = self.borrow_foreground(self.input_window.map(|raw| HWND(raw as *mut _)), previous)?;
             let receiving = unsafe { GetForegroundWindow() };
-            let sent = send_key_plan(&plan);
+            let mark = super::user_keys::agent_keys_mark();
+            let (sent, events) = press_all(between);
             if let Some(lent) = lent {
-                self.give_foreground_back(lent, 1);
+                // Once the hook has seen every key routed, they are in the
+                // target's queue: a short pause lets it start on them, rather
+                // than the fixed one a press without the hook still waits.
+                let routed = mark.is_some_and(|mark| {
+                    super::user_keys::wait_routed(mark, events, std::time::Duration::from_millis(500))
+                });
+                if routed {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                self.give_foreground_back(lent, if routed { 0 } else { repeat.max(1) as usize });
             }
             sent?;
             receiving
@@ -2879,7 +3071,23 @@ impl Desktop for WindowsDesktop {
         pattern
             .set_value(value)
             .map_err(|error| DesktopError::new(format!("could not set e{element}: {error}")))?;
-        Ok(format!("set e{element} to \"{}\"", truncate(value, 80)))
+        // The pattern accepting the value is not the app keeping it: read it
+        // back, a few times, since some controls apply it a moment later.
+        let check = if target.is_password().unwrap_or(true) {
+            typed::SetCheck::Unverified("a password field is not read back")
+        } else {
+            let start = std::time::Instant::now();
+            loop {
+                let check = typed::check_set(value, read_field(&target).as_deref());
+                if !matches!(check, typed::SetCheck::Mismatch { .. })
+                    || start.elapsed() >= std::time::Duration::from_millis(300)
+                {
+                    break check;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        };
+        Ok(format!("set e{element} to \"{}\"{}", truncate(value, 80), typed::describe_set(&check)))
     }
 
     fn select_text(&mut self, element: u32, start: usize, length: Option<usize>) -> Result<String> {
@@ -2984,7 +3192,7 @@ pub(crate) mod raw {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyPlan, Stroke, is_app_control, key_plan, on_display, point_in_rect, scale_point, text_inputs, truncate};
+    use super::{KeyPlan, Stroke, is_app_control, key_plan, on_display, point_in_rect, scale_point, text_inputs, text_runs, truncate};
     use windows::Win32::Foundation::{POINT, RECT};
 
     // #32: the Docs input parked far above its window is not a click target.
@@ -3029,6 +3237,20 @@ mod tests {
         let named: Vec<u16> = keys.iter().filter(|(vk, ..)| *vk != 0).map(|(vk, ..)| *vk).collect();
         assert_eq!(named, vec![0x0D, 0x0D, 0x09, 0x09]);
         assert_eq!(keys.len(), 2 * 9 + 4);
+    }
+
+    #[test]
+    fn typing_runs_keep_characters_and_line_breaks_whole() {
+        assert_eq!(text_runs("Benchmark munim fastest", 12), vec!["Benchmark mu", "nim fastest"]);
+        assert!(text_runs("", 12).is_empty());
+        // An emoji is two UTF-16 units and stays in one run.
+        assert_eq!(text_runs("ab😀cd", 3), vec!["ab😀", "cd"]);
+        // "\r\n" is one Return and is never split across runs.
+        assert_eq!(text_runs("ab\r\ncd", 3), vec!["ab\r\n", "cd"]);
+        let text = "x".repeat(25) + "é😀\r\n";
+        assert_eq!(text_runs(&text, 12).concat(), text);
+        let keys: usize = text_runs(&text, 12).iter().map(|run| text_inputs(run).len()).sum();
+        assert_eq!(keys, text_inputs(&text).len());
     }
 
     /// A US layout stand-in so the tests do not depend on the machine's layout.

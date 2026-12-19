@@ -308,6 +308,30 @@ pub trait Desktop {
     }
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String>;
     fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<String>;
+    /// press_key `repeat` times, 15 ms apart. `between` runs before each
+    /// press after the first and stops the presses by returning false. The
+    /// default presses one at a time; a backend that has to bring a window
+    /// forward for keys does them all within one loan of the foreground.
+    fn press_key_repeat(
+        &mut self,
+        key: &str,
+        modifiers: &[String],
+        repeat: u32,
+        between: &mut dyn FnMut() -> bool,
+    ) -> Result<String> {
+        let mut pressed = self.press_key(key, modifiers);
+        for _ in 1..repeat {
+            if pressed.is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            if !between() {
+                break;
+            }
+            pressed = self.press_key(key, modifiers);
+        }
+        pressed
+    }
     fn scroll(
         &mut self,
         direction: ScrollDirection,

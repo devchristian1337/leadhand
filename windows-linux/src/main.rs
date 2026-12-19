@@ -1413,17 +1413,16 @@ fn run_desktop_tool(
                     .filter(|count| (1..=100).contains(count))
                     .ok_or_else(|| DesktopError::new("repeat must be a whole number from 1 to 100"))?,
             };
-            let mut pressed = desktop.press_key(key, &modifiers);
-            for _ in 1..repeat {
-                if pressed.is_err() || user_stop::stopped() {
-                    break;
+            let mut between = || {
+                if user_stop::stopped() {
+                    return false;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
                 if escape {
                     user_stop::agent_sent_escape();
                 }
-                pressed = desktop.press_key(key, &modifiers);
-            }
+                true
+            };
+            let pressed = desktop.press_key_repeat(key, &modifiers, repeat as u32, &mut between);
             if escape {
                 user_stop::agent_sent_escape();
             }
