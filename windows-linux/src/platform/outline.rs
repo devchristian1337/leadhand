@@ -129,6 +129,8 @@ pub fn offscreen_line(skipped: usize) -> String {
 /// `offscreen_line` for a read whose provider already left most off-screen
 /// elements out, so only those the walk met itself were counted: the count
 /// is a lower bound, and some may have been left out even when it is 0.
+/// Only the Windows backend has such a provider filter.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn offscreen_line_at_least(skipped: usize) -> String {
     if skipped == 0 {
         return "… off-screen elements, if any, were skipped; scroll, or pass offscreen=true to list them".to_string();
