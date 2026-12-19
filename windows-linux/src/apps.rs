@@ -6,6 +6,8 @@
 //! without touching Win32 or X11 directly.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use xcap::Window;
 
@@ -132,6 +134,84 @@ pub fn resolve_pid(query: &str) -> Result<u32> {
     if let Ok(pid) = query.parse::<u32>() {
         return Ok(pid);
     }
+    let key = query.to_lowercase();
+    if let Some(pid) = cached_pid(&key) {
+        return Ok(pid);
+    }
+    let pid = resolve_by_enumeration(query)?;
+    remember_pid(key, pid);
+    Ok(pid)
+}
+
+/// How long a name stays resolved without enumerating every window again.
+/// Short, so a second instance launched meanwhile soon makes the name
+/// ambiguous again, as it would be on a fresh lookup.
+const PID_CACHE_TTL: Duration = Duration::from_secs(10);
+
+static PID_CACHE: Mutex<Option<HashMap<String, (u32, Instant)>>> = Mutex::new(None);
+
+/// The pid `key` resolved to recently, if that process still has a visible
+/// top-level window. Enumerating every window through xcap costs far more
+/// than that check, and one tool call can resolve the same name several
+/// times (policy, the read, return_state).
+fn cached_pid(key: &str) -> Option<u32> {
+    let mut cache = PID_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let map = cache.get_or_insert_with(HashMap::new);
+    let (pid, at) = *map.get(key)?;
+    if at.elapsed() <= PID_CACHE_TTL && still_has_windows(pid) {
+        return Some(pid);
+    }
+    map.remove(key);
+    None
+}
+
+fn remember_pid(key: String, pid: u32) {
+    let mut cache = PID_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let map = cache.get_or_insert_with(HashMap::new);
+    map.retain(|_, (_, at)| at.elapsed() <= PID_CACHE_TTL);
+    map.insert(key, (pid, Instant::now()));
+}
+
+/// The process is alive and has at least one visible top-level window.
+#[cfg(windows)]
+fn still_has_windows(pid: u32) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    use windows::core::BOOL;
+
+    struct Search {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` is the `&mut Search` passed to EnumWindows below,
+        // which outlives the enumeration.
+        let search = unsafe { &mut *(param.0 as *mut Search) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == search.pid && unsafe { IsWindowVisible(window) }.as_bool() {
+            search.found = true;
+            // Zero stops the enumeration (EnumWindows then reports an error,
+            // which is ignored).
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { pid, found: false };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    search.found
+}
+
+/// The process is alive. Listing its windows would take the same X11
+/// enumeration the cache saves, so a live pid is taken on trust for the
+/// cache's short lifetime.
+#[cfg(not(windows))]
+fn still_has_windows(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// `resolve_pid` the slow way: enumerate every window and match the name.
+fn resolve_by_enumeration(query: &str) -> Result<u32> {
 
     // Minimal window managers (WSLg among them) do not publish the EWMH
     // properties window enumeration needs. Keep the guidance rather than
@@ -249,6 +329,14 @@ mod tests {
         assert_eq!(readable_app_name(r"C:\Tools\thing.EXE"), "thing");
         assert_eq!(readable_app_name("Google Chrome"), "Google Chrome", "a real name is kept");
         assert_eq!(readable_app_name("Setup.exe"), "Setup.exe", "only a path is shortened");
+    }
+
+    #[test]
+    fn a_cached_name_whose_process_is_gone_is_looked_up_again() {
+        super::remember_pid("ghost-app-xyzzy".into(), 0xFFFF_FFF0);
+        assert_eq!(super::cached_pid("ghost-app-xyzzy"), None);
+        let cache = super::PID_CACHE.lock().unwrap();
+        assert!(!cache.as_ref().unwrap().contains_key("ghost-app-xyzzy"), "the stale entry is dropped");
     }
 
     #[test]
