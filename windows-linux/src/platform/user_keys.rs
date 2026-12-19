@@ -18,8 +18,8 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, SendInput, VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, SetWindowsHookExW,
@@ -89,20 +89,18 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
 
 /// Wait until the user has stopped typing (no key held, no key of theirs for
 /// USER_PAUSE_MS), so a held Shift or Ctrl of theirs cannot change the agent's
-/// keys. Before the hook has seen a key, any input counts, as it is all the
-/// system can tell.
+/// keys. Only the user's keys count: the system's last-input time also moves
+/// for the agent's own SendInput and for every mouse move, so reading it made
+/// each press_key or type_text wait out the pause after the agent's previous
+/// keys, and up to the whole limit while the user moved the mouse. A hook that
+/// has not seen a user key yet means the user has not typed; without the hook
+/// only the key state can tell, and a key held is what matters.
 pub fn wait_for_pause() {
     let hooked = hooked();
     let start = Instant::now();
     while start.elapsed() < USER_PAUSE_LIMIT {
-        let now = unsafe { GetTickCount() };
         let last = LAST_USER_KEY.load(Ordering::Relaxed);
-        let idle = if hooked && last != 0 {
-            now.wrapping_sub(last)
-        } else {
-            let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-            if unsafe { GetLastInputInfo(&mut info) }.as_bool() { now.wrapping_sub(info.dwTime) } else { u32::MAX }
-        };
+        let idle = if hooked && last != 0 { unsafe { GetTickCount() }.wrapping_sub(last) } else { u32::MAX };
         // 0x07 and below are mouse buttons and cancel, not keys.
         let key_held = (0x08..=0xFE).any(|vk| unsafe { GetAsyncKeyState(vk) } < 0);
         if idle >= USER_PAUSE_MS && !key_held {
