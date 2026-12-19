@@ -680,7 +680,9 @@ pub fn matching_lines(listing: &str) -> Vec<&str> {
 /// Poll `probe` (a filtered read returning its listing) every `interval` until
 /// the condition holds or `timeout` passes. Checks once even at 0 ms. `stopped`
 /// ends the wait early (the user pressed Escape twice). Returns the elapsed
-/// time and the last listing, or an error to show the model.
+/// time and the last listing, or an error to show the model. wait_for paces
+/// its polls itself through `poll_until_with`.
+#[cfg(test)]
 pub fn poll_until(
     state: WaitState,
     timeout: Duration,

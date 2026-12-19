@@ -117,6 +117,13 @@ struct Batch {
     /// for a File Explorer window. What is off screen is still left out by
     /// the walk, by the same rules; it is just already fetched.
     tree: UICacheRequest,
+    /// `tree` without what UIA reports off screen, left out by the provider
+    /// so it is never fetched: a long page or list costs its visible part.
+    /// Menus, tooltips, windows and dialogs stay in even when they report
+    /// off screen, as the walk never skips them. Used when the walk would
+    /// prune off-screen elements anyway; the walk's own check still runs
+    /// on what comes back. `None` if the condition could not be built.
+    visible_tree: Option<UICacheRequest>,
 }
 
 /// The properties `Node::cached` reads.
@@ -195,6 +202,28 @@ impl WindowsDesktop {
         Some(request)
     }
 
+    /// `tree_request` filtered to the control view minus what reports off
+    /// screen (see `Batch::visible_tree`).
+    fn visible_tree_request(automation: &UIAutomation) -> Option<UICacheRequest> {
+        let request = Self::tree_request(automation)?;
+        let control_type = |id: i32| automation.create_property_condition(UIProperty::ControlType, Variant::from(id), None);
+        let on_screen = automation.create_property_condition(UIProperty::IsOffscreen, Variant::from(false), None).ok()?;
+        // Menu, ToolTip and Window, as `Node::floats` lists them.
+        let floats = automation.create_or_condition(
+            automation.create_or_condition(control_type(50009).ok()?, control_type(50022).ok()?).ok()?,
+            control_type(50032).ok()?,
+        ).ok()?;
+        let mut kept = automation.create_or_condition(on_screen, floats).ok()?;
+        // IsDialog needs Windows 10 1809; without it, dialogs that are not
+        // windows go the way of any other element.
+        if let Ok(dialog) = automation.create_property_condition(UIProperty::IsDialog, Variant::from(true), None) {
+            kept = automation.create_or_condition(kept, dialog).ok()?;
+        }
+        let filter = automation.create_and_condition(automation.get_control_view_condition().ok()?, kept).ok()?;
+        request.set_tree_filter(filter).ok()?;
+        Some(request)
+    }
+
     fn batch_request(automation: &UIAutomation) -> Option<Batch> {
         let request = Self::property_request(automation)?;
         // Rows as `Node::is_row` defines them: ListItem, TreeItem, DataItem.
@@ -209,6 +238,7 @@ impl WindowsDesktop {
         Some(Batch {
             request,
             tree: Self::tree_request(automation)?,
+            visible_tree: Self::visible_tree_request(automation),
             all: automation.create_true_condition().ok()?,
             without_hidden_rows,
             hidden_rows,
@@ -1253,9 +1283,38 @@ impl WindowsDesktop {
         (nodes, 0)
     }
 
+    /// The whole-tree request a walk uses: without the off-screen part when
+    /// it will `prune` that anyway. The flag says the off-screen part was
+    /// left out.
+    fn tree_for(&self, prune: bool) -> Option<(&UICacheRequest, bool)> {
+        let batch = self.batch.as_ref()?;
+        match &batch.visible_tree {
+            Some(visible) if prune => Some((visible, true)),
+            _ => Some((&batch.tree, false)),
+        }
+    }
+
     /// A top-level window as the root of a walk, with its whole tree when
-    /// the provider can hand it over in one go.
-    fn window_node(&self, window: HWND) -> Option<Node> {
+    /// the provider can hand it over in one go; without its off-screen part
+    /// when the walk will `prune` it. The flag says that part was left out.
+    fn window_node(&self, window: HWND, prune: bool) -> Option<(Node, bool)> {
+        let handle = Handle::from(window.0 as isize);
+        if let Some((tree, filtered)) = self.tree_for(prune)
+            && filtered
+            && let Ok(element) = self.automation.element_from_handle_build_cache(handle, tree)
+        {
+            // A window that reports itself off screen as a whole (some
+            // providers do while it is partly outside the display) would
+            // come back empty; read it whole instead.
+            if element.get_cached_children().is_ok_and(|children| !children.is_empty()) {
+                return Some((Node::in_tree(element), true));
+            }
+        }
+        self.whole_window_node(window).map(|node| (node, false))
+    }
+
+    /// `window_node` with nothing left out.
+    fn whole_window_node(&self, window: HWND) -> Option<Node> {
         let handle = Handle::from(window.0 as isize);
         if let Some(batch) = &self.batch {
             if let Ok(element) = self.automation.element_from_handle_build_cache(handle, &batch.tree) {
@@ -1414,17 +1473,34 @@ impl WindowsDesktop {
             .collect()
     }
 
-    /// Whether a dialog found during the walk still blocks its window when
-    /// read again live: it still exists, is still a modal dialog, and is on
-    /// screen inside the window. UIA trees (Chrome's above all, right after a
-    /// tab switch) can hand back a dialog that is already gone or hidden; that
-    /// one must not scope the read to nothing (#44).
-    fn dialog_still_blocks(window: HWND, dialog: &UIElement) -> bool {
-        let live = Node::live(dialog.clone());
-        if !live.dialog || live.offscreen {
+    /// A dialog found during the walk, read again with its whole tree, when
+    /// it still blocks its window: it still exists, is still a modal dialog,
+    /// and is on screen inside the window. UIA trees (Chrome's above all,
+    /// right after a tab switch) can hand back a dialog that is already gone
+    /// or hidden; that one must not scope the read to nothing (#44). One
+    /// cached request both checks it and fetches what the second pass walks.
+    fn refresh_dialog(&self, window: HWND, dialog: &UIElement, prune: bool) -> Option<Node> {
+        let cached = || {
+            let batch = self.batch.as_ref()?;
+            let (tree, filtered) = self.tree_for(prune)?;
+            if let Ok(element) = dialog.build_updated_cache(tree) {
+                return Some(Node::in_tree(element));
+            }
+            if filtered && let Ok(element) = dialog.build_updated_cache(&batch.tree) {
+                return Some(Node::in_tree(element));
+            }
+            dialog.build_updated_cache(&batch.request).ok().map(Node::cached)
+        };
+        let fresh = cached().unwrap_or_else(|| Node::live(dialog.clone()));
+        Self::dialog_still_blocks(window, &fresh).then_some(fresh)
+    }
+
+    /// Whether a freshly read dialog blocks its window (see `refresh_dialog`).
+    fn dialog_still_blocks(window: HWND, dialog: &Node) -> bool {
+        if !dialog.dialog || dialog.offscreen {
             return false;
         }
-        let Some(bounds) = live.bounds.filter(Bounds::has_area) else {
+        let Some(bounds) = dialog.bounds.filter(Bounds::has_area) else {
             return false;
         };
         let mut rect = RECT::default();
@@ -1449,6 +1525,7 @@ impl WindowsDesktop {
 }
 
 /// One element's properties, read in a batch (`cached`) or one by one (`live`).
+#[derive(Clone)]
 struct Node {
     element: UIElement,
     control_type: String,
@@ -2215,8 +2292,18 @@ impl Desktop for WindowsDesktop {
         let mut sections: Vec<(String, usize)> = Vec::new();
         // Which dialogs scoped the read, named in the note (#44).
         let mut blockers: Vec<String> = Vec::new();
+        // Whether the walk prunes what is off screen in a window (see `walk`),
+        // so the provider may leave it out to begin with.
+        let prune = |window: &WindowInfo| !options.offscreen && !window.minimized;
+        // The provider left off-screen elements out of some window, so the
+        // walk could not count them all.
+        let mut filtered = false;
+        // Each window's root with its tree, kept for a second pass.
+        let mut roots: HashMap<isize, Node> = HashMap::new();
         for window in &windows {
-            let Some(root) = self.window_node(window.hwnd) else { continue };
+            let Some((root, left_out)) = self.window_node(window.hwnd, prune(window)) else { continue };
+            filtered |= left_out;
+            roots.insert(window.hwnd.0 as isize, root.clone());
             let window = WindowInfo { title: root.name.clone(), ..window.clone() };
             if scoped {
                 blockers.push(outline::dialog_label(
@@ -2238,9 +2325,12 @@ impl Desktop for WindowsDesktop {
         // second Chrome window, say) take input as before and stay whole (#44).
         let mut ocr_window = scoped.then(|| windows[0].hwnd);
         let mut ocr_clip: Option<Bounds> = None;
-        let dialogs: Vec<(WindowInfo, UIElement)> = std::mem::take(&mut walk.dialogs)
+        let dialogs: Vec<(WindowInfo, Node)> = std::mem::take(&mut walk.dialogs)
             .into_iter()
-            .filter(|(window, dialog)| Self::dialog_still_blocks(window.hwnd, dialog))
+            .filter_map(|(window, dialog)| {
+                let fresh = self.refresh_dialog(window.hwnd, &dialog, prune(&window))?;
+                Some((window, fresh))
+            })
             .collect();
         if !dialogs.is_empty() {
             self.registry.clear();
@@ -2249,10 +2339,12 @@ impl Desktop for WindowsDesktop {
             blockers.clear();
             scoped = true;
             for window in &windows {
-                let in_window: Vec<&(WindowInfo, UIElement)> =
+                let in_window: Vec<&(WindowInfo, Node)> =
                     dialogs.iter().filter(|(owner, _)| owner.hwnd == window.hwnd).collect();
                 if in_window.is_empty() {
-                    let Some(root) = self.window_node(window.hwnd) else { continue };
+                    // Walked again from the tree the first pass fetched: no
+                    // window is read twice.
+                    let Some(root) = roots.get(&(window.hwnd.0 as isize)).cloned() else { continue };
                     let window = WindowInfo { title: root.name.clone(), ..window.clone() };
                     sections.push((
                         format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd)),
@@ -2261,18 +2353,9 @@ impl Desktop for WindowsDesktop {
                     self.walk_root(&mut walk, &root, &window);
                     continue;
                 }
-                for (window, dialog) in in_window {
-                    let dialog = dialog.clone();
-                    let root = match &self.batch {
-                        Some(batch) => {
-                            dialog
-                                .build_updated_cache(&batch.tree)
-                                .map(Node::in_tree)
-                                .or_else(|_| dialog.build_updated_cache(&batch.request).map(Node::cached))
-                                .unwrap_or_else(|_| Node::live(dialog))
-                        }
-                        None => Node::live(dialog),
-                    };
+                for (window, root) in in_window {
+                    // Read with its tree when it was checked.
+                    let root = root.clone();
                     if ocr_window.is_none() {
                         ocr_window = Some(window.hwnd);
                         ocr_clip = root.bounds.filter(Bounds::has_area);
@@ -2339,7 +2422,9 @@ impl Desktop for WindowsDesktop {
             lines.push(header.clone());
             lines.extend(walk.rows[*start..end].iter().cloned());
         }
-        if walk.skipped > 0 {
+        if filtered {
+            lines.push(outline::offscreen_line_at_least(walk.skipped));
+        } else if walk.skipped > 0 {
             lines.push(outline::offscreen_line(walk.skipped));
         }
         if !ocr_rows.is_empty() {
