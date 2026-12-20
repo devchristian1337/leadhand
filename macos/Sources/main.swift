@@ -1867,13 +1867,44 @@ func clickText(_ id: String, _ text: OCRText, clickCount: Int, button: ClickButt
     return "clicked \(where_) by posting to its app"
 }
 
-func toolTypeText(_ args: [String: Any]) -> String {
-    guard let text = args["text"] as? String else { return "error: missing required argument 'text'" }
+/// type_text and press_key with `app`: aim the keys at that app without a
+/// read, click or activate_app call first, so a known flow (new tab, type,
+/// Return) is one run_steps call. The app becomes the one later keys go to,
+/// and the one `return_state` reads unless it was already the app last read.
+/// A blank `app` counts as none, as in the Rust server. Returns the arguments
+/// to go on with, or the error to return.
+func targetKeyApp(_ args: [String: Any]) -> Result<[String: Any], String> {
+    guard let raw = args["app"] as? String else { return .success(args) }
+    let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    var aimed = args
+    guard !query.isEmpty else {
+        aimed["app"] = nil
+        return .success(aimed)
+    }
+    guard let resolved = resolveApp(query) else { return .failure("error: no running app matching \(query)") }
+    if let refusal = PolicyStore.checkApp(resolved.app) { return .failure(refusal) }
+    let pid = resolved.app.processIdentifier
+    Registry.targetPid = pid
+    if (lastAppStateArgs?["app"] as? String) != String(pid) {
+        lastAppStateArgs = ["app": String(pid)]
+    }
+    // Pinned to the pid, so the keys cannot go to another instance of the app.
+    aimed["app"] = String(pid)
+    return .success(aimed)
+}
+
+func toolTypeText(_ given: [String: Any]) -> String {
+    guard let text = given["text"] as? String else { return "error: missing required argument 'text'" }
     // Remote control types into whatever the machine has focused, which is
     // what the person watching its screen expects: they just clicked there.
     if RemoteControl.isEnabled {
         RemoteControl.typeText(text)
         return "typed \(text.count) characters"
+    }
+    let args: [String: Any]
+    switch targetKeyApp(given) {
+    case .failure(let message): return message
+    case .success(let aimed): args = aimed
     }
     var element: AXUIElement?
     var textPid: pid_t?
@@ -1956,11 +1987,11 @@ func toolTypeText(_ args: [String: Any]) -> String {
     return "typed \(text.count) characters"
 }
 
-func toolPressKey(_ args: [String: Any]) -> String {
-    guard let key = args["key"] as? String else { return "error: missing required argument 'key'" }
-    let mods = (args["modifiers"] as? [String]) ?? []
+func toolPressKey(_ given: [String: Any]) -> String {
+    guard let key = given["key"] as? String else { return "error: missing required argument 'key'" }
+    let mods = (given["modifiers"] as? [String]) ?? []
     var times = 1
-    if let raw = args["repeat"], !(raw is NSNull) {
+    if let raw = given["repeat"], !(raw is NSNull) {
         guard let value = raw as? Int, (1...100).contains(value) else {
             return "error: repeat must be an integer from 1 to 100"
         }
@@ -1974,6 +2005,11 @@ func toolPressKey(_ args: [String: Any]) -> String {
             if let err = RemoteControl.pressKey(key, modifiers: mods) { return "error: \(err)" }
         }
         return "pressed \(mods.isEmpty ? key : mods.joined(separator: "+") + "+" + key)\(repeated)"
+    }
+    let args: [String: Any]
+    switch targetKeyApp(given) {
+    case .failure(let message): return message
+    case .success(let aimed): args = aimed
     }
     let pid: pid_t
     switch resolveTargetPid(args) {
@@ -3012,11 +3048,53 @@ private func formatSeconds(_ seconds: Double) -> String {
     seconds == seconds.rounded() ? "\(Int(seconds))s" : String(format: "%.1fs", seconds)
 }
 
+/// The wait `wait` was asked for, in seconds: `seconds`, or `ms` /
+/// `milliseconds`, default one second. Anything else is an error rather than
+/// ignored, so `{"ms": 500}` cannot quietly wait a whole second. Same rules
+/// and wording as the Rust server's wait_request.
+func waitRequest(_ args: [String: Any]) -> Result<Double, String> {
+    var seconds: Double?
+    var millis: (key: String, value: Double)?
+    // Sorted, so two conflicting keys are always named in the same order.
+    for key in args.keys.sorted() {
+        guard let raw = args[key], !(raw is NSNull) else { continue }
+        switch key {
+        case "seconds", "ms", "milliseconds":
+            // A JSON true or false arrives as an NSNumber too; it is not a duration.
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                return .failure("error: \(key) must be a number, not \(raw)")
+            }
+            if key == "seconds" {
+                seconds = number.doubleValue
+            } else if let other = millis {
+                return .failure("error: give \(other.key) or \(key), not both")
+            } else {
+                millis = (key: key, value: number.doubleValue)
+            }
+        case "return_state", "state_query", "session_id", "cursor":
+            // Keys every tool accepts, or that run_steps moves onto the last
+            // step; they are not wait's to reject.
+            continue
+        default:
+            return .failure("error: wait has no argument '\(key)' — it takes seconds or ms")
+        }
+    }
+    if let millis {
+        if seconds != nil { return .failure("error: give seconds or \(millis.key), not both") }
+        return .success(millis.value / 1000)
+    }
+    return .success(seconds ?? 1)
+}
+
 /// Blocks the request loop on purpose: the client is waiting on this call, and
 /// a pause the model asked for is exactly the time nothing else should happen.
 func toolWait(_ args: [String: Any]) -> String {
-    let requested = (args["seconds"] as? Double) ?? 1
-    guard requested.isFinite, requested > 0 else { return "error: seconds must be a positive number" }
+    let requested: Double
+    switch waitRequest(args) {
+    case .failure(let message): return message
+    case .success(let value): requested = value
+    }
+    guard requested.isFinite, requested > 0 else { return "error: the wait must be a positive number" }
     let seconds = min(requested, 30)
     // In slices, so Escape-twice from the user ends the wait at once.
     let deadline = Date().addingTimeInterval(seconds)
@@ -3026,7 +3104,8 @@ func toolWait(_ args: [String: Any]) -> String {
         if left <= 0 { break }
         usleep(useconds_t(min(left, 0.05) * 1_000_000))
     }
-    return "waited \(String(format: "%.1f", seconds))s" + (seconds < requested ? " (capped at 30s)" : "")
+    let waited = seconds < 1 ? String(format: "%.0fms", seconds * 1000) : String(format: "%.1fs", seconds)
+    return "waited \(waited)" + (seconds < requested ? " (capped at 30s)" : "")
 }
 
 func toolDrag(_ args: [String: Any]) -> String {
@@ -4866,7 +4945,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "wait_for",
-        "description": "Wait until an element matching query appears in an app (state appear, the default) or until nothing matches any more (state gone), instead of guessing with wait. It reads the app like get_app_state with that query every 200 ms and returns as soon as the condition holds, with the matching elements and fresh ids (they replace every earlier id). Times out with an error, so a run_steps list stops there. Read-only; sends no input.",
+        "description": "Wait until an element matching query appears in an app (state appear, the default) or until nothing matches any more (state gone), instead of guessing with wait. It reads the app like get_app_state with that query again whenever the app reports a change (at least once a second) and returns as soon as the condition holds, with the matching elements and fresh ids (they replace every earlier id). Times out with an error, so a run_steps list stops there. Read-only; sends no input.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -4954,7 +5033,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "type_text",
-        "description": "Type literal text as keystrokes into the field that currently has focus, optionally focusing element_id first. Use it for short entries and for fields that reject set_value; use set_value to replace a long value in one step, and press_key for shortcuts or keys such as return and tab. Never use it for a Chrome tab the agent works in (it goes to whichever Chrome window is in front, which can be the user's); use browser_type or browser_fill there. Text is inserted at the caret without clearing what is already there. It does not take over the user's keyboard: on macOS and Windows the text goes to the app you are working in, not the window the user is typing in, so do not call activate_app first. Typing into password fields is refused by default (see COMPUTER_USE_ALLOW_SECURE_FIELD_INPUT).",
+        "description": "Type literal text as keystrokes into the field that currently has focus, optionally focusing element_id first. Use it for short entries and for fields that reject set_value; use set_value to replace a long value in one step, and press_key for shortcuts or keys such as return and tab. Never use it for a Chrome tab the agent works in (it goes to whichever Chrome window is in front, which can be the user's); use browser_type or browser_fill there. Text is inserted at the caret without clearing what is already there. It does not take over the user's keyboard: on macOS and Windows the text goes to the app you are working in, not the window the user is typing in, so do not call activate_app first; pass app to name the app when nothing has targeted it yet. Typing into password fields is refused by default (see COMPUTER_USE_ALLOW_SECURE_FIELD_INPUT).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -4965,6 +5044,10 @@ let toolDefs: [[String: Any]] = [
                 "element_id": [
                     "type": "string",
                     "description": "Element to focus before typing, from get_app_state. Omit to type into whatever currently has focus.",
+                ],
+                "app": [
+                    "type": "string",
+                    "description": "App to send the keys to, as list_apps names it (name, id or pid). It takes the place of a click, get_app_state or activate_app before the first key: with it, a flow you already know (shortcut, text, return) fits one run_steps call. Omit to keep the app you are working in.",
                 ],
                 "return_state": [
                     "type": "boolean",
@@ -4987,10 +5070,14 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "press_key",
-        "description": "Press one named key, optionally with modifiers held, e.g. key='s' modifiers=['cmd'] to save or key='return' to submit. Use it for shortcuts and navigation keys; use type_text for literal text. Never use it for a Chrome tab the agent works in: it goes to whichever Chrome window is in front, which can be the user's; use browser_press_key, browser_type or browser_fill there. The key goes to the app you are working in (the one you last clicked or focused); on macOS and Windows the user can keep typing elsewhere meanwhile, so call activate_app only when nothing has targeted the app yet. Shortcuts can close windows or delete content, so confirm the target before pressing.",
+        "description": "Press one named key, optionally with modifiers held, e.g. key='s' modifiers=['cmd'] to save or key='return' to submit. Use it for shortcuts and navigation keys; use type_text for literal text. Never use it for a Chrome tab the agent works in: it goes to whichever Chrome window is in front, which can be the user's; use browser_press_key, browser_type or browser_fill there. The key goes to the app you are working in (the one you last clicked or focused); on macOS and Windows the user can keep typing elsewhere meanwhile, so when nothing has targeted the app yet, pass app (or call activate_app). Shortcuts can close windows or delete content, so confirm the target before pressing.",
         "inputSchema": [
             "type": "object",
             "properties": [
+                "app": [
+                    "type": "string",
+                    "description": "App to send the keys to, as list_apps names it (name, id or pid). It takes the place of a click, get_app_state or activate_app before the first key: with it, a flow you already know (shortcut, text, return) fits one run_steps call. Omit to keep the app you are working in.",
+                ],
                 "key": [
                     "type": "string",
                     "description": "Key name: a single character such as 's' or '/' (resolved through the current keyboard layout), or a named key: return, tab, escape, space, delete, backspace, forwarddelete, up, down, left, right, home, end, pageup, pagedown, insert, f1 to f20, punctuation names (minus, equal, leftbracket, rightbracket, backslash, semicolon, quote, comma, period, slash, grave), numpad0 to numpad9, numpadadd, numpadsubtract, numpadmultiply, numpaddivide, numpaddecimal, numpadenter",
@@ -5678,9 +5765,18 @@ let toolDefs: [[String: Any]] = [
             "properties": [
                 "seconds": [
                     "type": "number",
-                    "description": "Seconds to wait (default 1, maximum 30)",
+                    "description": "Seconds to wait (default 1, maximum 30). Give this or ms, not both",
+                ],
+                "ms": [
+                    "type": "number",
+                    "description": "Milliseconds to wait, instead of seconds (maximum 30000)",
+                ],
+                "milliseconds": [
+                    "type": "number",
+                    "description": "Same as ms",
                 ],
             ],
+            "additionalProperties": false,
         ],
         "annotations": [
             "title": "Wait",
@@ -7272,7 +7368,7 @@ let serverInfo: [String: Any] = [
 let serverCapabilities: [String: Any] = ["tools": ["listChanged": false]]
 
 /// Returned in the `initialize` result; identical in the Rust server.
-let serverInstructions = "Munim Computer Use operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf."
+let serverInstructions = "Munim Computer Use operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. Every call costs a round trip, so put a whole known flow in one run_steps: name the app on the first press_key or type_text (app), wait with a wait_for step instead of a separate call, and pass return_state with state_query to get the result back with it. On Windows an app brought forward for keys stays in front until the run_steps list ends, then the user's window comes back: a menu, command palette or popup closes when its window loses the foreground, so the keys that open one and the keys that follow belong in the same list (or after activate_app). For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf."
 
 // MARK: - Clipboard
 

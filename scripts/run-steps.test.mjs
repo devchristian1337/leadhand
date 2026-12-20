@@ -52,7 +52,7 @@ assert.equal(ok.isError, false, JSON.stringify(ok));
 const lines = texts(ok);
 assert.equal(lines[0], "ran all 3 steps");
 assert.match(lines[1], /^1\. clipboard_write: copied \d+ characters/);
-assert.match(lines[2], /^2\. wait: waited 0\.1s|^2\. wait: waited 0\.0s/);
+assert.match(lines[2], /^2\. wait: waited 50ms$/);
 assert.ok(lines[3].startsWith("3. clipboard_read: ") && lines[3].includes(marker), lines[3]);
 
 const stopped = await runSteps({
