@@ -13,7 +13,7 @@
 <p align="center">
   <a aria-label="build from source" href="#quick-start"><b>Build from source</b></a>
 &ensp;•&ensp;
-  <a aria-label="report issues" href="https://github.com/devchristian1337/munim-computer-use/issues">Report Issues</a>
+  <a aria-label="report issues" href="https://github.com/devchristian1337/leadhand/issues">Report Issues</a>
 &ensp;•&ensp;
   <a aria-label="original project" href="https://github.com/munimtechnologies/munim-computer-use">Forked from munim-computer-use</a>
 </p>

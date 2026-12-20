@@ -7481,7 +7481,7 @@ let serverInfo: [String: Any] = [
     "name": "mt-desktop",
     "title": "Leadhand",
     "version": serverVersion,
-    "websiteUrl": "https://github.com/devchristian1337/munim-computer-use",
+    "websiteUrl": "https://github.com/devchristian1337/leadhand",
 ]
 /// The tools capability, the same under every protocol revision.
 let serverCapabilities: [String: Any] = ["tools": ["listChanged": false]]
