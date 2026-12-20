@@ -316,6 +316,13 @@ pub trait Desktop {
         let _ = (app, path);
         Err(DesktopError::new("invoke_menu is not available on this platform"))
     }
+    /// Aim the keys that follow (type_text, press_key) at `app`, as a click
+    /// in it or activate_app would, for a caller that names the app on the
+    /// key call itself. The default brings the app forward; a backend that
+    /// brings the target forward only while it types just notes the window.
+    fn target_app(&mut self, app: &str) -> Result<()> {
+        self.activate_app(app).map(|_| ())
+    }
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String>;
     fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<String>;
     /// press_key `repeat` times, 15 ms apart. `between` runs before each

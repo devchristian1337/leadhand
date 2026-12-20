@@ -73,6 +73,12 @@ pub const NEVER_CHANGED: &str = "the focused control's text never changed; this 
 /// to not reflect what was typed.
 pub const UNCHANGED_LIMIT: std::time::Duration = std::time::Duration::from_millis(800);
 
+/// The same wait in an app where an earlier field never changed (VS Code and
+/// other Electron editors): the answer is known, so every later type_text
+/// there need not spend `UNCHANGED_LIMIT` finding it out again. A field that
+/// does change within it is still checked in full.
+pub const KNOWN_UNCHANGED_LIMIT: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// How long a field that grew by everything sent, yet does not hold the text,
 /// must stay still before that is the answer: the app changed what arrived
 /// (autocorrect, a dropped key replaced by a repeat), and waiting longer will
@@ -91,6 +97,10 @@ pub struct Watched<'a> {
     pub elapsed: std::time::Duration,
     /// The longest it is watched.
     pub budget: std::time::Duration,
+    /// How long a field that has not changed at all is watched:
+    /// `UNCHANGED_LIMIT`, or `KNOWN_UNCHANGED_LIMIT` in an app whose fields
+    /// have already shown they do not follow what is typed.
+    pub unchanged_limit: std::time::Duration,
 }
 
 /// The answer once there is one, or None to keep watching. Verified and
@@ -99,7 +109,7 @@ pub struct Watched<'a> {
 pub fn judge_typed(text: &str, before: Option<&str>, seen: &Watched) -> Option<TypedCheck> {
     let check = check_typed(text, before, seen.after);
     let TypedCheck::Incomplete { before: had, after, sent } = check else { return Some(check) };
-    if !seen.changed && (seen.elapsed >= UNCHANGED_LIMIT || seen.elapsed >= seen.budget) {
+    if !seen.changed && (seen.elapsed >= seen.unchanged_limit || seen.elapsed >= seen.budget) {
         return Some(TypedCheck::Unverified(NEVER_CHANGED));
     }
     if after >= had + sent && seen.stable >= STABLE_LIMIT {
@@ -214,6 +224,7 @@ mod tests {
             stable: Duration::from_millis(stable_ms),
             elapsed: Duration::from_millis(elapsed_ms),
             budget: Duration::from_millis(1600),
+            unchanged_limit: super::UNCHANGED_LIMIT,
         }
     }
 
@@ -230,6 +241,19 @@ mod tests {
         let short = Watched { budget: Duration::from_millis(500), ..watched(before, false, 500, 500) };
         assert_eq!(judge_typed("hello", before, &short), Some(TypedCheck::Unverified(NEVER_CHANGED)));
         assert!(!describe_typed(5, "", &TypedCheck::Unverified(NEVER_CHANGED)).contains("INCOMPLETE"));
+        // An app already known not to follow what is typed answers sooner,
+        // and a field there that does change is still checked in full.
+        let known = |changed, after, ms| Watched {
+            unchanged_limit: super::KNOWN_UNCHANGED_LIMIT,
+            ..watched(after, changed, ms, ms)
+        };
+        assert_eq!(judge_typed("hello", before, &known(false, before, 60)), None);
+        assert_eq!(
+            judge_typed("hello", before, &known(false, before, 120)),
+            Some(TypedCheck::Unverified(NEVER_CHANGED))
+        );
+        assert_eq!(judge_typed("hello", before, &known(true, Some("untitledhe"), 150)), None);
+        assert_eq!(judge_typed("hello", before, &known(true, Some("untitledhello"), 150)), Some(TypedCheck::Verified));
     }
 
     #[test]

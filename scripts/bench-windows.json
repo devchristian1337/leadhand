@@ -1,0 +1,236 @@
+{
+  "steps": [
+    {
+      "name": "list_apps",
+      "tool": "list_apps"
+    },
+    {
+      "name": "notepad read",
+      "tool": "get_app_state",
+      "args": {
+        "app": "Notepad"
+      }
+    },
+    {
+      "name": "notepad activate",
+      "tool": "activate_app",
+      "args": {
+        "app": "Notepad"
+      },
+      "expect": "Notepad"
+    },
+    {
+      "name": "notepad ctrl+n",
+      "tool": "press_key",
+      "args": {
+        "key": "n",
+        "modifiers": [
+          "ctrl"
+        ]
+      },
+      "expect": "Notepad"
+    },
+    {
+      "name": "notepad wait_for Untitled",
+      "tool": "wait_for",
+      "args": {
+        "app": "Notepad",
+        "query": "Untitled",
+        "timeout_ms": 5000
+      }
+    },
+    {
+      "name": "notepad type_text",
+      "tool": "type_text",
+      "args": {
+        "text": "Benchmark munim harness run {run}"
+      },
+      "expect": "Notepad"
+    },
+    {
+      "name": "notepad read query",
+      "tool": "get_app_state",
+      "args": {
+        "app": "Notepad",
+        "query": "Text editor"
+      }
+    },
+    {
+      "name": "notepad press_key x5",
+      "tool": "press_key",
+      "args": {
+        "key": "left",
+        "repeat": 5
+      },
+      "expect": "Notepad"
+    },
+    {
+      "name": "notepad type+return_state",
+      "tool": "type_text",
+      "args": {
+        "text": "!",
+        "return_state": true,
+        "state_query": "Text editor"
+      },
+      "expect": "Notepad"
+    },
+    {
+      "name": "chrome read",
+      "tool": "get_app_state",
+      "args": {
+        "app": "chrome"
+      }
+    },
+    {
+      "name": "chrome read query",
+      "tool": "get_app_state",
+      "args": {
+        "app": "chrome",
+        "query": "domenica"
+      }
+    },
+    {
+      "name": "chrome wait_for present",
+      "tool": "wait_for",
+      "args": {
+        "app": "chrome",
+        "query": "Cerca",
+        "timeout_ms": 3000
+      }
+    },
+    {
+      "name": "chrome wait_for absent 1s",
+      "tool": "wait_for",
+      "args": {
+        "app": "chrome",
+        "query": "zzqqxx-not-there",
+        "state": "gone",
+        "timeout_ms": 1000
+      }
+    },
+    {
+      "name": "vscode read",
+      "tool": "get_app_state",
+      "args": {
+        "app": "Code"
+      }
+    },
+    {
+      "name": "vscode activate",
+      "tool": "activate_app",
+      "args": {
+        "app": "Code"
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode ctrl+n",
+      "tool": "press_key",
+      "args": {
+        "key": "n",
+        "modifiers": [
+          "ctrl"
+        ]
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode type_text",
+      "tool": "type_text",
+      "args": {
+        "text": "const msg = \"Benchmark munim\";\nconsole.log(msg);"
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode palette",
+      "tool": "press_key",
+      "args": {
+        "key": "p",
+        "modifiers": [
+          "ctrl",
+          "shift"
+        ]
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode type command",
+      "tool": "type_text",
+      "args": {
+        "text": "Change Language Mode"
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode enter",
+      "tool": "press_key",
+      "args": {
+        "key": "return"
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode type language",
+      "tool": "type_text",
+      "args": {
+        "text": "JavaScript"
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode enter 2",
+      "tool": "press_key",
+      "args": {
+        "key": "return"
+      },
+      "expect": "Visual Studio Code"
+    },
+    {
+      "name": "vscode read query",
+      "tool": "get_app_state",
+      "args": {
+        "app": "Code",
+        "query": "JavaScript"
+      }
+    },
+    {
+      "name": "screenshot notepad",
+      "tool": "screenshot",
+      "args": {
+        "app": "Notepad",
+        "format": "jpeg"
+      }
+    }
+  ],
+  "setup": [
+    {
+      "name": "launch notepad",
+      "tool": "launch_app",
+      "args": {
+        "app": "Notepad"
+      },
+      "untimed": true
+    },
+    {
+      "name": "vscode ready",
+      "tool": "wait_for",
+      "args": {
+        "app": "Code",
+        "query": "Visual Studio Code",
+        "timeout_ms": 20000
+      },
+      "untimed": true
+    },
+    {
+      "name": "notepad ready",
+      "tool": "wait_for",
+      "args": {
+        "app": "Notepad",
+        "query": "Text editor",
+        "timeout_ms": 10000
+      },
+      "untimed": true
+    }
+  ]
+}

@@ -1041,6 +1041,14 @@ const QUERY_WALK_ELEMENTS: usize = 5000;
 /// context. A walk that stopped at its element budget is reported as an
 /// incomplete search, never as a definitive empty result.
 fn filter_app_state(outline: &str, query: &str, limit: usize) -> String {
+    filter_rows(outline, query, limit, false)
+}
+
+/// `filter_app_state`, for an outline that may hold only matches already
+/// (`matched`: the provider searched names and values in full). Its rows all
+/// count, also one whose printed name was cut short before the part that
+/// matched: a window titled "… - Google Chrome" past the cut is still found.
+fn filter_rows(outline: &str, query: &str, limit: usize, matched: bool) -> String {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return outline.to_string();
@@ -1066,7 +1074,7 @@ fn filter_app_state(outline: &str, query: &str, limit: usize) -> String {
     for line in body.iter().copied() {
         if context(line) {
             shown.push(line);
-        } else if !budget_marker(line) && line.to_lowercase().contains(&needle) {
+        } else if !budget_marker(line) && ((matched && !line.trim().is_empty()) || line.to_lowercase().contains(&needle)) {
             count += 1;
             if count <= limit {
                 shown.push(line);
@@ -1202,23 +1210,29 @@ fn read_app_state(
         Some(_) => StateOptions { max_elements: QUERY_WALK_ELEMENTS, ..options },
         None => options,
     };
-    // Let the provider find the matches when the query is about names and
-    // values only; a full read is the fallback.
-    let searched = match query {
-        Some(query) if provider_searchable(query) => desktop.search_app_state(app, &options, query.trim()),
-        _ => None,
-    };
-    let outline = match searched {
-        Some(outline) => outline?,
-        None => desktop.get_app_state(app, &walk)?,
-    };
+    let outline = desktop.get_app_state(app, &walk)?;
     *LAST_READ.lock().unwrap_or_else(|poison| poison.into_inner()) =
         Some(LastRead { app: app.to_string(), options });
-    Ok(match query {
-        Some(query) => filter_app_state(&outline, query, options.max_elements),
-        None => outline,
-    })
+    let Some(query) = query else { return Ok(outline) };
+    let filtered = filter_app_state(&outline, query, options.max_elements);
+    // One whole-tree read and a text filter is the fast way to search: about
+    // 25 ms on a web page, where asking the provider to match names and
+    // values took 35 to 70. The provider search is for what that filter
+    // cannot see, and only when it found nothing (its ids are then not in
+    // use): elements past the walk's budget, and names the outline cut short
+    // before the part that matches (a window titled "… - Google Chrome").
+    if filtered.contains(NO_MATCHES)
+        && provider_searchable(query)
+        && (outline.contains("… truncated at ") || outline.contains("…\""))
+        && let Some(found) = desktop.search_app_state(app, &options, query.trim())
+    {
+        return Ok(filter_rows(&found?, query, options.max_elements, true));
+    }
+    Ok(filtered)
 }
+
+/// How `filter_rows` reports that nothing matched.
+const NO_MATCHES: &str = " — 0 matching elements";
 
 fn last_read() -> Option<(String, StateOptions)> {
     LAST_READ
@@ -1237,6 +1251,25 @@ fn watch_for_state(desktop: &mut (dyn Desktop + '_)) -> Option<settle::Watch> {
     }
     let (app, _) = last_read()?;
     settle::watch(desktop.resolve_pid(&app).ok()?)
+}
+
+/// type_text and press_key with `app`: aim the keys at that app without a
+/// read, click or activate_app call first, so a known flow (new tab, type,
+/// Return) is one run_steps call. The app also becomes the one `return_state`
+/// reads when nothing has been read yet.
+fn target_key_app(desktop: &mut (dyn Desktop + '_), args: &Value) -> Result<(), DesktopError> {
+    let Some(app) = arg_str(args, "app").filter(|app| !app.trim().is_empty()) else { return Ok(()) };
+    let app = resolve_app_query(app)?;
+    check_app_policy(desktop, &app)?;
+    desktop.target_app(&app)?;
+    let mut last = LAST_READ.lock().unwrap_or_else(|poison| poison.into_inner());
+    if last.as_ref().is_none_or(|read| read.app != app) {
+        *last = Some(LastRead {
+            app,
+            options: StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr: OcrMode::parse(None)? },
+        });
+    }
+    Ok(())
 }
 
 /// The text `return_state` appends after an action.
@@ -1471,12 +1504,14 @@ fn run_desktop_tool(
         "type_text" => {
             let text = arg_str(args, "text")
                 .ok_or_else(|| DesktopError::new("missing required argument 'text'"))?;
+            target_key_app(desktop, args)?;
             let element = arg_str(args, "element_id").map(element_id).transpose()?;
             desktop.type_text(text, element)?
         }
         "press_key" => {
             let key = arg_str(args, "key")
                 .ok_or_else(|| DesktopError::new("missing required argument 'key'"))?;
+            target_key_app(desktop, args)?;
             let modifiers: Vec<String> = args
                 .get("modifiers")
                 .and_then(Value::as_array)
@@ -1887,6 +1922,19 @@ mod tests {
     }
 
     // One test, because return_state reads the process-wide "last app read".
+    #[test]
+    fn provider_matched_rows_count_even_when_their_printed_name_was_cut() {
+        let outline = "chrome (pid 1), 1 window(s)
+
+── window 0: \"A long title …\"  window_id=7
+  Window \"A long title …\"
+  [e1] Button \"Chrome\"";
+        let plain = super::filter_rows(outline, "chrome", 800, false);
+        assert!(plain.contains("1 matching element") && !plain.contains("Window \"A long"), "{plain}");
+        let matched = super::filter_rows(outline, "chrome", 800, true);
+        assert!(matched.contains("2 matching elements") && matched.contains("Window \"A long title …\""), "{matched}");
+    }
+
     #[test]
     fn return_state_appends_a_fresh_read_of_the_last_app() {
         let mut desktop = FakeDesktop::default();

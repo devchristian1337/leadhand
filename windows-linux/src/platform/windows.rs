@@ -94,6 +94,9 @@ pub struct WindowsDesktop {
     /// delivered in the background and leave the user's window in front, so
     /// keystrokes that follow are steered here instead of to the foreground.
     input_window: Option<isize>,
+    /// Apps (pids) where a field read back while typing never changed: their
+    /// later type_text calls answer "not read back" without the long watch.
+    unfollowed: std::collections::HashSet<u32>,
 }
 
 /// The foreground, lent to the agent's window by `borrow_foreground`.
@@ -162,6 +165,7 @@ impl WindowsDesktop {
             registry: HashMap::new(),
             batch,
             input_window: None,
+            unfollowed: std::collections::HashSet::new(),
         })
     }
 
@@ -2313,6 +2317,11 @@ fn text_runs(text: &str, size: usize) -> Vec<&str> {
 /// document), is paced by time instead: about a millisecond a character.
 fn send_paced(text: &str, field: Option<&UIElement>, before: Option<&str>) -> Result<()> {
     use std::time::{Duration, Instant};
+    // A Win32 Edit or RichEdit takes the characters themselves, in order and
+    // one at a time: nothing to pace and nothing it can garble.
+    if let Some(edit) = native_edit(text) {
+        return send_chars(edit, text);
+    }
     // A Tab moves focus out of the field, so the field cannot show what follows it.
     let mut watch = field.filter(|_| before.is_some() && !text.contains('\t'));
     let mut last = before.map(typed::comparable_len).unwrap_or(0);
@@ -2379,6 +2388,91 @@ fn single_line_field(field: &UIElement, value: Option<&str>) -> bool {
     }
 }
 
+/// The focused control and the window in front, as its own thread sees them.
+fn focused_window() -> Option<HWND> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return None;
+        }
+        let thread = GetWindowThreadProcessId(foreground, None);
+        let mut info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+            cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(thread, &mut info).ok()?;
+        (!info.hwndFocus.0.is_null()).then_some(info.hwndFocus)
+    }
+}
+
+/// Whether a window class is a Win32 Edit or a RichEdit of any version
+/// (RICHEDIT50W, RichEditD2DPT in Windows 11 Notepad, ...).
+fn is_edit_class(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class == "edit" || class.contains("richedit")
+}
+
+/// The focused control when `text` can go to it as characters (WM_CHAR)
+/// rather than keystrokes: a Win32 Edit or RichEdit, and text that means the
+/// same either way. A Tab is a key (it moves focus), other control characters
+/// are shortcuts, and a line break is only text in a multi-line edit: in a
+/// single-line one Return is the dialog's default button.
+///
+/// Windows 11 Notepad turned keystroke bursts into repeats of a later
+/// character ("Benchmark munim harness" into "Benchmark uunim        ") when
+/// they arrived while it was busy, however they were paced; characters sent
+/// to the control itself arrive whole and in order.
+fn native_edit(text: &str) -> Option<HWND> {
+    if text.chars().any(|c| c.is_control() && c != '\r' && c != '\n') {
+        return None;
+    }
+    let focus = focused_window()?;
+    if !is_edit_class(&WindowsDesktop::class_name(focus)) {
+        return None;
+    }
+    let style = unsafe { GetWindowLongW(focus, GWL_STYLE) } as u32;
+    const ES_MULTILINE: u32 = 0x0004;
+    const ES_READONLY: u32 = 0x0800;
+    if style & ES_READONLY != 0 || (text.contains(['\r', '\n']) && style & ES_MULTILINE == 0) {
+        return None;
+    }
+    Some(focus)
+}
+
+/// The WM_CHAR code units `text` is typed as: UTF-16, with every line break
+/// (CR, LF or CRLF) one Return.
+fn char_units(text: &str) -> Vec<u16> {
+    let mut units = Vec::with_capacity(text.len());
+    let mut previous = '\0';
+    for character in text.chars() {
+        let after_cr = previous == '\r';
+        previous = character;
+        match character {
+            '\n' if after_cr => {}
+            '\r' | '\n' => units.push(0x0D),
+            _ => units.extend_from_slice(character.encode_utf16(&mut [0u16; 2])),
+        }
+    }
+    units
+}
+
+/// Type `text` into an Edit or RichEdit as characters. Each is sent and
+/// answered before the next, so the control cannot fall behind.
+fn send_chars(edit: HWND, text: &str) -> Result<()> {
+    const WM_CHAR: u32 = 0x0102;
+    for unit in char_units(text) {
+        let answered = unsafe {
+            SendMessageTimeoutW(edit, WM_CHAR, WPARAM(unit as usize), LPARAM(1), SMTO_ABORTIFHUNG, 2000, None)
+        };
+        if answered.0 == 0 {
+            return Err(DesktopError::new(
+                "the app stopped answering while the text was being typed — look at the field before going on",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Let the thread that owns the focused control handle what is queued for it
 /// (the focus change just made, say) before keys arrive. `borrow_foreground`
 /// does this when it brings a window forward; this is for the window already
@@ -2416,7 +2510,13 @@ fn typing_settle(text: &str) -> std::time::Duration {
 /// unverified rather than incomplete; and one that grew by everything sent but
 /// holds something else and has been still for `typed::STABLE_LIMIT`. Anything
 /// short of verified waits at least `settle`, the fixed pause typing always had.
-fn await_typed(field: Option<&UIElement>, text: &str, before: Option<&str>, settle: std::time::Duration) -> typed::TypedCheck {
+fn await_typed(
+    field: Option<&UIElement>,
+    text: &str,
+    before: Option<&str>,
+    settle: std::time::Duration,
+    unfollowed: bool,
+) -> typed::TypedCheck {
     use std::time::{Duration, Instant};
     let start = Instant::now();
     let unverified = |check| {
@@ -2442,6 +2542,7 @@ fn await_typed(field: Option<&UIElement>, text: &str, before: Option<&str>, sett
             stable: still_since.elapsed(),
             elapsed: start.elapsed(),
             budget,
+            unchanged_limit: if unfollowed { typed::KNOWN_UNCHANGED_LIMIT } else { typed::UNCHANGED_LIMIT },
         };
         match typed::judge_typed(text, before, &seen) {
             None => {}
@@ -2906,6 +3007,20 @@ impl Desktop for WindowsDesktop {
         self.bring_window_forward(app, pid, window, None)
     }
 
+    fn target_app(&mut self, app: &str) -> Result<()> {
+        let pid = apps::resolve_pid(app)?;
+        let window = *Self::top_level_windows(pid).first().ok_or_else(|| {
+            DesktopError::new(format!("{app} (pid {pid}) has no window to send keys to"))
+        })?;
+        if unsafe { IsIconic(window) }.as_bool() {
+            // Keys only reach a window that is showing: restore it, as
+            // activate_app would.
+            self.bring_window_forward(app, pid, window, None)?;
+        }
+        self.input_window = Some(window.0 as isize);
+        Ok(())
+    }
+
     fn activate_window(&mut self, app: &str, id: u64) -> Result<String> {
         let pid = apps::resolve_pid(app)?;
         let window = HWND(id as usize as *mut _);
@@ -3316,7 +3431,7 @@ impl Desktop for WindowsDesktop {
             let before = field.as_ref().and_then(read_field);
             settle_focused();
             send_paced(text, field.as_ref(), before.as_deref())?;
-            let check = await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text));
+            let check = await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text), false);
             return Ok(typed::describe_typed(text.chars().count(), "", &check));
         }
 
@@ -3380,11 +3495,25 @@ impl Desktop for WindowsDesktop {
         // been routed (the tail still being routed would go to the user's
         // window), then until its field holds the text: an app that loses the
         // foreground can drop keys it has not handled yet.
-        let sent = send_paced(text, field.as_ref(), before.as_deref());
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(receiving, Some(&mut owner)) };
+        // An app whose fields never follow what is typed is not watched run
+        // by run, nor for long afterwards.
+        let unfollowed = self.unfollowed.contains(&owner);
+        let sent = send_paced(text, field.as_ref().filter(|_| !unfollowed), before.as_deref());
         let check = match &sent {
-            Ok(()) => await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text)),
+            Ok(()) => await_typed(field.as_ref(), text, before.as_deref(), typing_settle(text), unfollowed),
             Err(_) => typed::TypedCheck::Unverified("not sent"),
         };
+        match &check {
+            typed::TypedCheck::Unverified(why) if *why == typed::NEVER_CHANGED => {
+                self.unfollowed.insert(owner);
+            }
+            typed::TypedCheck::Verified | typed::TypedCheck::Completed { .. } => {
+                self.unfollowed.remove(&owner);
+            }
+            _ => {}
+        }
         if let Some(lent) = lent {
             // await_typed already waited out the settle, or saw the text arrive.
             self.give_foreground_back(lent, 0);
