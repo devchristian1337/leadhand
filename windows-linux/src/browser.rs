@@ -2157,7 +2157,15 @@ fn describe_read(result: &Value) -> String {
         ));
     }
     out.push_str("\n\n");
-    out.push_str(if text.is_empty() && total == 0 { "(no readable text on this page)" } else { text });
+    // A query that matched nothing says so: the page itself may be full of text.
+    let unmatched = result.get("matches").and_then(Value::as_u64) == Some(0);
+    out.push_str(if !text.is_empty() || total != 0 {
+        text
+    } else if unmatched {
+        "(no line of this page contains the query — the page may still have text: call browser_read without query, or with another word)"
+    } else {
+        "(no readable text on this page)"
+    });
     // Why an empty page is empty: not drawn, or text hidden by CSS (#63).
     if let Some(note) = result.get("note").and_then(Value::as_str) {
         out.push_str(&format!("\nnote: {note}"));
@@ -2753,6 +2761,18 @@ mod tests {
             &json!({}),
         );
         assert!(text.contains("(no readable text on this page)\nnote: Chrome is not drawing this tab"), "{text}");
+    }
+
+    #[test]
+    fn a_query_that_matches_nothing_does_not_call_the_page_empty() {
+        let text = describe(
+            "read",
+            &json!({ "title": "Alan Turing", "url": "u", "text": "", "offset": 0, "end": 0, "total": 0, "matches": 0 }),
+            &json!({ "query": "Born" }),
+        );
+        assert!(text.contains("0 matching lines"), "{text}");
+        assert!(text.contains("no line of this page contains the query"), "{text}");
+        assert!(!text.contains("no readable text"), "{text}");
     }
 
     #[test]

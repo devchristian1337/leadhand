@@ -3,7 +3,8 @@
 //! While a recording runs, every top-level tools/call is kept with its
 //! arguments, result, timing and, for an action that worked, a screenshot of
 //! the app or tab it acted on. stop_recording writes steps.json (everything)
-//! and replay.json (the actions, as a run_steps list) next to the images.
+//! and replay.json (what worked, as a run_steps list: batches unfolded, with
+//! the reads their element ids come from) next to the images.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -90,7 +91,12 @@ pub enum ShotTarget {
 pub fn after_call(tool: &str, args: &Value, is_error: bool) -> Option<ShotTarget> {
     with(|recorder| {
         let recorder = recorder.as_mut()?;
-        if let Some(app) = args.get("app").and_then(Value::as_str).filter(|app| !app.trim().is_empty() && *app != "frontmost") {
+        // A batch names its app on one of its steps (press_key's app, say).
+        let inner = args.get("steps").and_then(Value::as_array).filter(|_| tool == "run_steps");
+        let named = inner
+            .and_then(|steps| steps.iter().rev().find_map(|step| named_app(step.get("args")?)))
+            .or_else(|| named_app(args));
+        if let Some(app) = named {
             recorder.last_app = Some(app.to_string());
         }
         if !recorder.screenshots || is_error || crate::tools::is_read_only(tool) {
@@ -160,7 +166,7 @@ pub fn stop() -> Result<String, String> {
     write_json(&recorder.dir.join("steps.json"), &steps)?;
     write_json(&recorder.dir.join("replay.json"), &json!({ "steps": replay }))?;
     let count = recorder.steps.len();
-    let actions = replay.len();
+    let actions = action_count(&replay);
     let mut line = format!(
         "stopped recording: {count} step{} ({actions} action{}) in {} — steps.json, replay.json, {} screenshot{}",
         plural(count),
@@ -169,8 +175,22 @@ pub fn stop() -> Result<String, String> {
         recorder.shots,
         plural(recorder.shots)
     );
-    if actions > 20 {
+    if replay.len() > 20 {
         line.push_str(". replay.json holds more than the 20 steps one run_steps call takes: run it in parts");
+    }
+    // Asked for and not taken: say so here, not only inside steps.json.
+    let missed: Vec<&str> = recorder
+        .steps
+        .iter()
+        .filter_map(|step| step.get("screenshotError").and_then(Value::as_str))
+        .collect();
+    if let Some(first) = missed.first() {
+        line.push_str(&format!(
+            ". {} screenshot{} could not be taken ({})",
+            missed.len(),
+            plural(missed.len()),
+            first.strip_prefix("error: ").unwrap_or(first)
+        ));
     }
     Ok(line)
 }
@@ -184,31 +204,118 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     std::fs::write(path, text).map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
-/// The actions that worked, in order, as run_steps steps: reads, credential
-/// prompts, batches, scripts and the recording's own calls are left out, and
-/// so are return_state and state_query, which run_steps gives the batch.
+/// What worked, in order, as run_steps steps that can be run again.
+///
+/// A batch (run_steps) is unfolded into its own steps: an agent that follows
+/// this server's advice does nearly everything in batches, and leaving them
+/// out left a replay of "open Calculator, press 9 × 9 =" holding the launch
+/// alone. Of a batch that stopped at a failing step, the steps before it are
+/// kept.
+///
+/// Element ids come from a read, so the reads that numbered the app are part
+/// of a replay too: get_app_state, wait_for and browser_snapshot stay, and an
+/// action recorded with return_state (which run_steps only gives a batch's
+/// last step) is followed by a get_app_state of the app it acted on. Without
+/// them a replayed click named an id no read had handed out. The steps of a
+/// lesson (point_at, wait) are kept as well. Other reads, credential prompts,
+/// scripts and the recording's own calls are left out.
 pub fn replay_steps(steps: &[Value]) -> Vec<Value> {
-    steps
-        .iter()
-        .filter(|step| step.get("isError").and_then(Value::as_bool) != Some(true))
-        .filter_map(|step| {
-            let tool = step.get("tool").and_then(Value::as_str)?;
-            if !replayable(tool) {
-                return None;
+    let mut replay: Vec<Value> = Vec::new();
+    // The app the latest call named: the one a return_state read.
+    let mut app: Option<String> = None;
+    for step in steps {
+        let Some(tool) = step.get("tool").and_then(Value::as_str) else { continue };
+        let failed = step.get("isError").and_then(Value::as_bool) == Some(true);
+        let args = step.get("args").cloned().unwrap_or(json!({}));
+        if tool == "run_steps" {
+            let inner = args.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+            let done = steps_done(step.get("result").and_then(Value::as_str).unwrap_or(""), failed, inner.len());
+            for part in inner.iter().take(done) {
+                let Some(part_tool) = part.get("tool").and_then(Value::as_str) else { continue };
+                let part_args = part.get("args").cloned().unwrap_or(json!({}));
+                keep_step(&mut replay, &mut app, part_tool, &part_args, false);
             }
-            let mut args = step.get("args").cloned().unwrap_or(json!({}));
-            if let Some(map) = args.as_object_mut() {
-                map.remove("return_state");
-                map.remove("state_query");
+            if !failed && args.get("return_state").and_then(Value::as_bool) == Some(true) {
+                push_read(&mut replay, app.as_deref());
             }
-            Some(json!({ "tool": tool, "args": args }))
-        })
-        .collect()
+        } else if !failed {
+            let stateful = args.get("return_state").and_then(Value::as_bool) == Some(true);
+            keep_step(&mut replay, &mut app, tool, &args, stateful);
+        }
+    }
+    replay
+}
+
+/// Add one recorded call to a replay, if it belongs there, and the read that
+/// followed it when it was recorded with return_state.
+fn keep_step(replay: &mut Vec<Value>, app: &mut Option<String>, tool: &str, args: &Value, stateful: bool) {
+    if let Some(named) = named_app(args) {
+        *app = Some(named.to_string());
+    }
+    if !replayable(tool) {
+        return;
+    }
+    let mut args = args.clone();
+    if let Some(map) = args.as_object_mut() {
+        map.remove("return_state");
+        map.remove("state_query");
+    }
+    replay.push(json!({ "tool": tool, "args": args }));
+    if stateful && !is_read(tool) {
+        push_read(replay, app.as_deref());
+    }
+}
+
+/// The app a call names, when it names one a later read can ask for again.
+fn named_app(args: &Value) -> Option<&str> {
+    args.get("app").and_then(Value::as_str).filter(|app| !app.trim().is_empty() && *app != "frontmost")
+}
+
+/// The read a return_state stood for. Skipped when no call has named an app
+/// yet, or when a read of that app is already the replay's last step.
+fn push_read(replay: &mut Vec<Value>, app: Option<&str>) {
+    let Some(app) = app else { return };
+    let read = json!({ "tool": "get_app_state", "args": { "app": app } });
+    if replay.last() != Some(&read) {
+        replay.push(read);
+    }
+}
+
+/// How many steps of a recorded batch ran and worked, from its summary line
+/// (see `run_steps`): all of them, or those before the one that failed.
+fn steps_done(result: &str, failed: bool, total: usize) -> usize {
+    if !failed {
+        return total;
+    }
+    let first = result.lines().next().unwrap_or("");
+    let number = first
+        .strip_prefix("stopped at step ")
+        .or_else(|| first.strip_prefix("step "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|number| number.parse::<usize>().ok());
+    number.map_or(0, |failing| failing.saturating_sub(1).min(total))
+}
+
+/// Reads a replay needs: they hand out the ids its actions name.
+fn is_read(tool: &str) -> bool {
+    matches!(tool, "get_app_state" | "wait_for" | "browser_snapshot")
 }
 
 fn replayable(tool: &str) -> bool {
+    if is_read(tool) || matches!(tool, "point_at" | "wait") {
+        return true;
+    }
     !crate::tools::is_read_only(tool)
         && !matches!(tool, "run_steps" | "run_script" | "browser_request_credentials" | "start_recording" | "stop_recording")
+}
+
+/// How many of a replay's steps act, rather than read or wait.
+fn action_count(replay: &[Value]) -> usize {
+    replay
+        .iter()
+        .filter_map(|step| step.get("tool").and_then(Value::as_str))
+        .filter(|tool| !is_read(tool) && *tool != "wait")
+        .count()
 }
 
 /// Arguments as recorded: any field named like a secret is left out.
@@ -293,8 +400,12 @@ mod tests {
         assert_eq!(scrub(&args), json!({ "text": "hi", "fields": [{ "name": "a" }] }));
     }
 
+    fn tools_of(replay: &[Value]) -> Vec<&str> {
+        replay.iter().map(|step| step["tool"].as_str().unwrap()).collect()
+    }
+
     #[test]
-    fn replay_keeps_actions_that_worked_without_batches() {
+    fn replay_keeps_what_worked_with_the_reads_its_ids_come_from() {
         let steps = vec![
             json!({ "tool": "get_app_state", "args": { "app": "Calc" }, "isError": false }),
             json!({ "tool": "click", "args": { "element_id": "e3", "return_state": true, "state_query": "x" }, "isError": false }),
@@ -303,14 +414,57 @@ mod tests {
                 { "tool": "type_text", "args": { "text": "1" } },
                 { "tool": "screenshot", "args": {} },
                 { "tool": "press_key", "args": { "key": "Return" } }
-            ] }, "isError": false }),
+            ] }, "isError": false, "result": "ran all 3 steps" }),
             json!({ "tool": "browser_request_credentials", "args": { "tab_id": 1 }, "isError": false }),
             json!({ "tool": "run_script", "args": { "script": "1" }, "isError": false }),
         ];
         let replay = replay_steps(&steps);
-        let tools: Vec<&str> = replay.iter().map(|s| s["tool"].as_str().unwrap()).collect();
-        assert_eq!(tools, ["click"]);
-        assert_eq!(replay[0]["args"], json!({ "element_id": "e3" }));
+        // The read that numbered the app, the click, the read its
+        // return_state stood for, then the batch's own actions.
+        assert_eq!(tools_of(&replay), ["get_app_state", "click", "get_app_state", "type_text", "press_key"]);
+        assert_eq!(replay[1]["args"], json!({ "element_id": "e3" }));
+        assert_eq!(replay[2]["args"], json!({ "app": "Calc" }));
+        assert_eq!(action_count(&replay), 3);
+    }
+
+    // The recording of "open Calculator and work out 9 × 9" held the launch
+    // alone: its four clicks were one run_steps call.
+    #[test]
+    fn a_batch_is_replayed_step_by_step() {
+        let clicks = json!([
+            { "tool": "click", "args": { "element_id": "e33" } },
+            { "tool": "click", "args": { "element_id": "e20" } },
+            { "tool": "click", "args": { "element_id": "e33" } },
+            { "tool": "click", "args": { "element_id": "e23" } }
+        ]);
+        let steps = vec![
+            json!({ "tool": "launch_app", "args": { "app": "Calculator", "return_state": true, "state_query": "Button" }, "isError": false }),
+            json!({ "tool": "run_steps", "args": { "steps": clicks, "return_state": true, "state_query": "Display is" }, "isError": false,
+                    "result": "ran all 4 steps\n1. click: pressed e33" }),
+        ];
+        let replay = replay_steps(&steps);
+        assert_eq!(tools_of(&replay), ["launch_app", "get_app_state", "click", "click", "click", "click", "get_app_state"]);
+        assert_eq!(replay[0]["args"], json!({ "app": "Calculator" }), "return_state is the batch's to give");
+        assert_eq!(replay[1]["args"], json!({ "app": "Calculator" }), "the read the launch's return_state stood for");
+        assert_eq!(replay[5]["args"], json!({ "element_id": "e23" }));
+        assert_eq!(action_count(&replay), 5);
+    }
+
+    #[test]
+    fn a_batch_that_stopped_keeps_the_steps_before_the_failure_and_a_lesson_keeps_its_captions() {
+        let lesson = json!([
+            { "tool": "point_at", "args": { "element_id": "e14", "label": "1/3 Open Personalisation", "wait": "read", "seconds": 3 } },
+            { "tool": "click", "args": { "element_id": "e14" } },
+            { "tool": "wait_for", "args": { "app": "Settings", "query": "Colours" } },
+            { "tool": "click", "args": { "element_id": "e35" } }
+        ]);
+        let steps = vec![json!({ "tool": "run_steps", "args": { "steps": lesson }, "isError": true,
+            "result": "stopped at step 4 of 4: click failed\n1. point_at: pointed" })];
+        assert_eq!(tools_of(&replay_steps(&steps)), ["point_at", "click", "wait_for"]);
+        assert_eq!(steps_done("step 2 of 2 (click) failed", true, 2), 1);
+        assert_eq!(steps_done("stopped at step 2 of 4: click failed, so steps 3–4 did not run", true, 4), 1);
+        assert_eq!(steps_done("error: step 1: unknown tool 'nope'; nothing was run", true, 3), 0);
+        assert_eq!(steps_done("ran all 3 steps", false, 3), 3);
     }
 
     #[test]
@@ -339,7 +493,7 @@ mod tests {
         assert_eq!(steps["steps"][0]["screenshot"], json!("001-click.png"));
         assert!(dir.join("001-click.png").is_file());
         let replay: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("replay.json")).unwrap()).unwrap();
-        assert_eq!(replay["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(replay["steps"].as_array().unwrap().len(), 2, "the click and the read that followed");
         assert!(stop().unwrap_err().contains("not recording"));
         let _ = std::fs::remove_dir_all(&dir);
     }

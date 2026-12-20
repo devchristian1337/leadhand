@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC,
-    DeleteObject, DrawTextW, GdiFlush, GetDC, GetDeviceCaps, GetTextExtentPoint32W, HBITMAP,
-    HDC, HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW, GetTextExtentPoint32W,
+    HBITMAP, HDC, HGDIOBJ, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -477,7 +477,42 @@ struct Caption {
     old: HGDIOBJ,
     width: i32,
     height: i32,
+    /// The size the caption is placed by: its own, or the whole caption's
+    /// while it is still being written out, so it does not change sides of
+    /// the pointer as it grows.
+    place: (i32, i32),
     shown: bool,
+}
+
+/// A caption being written out a character at a time, the way generated text
+/// arrives, instead of appearing whole.
+struct Typing {
+    text: Vec<char>,
+    /// How many characters are on screen.
+    shown: usize,
+    started: std::time::Instant,
+    per_char: Duration,
+    /// The whole caption's size (see `Caption::place`).
+    full: (i32, i32),
+}
+
+thread_local! {
+    static TYPING: std::cell::RefCell<Option<Typing>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The timer that writes the caption out, beside the animation's timer 1.
+const TYPE_TIMER: usize = 2;
+
+/// The time one character of a caption takes to appear: 35 ms at most, and
+/// less for a long caption, so that the longest (80 characters) is written
+/// out in about 1.2 s and leaves the person time to read it.
+fn type_pace(chars: usize) -> Duration {
+    Duration::from_millis((1200 / chars.max(1) as u64).clamp(12, 35))
+}
+
+/// How many of `total` characters are written `elapsed` after the first.
+fn typed_so_far(elapsed: Duration, per_char: Duration, total: usize) -> usize {
+    ((elapsed.as_millis() / per_char.as_millis().max(1)) as usize).saturating_add(1).min(total)
 }
 
 fn caption_hwnd() -> Option<HWND> {
@@ -501,6 +536,7 @@ unsafe fn hide_caption() {
         }
     });
     CAPTION_UP.store(false, Ordering::SeqCst);
+    TYPING.with(|cell| *cell.borrow_mut() = None);
     if let Some(hwnd) = caption_hwnd() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -508,7 +544,7 @@ unsafe fn hide_caption() {
     }
 }
 
-/// Draw `text` as a rounded dark pill with white text. GDI leaves alpha at 0,
+/// Draw `text` as a rounded black pill with white text. GDI leaves alpha at 0,
 /// so text is drawn over the opaque pill colour and every pixel's alpha (and
 /// premultiplied colour) is set afterwards from the pill's shape.
 unsafe fn render_caption(text: &str) -> Option<Caption> {
@@ -575,9 +611,9 @@ unsafe fn render_caption(text: &str) -> Option<Caption> {
         let old = SelectObject(hdc, HGDIOBJ(dib.0));
         let len = (width * height * 4) as usize;
         let buf = std::slice::from_raw_parts_mut(bits as *mut u8, len);
-        // Pill colour rgb(34, 32, 60), stored BGRA.
+        // A black pill under white text, stored BGRA.
         for pixel in buf.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[60, 32, 34, 0]);
+            pixel.copy_from_slice(&[0, 0, 0, 0]);
         }
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
@@ -592,14 +628,14 @@ unsafe fn render_caption(text: &str) -> Option<Caption> {
             for x in 0..width {
                 let coverage = pill_coverage(f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(width), f64::from(height), radius);
                 let i = ((y * width + x) * 4) as usize;
-                let alpha = (coverage * 235.0).round() as u16;
+                let alpha = (coverage * 245.0).round() as u16;
                 for channel in 0..3 {
                     buf[i + channel] = ((u16::from(buf[i + channel]) * alpha + 127) / 255) as u8;
                 }
                 buf[i + 3] = alpha as u8;
             }
         }
-        Some(Caption { hdc, dib, old, width, height, shown: false })
+        Some(Caption { hdc, dib, old, width, height, place: (width, height), shown: false })
     }
 }
 
@@ -612,6 +648,55 @@ fn pill_coverage(x: f64, y: f64, width: f64, height: f64, radius: f64) -> f64 {
     (0.5 - outside).clamp(0.0, 1.0)
 }
 
+/// The work area (left, top, right, bottom) of the display the pointer is on.
+unsafe fn display_around(x: f64, y: f64) -> Option<(i32, i32, i32, i32)> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let point = POINT { x: x.round() as i32, y: y.round() as i32 };
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(())?;
+    }
+    let area = info.rcWork;
+    Some((area.left, area.top, area.right, area.bottom))
+}
+
+/// How far right of the fingertip the caption starts: clear of the hand,
+/// which reaches 13 px right of it.
+const CAPTION_RIGHT: i32 = 20;
+/// How far below the fingertip the caption's top edge is: beside the hand
+/// (which reaches 23 px below it) and a little lower than the fingertip, so
+/// the caption does not sit on the control being pointed at.
+const CAPTION_BELOW: i32 = 18;
+
+/// Where the caption's top-left corner goes for a pointer at `at`: to the
+/// right of the hand and slightly below its fingertip (`CAPTION_RIGHT`,
+/// `CAPTION_BELOW`). A caption that would run off the display's right edge goes to
+/// the left of the fingertip instead (a target near that edge used to show
+/// only the start of its caption), and one that fits on neither side is kept
+/// on the display below the hand. Likewise at the bottom edge it goes above.
+fn caption_origin(at: (f64, f64), size: (i32, i32), display: Option<(i32, i32, i32, i32)>) -> (i32, i32) {
+    const MARGIN: i32 = 6;
+    let (cx, cy) = (at.0.round() as i32, at.1.round() as i32);
+    let (width, height) = size;
+    let (mut x, mut y) = (cx + CAPTION_RIGHT, cy + CAPTION_BELOW);
+    let Some((left, top, right, bottom)) = display else { return (x, y) };
+    if x + width > right - MARGIN {
+        let beside = cx - 8 - width;
+        if beside >= left + MARGIN {
+            x = beside;
+        } else {
+            // Wider than the room on either side: under the hand, as far
+            // right as it fits.
+            x = (right - MARGIN - width).max(left + MARGIN);
+            y = cy + 34;
+        }
+    }
+    if y + height > bottom - MARGIN {
+        y = (cy - 8 - height).max(top + MARGIN);
+    }
+    (x, y)
+}
+
 /// Keep the caption beside the pointer, as visible as the pointer is.
 unsafe fn present_caption(state: &Anim) {
     let Some(hwnd) = caption_hwnd() else { return };
@@ -621,8 +706,8 @@ unsafe fn present_caption(state: &Anim) {
         let Some(caption) = slot.as_mut() else { return };
         let src = POINT { x: 0, y: 0 };
         let size = SIZE { cx: caption.width, cy: caption.height };
-        // Beside the hand, which reaches 13 px right of its fingertip and 23 px below it.
-        let dst = POINT { x: (cx + 20.0).round() as i32, y: (cy + 8.0).round() as i32 };
+        let (x, y) = caption_origin((cx, cy), caption.place, unsafe { display_around(cx, cy) });
+        let dst = POINT { x, y };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -648,6 +733,42 @@ unsafe fn present_caption(state: &Anim) {
             }
         }
     });
+}
+
+/// Write out the characters of the caption that are due. False once the
+/// caption is whole, or gone, and the timer can stop.
+unsafe fn type_step() -> bool {
+    // (the text so far, the whole caption's size, whether that is all of it)
+    let due = TYPING.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let typing = slot.as_mut()?;
+        let target = typed_so_far(typing.started.elapsed(), typing.per_char, typing.text.len());
+        if target <= typing.shown {
+            return Some(None);
+        }
+        typing.shown = target;
+        let so_far: String = typing.text[..target].iter().collect();
+        let (full, done) = (typing.full, target == typing.text.len());
+        if done {
+            *slot = None;
+        }
+        Some(Some((so_far, full, done)))
+    });
+    let Some(due) = due else { return false };
+    let Some((so_far, full, done)) = due else { return true };
+    if let Some(mut caption) = unsafe { render_caption(&so_far) } {
+        caption.place = full;
+        CAPTION.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(old) = slot.take() {
+                caption.shown = old.shown;
+                unsafe { destroy_caption(old) };
+            }
+            *slot = Some(caption);
+        });
+        STATE.with(|cell| unsafe { present_caption(&cell.borrow()) });
+    }
+    !done
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -686,12 +807,43 @@ unsafe extern "system" fn wnd_proc(
             WM_AGENT_LABEL => {
                 let label = PENDING_LABEL.lock().ok().and_then(|pending| pending.clone());
                 hide_caption();
+                let _ = KillTimer(Some(hwnd), TYPE_TIMER);
+                // Measured whole first (where it goes depends on its full
+                // width), then written out from its first character.
                 if let Some(text) = label
-                    && let Some(caption) = render_caption(&text)
+                    && let Some(whole) = render_caption(&text)
                 {
+                    let full = (whole.width, whole.height);
+                    let chars: Vec<char> = text.chars().collect();
+                    let first: String = chars.iter().take(1).collect();
+                    let caption = if chars.len() > 1 { render_caption(&first) } else { None };
+                    let caption = match caption {
+                        Some(mut started) => {
+                            destroy_caption(whole);
+                            started.place = full;
+                            TYPING.with(|cell| {
+                                *cell.borrow_mut() = Some(Typing {
+                                    per_char: type_pace(chars.len()),
+                                    text: chars,
+                                    shown: 1,
+                                    started: std::time::Instant::now(),
+                                    full,
+                                });
+                            });
+                            let _ = SetTimer(Some(hwnd), TYPE_TIMER, TICK_MS, None);
+                            started
+                        }
+                        None => whole,
+                    };
                     CAPTION.with(|cell| *cell.borrow_mut() = Some(caption));
                     CAPTION_UP.store(true, Ordering::SeqCst);
                     STATE.with(|cell| present_caption(&cell.borrow()));
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TYPE_TIMER => {
+                if !type_step() {
+                    let _ = KillTimer(Some(hwnd), TYPE_TIMER);
                 }
                 LRESULT(0)
             }
@@ -1085,5 +1237,63 @@ fn blit_cursor_png(buf: &mut [u8]) {
     for (index, &(r, g, b, a)) in cursor_rgba().iter().enumerate() {
         let index = index as i32;
         put_px(buf, index % SIDE, index / SIDE, r, g, b, a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caption_origin;
+
+    const DISPLAY: Option<(i32, i32, i32, i32)> = Some((0, 0, 1920, 1040));
+
+    #[test]
+    fn a_caption_sits_right_of_the_hand_when_it_fits() {
+        assert_eq!(caption_origin((400.0, 300.0), (300, 34), DISPLAY), (420, 318));
+        // No display to measure against: the old place.
+        assert_eq!(caption_origin((1900.0, 300.0), (300, 34), None), (1920, 318));
+    }
+
+    #[test]
+    fn a_caption_near_the_right_edge_goes_left_of_the_fingertip() {
+        // The Settings combo box of the dark-mode lesson: x 1529, a 420 px caption.
+        let (x, y) = caption_origin((1529.0, 301.0), (420, 34), DISPLAY);
+        assert_eq!((x, y), (1529 - 8 - 420, 319));
+        assert!(x >= 0 && x + 420 <= 1920, "the whole caption is on the display");
+    }
+
+    #[test]
+    fn a_caption_wider_than_either_side_goes_below_and_stays_on_the_display() {
+        let (x, y) = caption_origin((1000.0, 500.0), (1500, 34), DISPLAY);
+        assert_eq!(y, 534, "under the hand");
+        assert!(x >= 0 && x + 1500 <= 1920, "{x}");
+        // On a second display left of the primary one.
+        let left = Some((-1920, 0, 0, 1040));
+        let (x, _) = caption_origin((-30.0, 500.0), (400, 34), left);
+        assert_eq!(x, -30 - 8 - 400);
+    }
+
+    #[test]
+    fn a_caption_is_written_out_a_character_at_a_time() {
+        use super::{type_pace, typed_so_far};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // Short captions take 35 ms a character; the longest is done in about 1.2 s.
+        assert_eq!(type_pace(8), ms(35));
+        assert_eq!(type_pace(56), ms(21));
+        assert_eq!(type_pace(80), ms(15));
+        assert!(type_pace(80) * 80 <= ms(1250));
+        assert_eq!(type_pace(0), ms(35));
+        // The first character is there at once, the rest one pace apart, never past the end.
+        assert_eq!(typed_so_far(ms(0), ms(21), 56), 1);
+        assert_eq!(typed_so_far(ms(20), ms(21), 56), 1);
+        assert_eq!(typed_so_far(ms(21), ms(21), 56), 2);
+        assert_eq!(typed_so_far(ms(630), ms(21), 56), 31);
+        assert_eq!(typed_so_far(ms(60_000), ms(21), 56), 56);
+    }
+
+    #[test]
+    fn a_caption_at_the_bottom_edge_goes_above_the_pointer() {
+        let (_, y) = caption_origin((400.0, 1030.0), (300, 34), DISPLAY);
+        assert_eq!(y, 1030 - 8 - 34);
     }
 }

@@ -222,21 +222,100 @@ fn resolve_by_enumeration(query: &str) -> Result<u32> {
             error.0
         ))
     })?;
-    let lowered = query.to_lowercase();
+    if let Some(pid) = find_running(query, &apps)? {
+        return Ok(pid);
+    }
+    // One of Windows' own apps asked for by its name in another language
+    // ("Calcolatrice"): it runs under the name its Start menu gives it.
+    if let Some(name) = crate::launch::built_in_name(query)
+        && let Some(pid) = find_running(&name, &apps)?
+    {
+        return Ok(pid);
+    }
+    pick_from_matches(query, &[])
+}
+
+/// The running app `query` names: by exact name or id, by a unique part of
+/// its name, or, for a Store app, by its window behind the frame host. None
+/// when nothing matches; several matches are an error that lists them.
+fn find_running(query: &str, apps: &[AppInfo]) -> Result<Option<u32>> {
+    let lowered = query.trim().to_lowercase();
 
     let exact: Vec<&AppInfo> = apps
         .iter()
         .filter(|app| app.name.to_lowercase() == lowered || app.id == lowered)
         .collect();
     if !exact.is_empty() {
-        return pick_from_matches(query, &exact);
+        return pick_from_matches(query, &exact).map(Some);
     }
 
     let matches: Vec<&AppInfo> = apps
         .iter()
         .filter(|app| app.name.to_lowercase().contains(&lowered))
         .collect();
-    pick_from_matches(query, &matches)
+    if matches.is_empty() {
+        return Ok(hosted_pid(&lowered, apps));
+    }
+    pick_from_matches(query, &matches).map(Some)
+}
+
+/// The id list_apps gives the process that shows packaged Windows apps.
+pub const FRAME_HOST_ID: &str = "application-frame-host";
+
+/// A Store app (Calculator, Settings, Photos) shows its window through
+/// Application Frame Host, so list_apps names the host and no running app is
+/// called "Calculator": launch_app said "launched Calculator" and the next
+/// call that named it (a screenshot, a recording's capture, get_app_state)
+/// answered "no running app matches 'Calculator'". Such an app is found by
+/// its window's title instead: the host's pid, when one host window is titled
+/// like the query. `windows` is every window's pid and title.
+pub fn hosted_by_title(query: &str, apps: &[AppInfo], windows: &[(u32, String)]) -> Option<u32> {
+    let wanted = query.trim().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let hosts: Vec<u32> = apps.iter().filter(|app| app.id == FRAME_HOST_ID).map(|app| app.pid).collect();
+    let titled = |exact: bool| -> Vec<u32> {
+        let mut pids: Vec<u32> = windows
+            .iter()
+            .filter(|(pid, _)| hosts.contains(pid))
+            .filter(|(_, title)| {
+                let title = title.trim().to_lowercase();
+                if exact { title == wanted } else { title.contains(&wanted) }
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    };
+    // A window titled exactly like the app first; then one whose title
+    // holds the name, as long as that settles on one host.
+    match titled(true).as_slice() {
+        [pid] => Some(*pid),
+        _ => match titled(false).as_slice() {
+            [pid] => Some(*pid),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(windows)]
+fn hosted_pid(query: &str, apps: &[AppInfo]) -> Option<u32> {
+    if !apps.iter().any(|app| app.id == FRAME_HOST_ID) {
+        return None;
+    }
+    let windows: Vec<(u32, String)> = crate::desktop_extra::window_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (row.pid, row.title))
+        .collect();
+    hosted_by_title(query, apps, &windows)
+}
+
+#[cfg(not(windows))]
+fn hosted_pid(_: &str, _: &[AppInfo]) -> Option<u32> {
+    None
 }
 
 fn pick_from_matches(query: &str, matches: &[&AppInfo]) -> Result<u32> {
@@ -304,6 +383,28 @@ mod tests {
         assert!(message.contains("pid 14756 (1 window, \"GitHub - Google Chrome\")"), "{message}");
         assert!(message.contains("pid 28400 (1 window, \"New Tab - Google Chrome\", frontmost)"), "{message}");
         assert!(message.contains("pass the pid"), "{message}");
+    }
+
+    // launch_app said "launched Calculator", and the recording's screenshot of
+    // "Calculator" then failed with "no running app matches 'Calculator'".
+    #[test]
+    fn a_store_app_is_found_by_its_window_behind_the_frame_host() {
+        let mut host = chrome(19008, "Calculator", false);
+        host.name = "Application Frame Host".into();
+        host.id = super::FRAME_HOST_ID.into();
+        let apps = [host, chrome(15840, "GitHub - Google Chrome", true)];
+        let windows = [
+            (19008, "Calculator".to_string()),
+            (19008, "Impostazioni".to_string()),
+            (15840, "Calculator - Google Search - Google Chrome".to_string()),
+        ];
+        assert_eq!(super::hosted_by_title("calculator", &apps, &windows), Some(19008));
+        assert_eq!(super::hosted_by_title(" Impostazioni ", &apps, &windows), Some(19008));
+        assert_eq!(super::hosted_by_title("impost", &apps, &windows), Some(19008), "part of a title");
+        assert_eq!(super::hosted_by_title("photos", &apps, &windows), None);
+        assert_eq!(super::hosted_by_title("", &apps, &windows), None);
+        // A window titled like the app in an ordinary process is not a hosted app.
+        assert_eq!(super::hosted_by_title("github", &apps, &windows), None);
     }
 
     #[test]

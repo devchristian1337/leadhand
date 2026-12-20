@@ -593,6 +593,28 @@ pub fn is_frame_host(name: &str) -> bool {
     base.strip_suffix(".exe").unwrap_or(&base) == "applicationframehost"
 }
 
+/// The one Store app ApplicationFrameHost is showing, by its window title,
+/// for quit_app given the host's pid. Several apps behind the one host are
+/// an error that names them, rather than a guess at which to close.
+pub fn sole_hosted_app(pid: u32, titles: &[String]) -> std::result::Result<String, String> {
+    let mut titles: Vec<&str> = titles.iter().map(|title| title.trim()).filter(|title| !title.is_empty()).collect();
+    titles.sort_unstable();
+    titles.dedup();
+    match titles.as_slice() {
+        [] => Err(format!(
+            "pid {pid} is ApplicationFrameHost, which frames every Store app's window, and it shows no app window now — \
+             call list_windows"
+        )),
+        [only] => Ok((*only).to_string()),
+        several => Err(format!(
+            "pid {pid} is ApplicationFrameHost, which frames every Store app's window, and {} are open: {} — pass the \
+             name of the one to quit, or close one window with list_windows and set_window",
+            several.len(),
+            several.iter().map(|title| format!("\"{title}\"")).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 /// What quit_app says when the app is still there after asking.
 pub fn still_running(app: &str) -> String {
     format!(
@@ -612,6 +634,16 @@ pub fn quit_app(pid: u32, label: &str, title_hint: Option<&str>, force: bool) ->
     // A Store app's window is hosted by ApplicationFrameHost, which hosts every
     // other Store app's too: close just this app's windows, never end it.
     if is_frame_host(&name) {
+        // launch_app answers with the host's pid, so that is what an agent
+        // passes back: with no name to go by, the app is the host's one
+        // window, if it has just one.
+        let named = title_hint.map(str::trim).is_some_and(|hint| !hint.is_empty() && hint.parse::<u32>().is_err());
+        if !named && !force {
+            let titles: Vec<String> =
+                window_rows().unwrap_or_default().into_iter().filter(|row| row.pid == pid).map(|row| row.title).collect();
+            let title = sole_hosted_app(pid, &titles).map_err(DesktopError::new)?;
+            return sys::close_hosted(pid, &title, Some(&title), force);
+        }
         return sys::close_hosted(pid, label, title_hint, force);
     }
     if let Some(reason) = quit_refusal(pid, &name, std::process::id(), &ancestors) {
@@ -975,6 +1007,18 @@ mod tests {
         assert_eq!(ancestors(&[(7, 7, "loop".to_string())], 7), Vec::<u32>::new());
         assert!(is_frame_host("ApplicationFrameHost.exe"));
         assert!(!is_frame_host("CalculatorApp.exe"));
+    }
+
+    // launch_app answers "pid 19008", and quit_app app="19008" was refused.
+    #[test]
+    fn the_frame_hosts_pid_quits_the_one_app_it_shows() {
+        let titles = |list: &[&str]| list.iter().map(|title| title.to_string()).collect::<Vec<_>>();
+        assert_eq!(sole_hosted_app(19008, &titles(&["Calculator"])).unwrap(), "Calculator");
+        assert_eq!(sole_hosted_app(19008, &titles(&[" Calculator ", "", "Calculator"])).unwrap(), "Calculator");
+        let several = sole_hosted_app(19008, &titles(&["Impostazioni", "Calculator"])).unwrap_err();
+        assert!(several.contains("2 are open: \"Calculator\", \"Impostazioni\""), "{several}");
+        assert!(several.contains("pass the name of the one to quit"), "{several}");
+        assert!(sole_hosted_app(19008, &[]).unwrap_err().contains("shows no app window"));
     }
 
     #[test]

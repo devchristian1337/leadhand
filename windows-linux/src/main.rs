@@ -694,7 +694,7 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
         // A packaged app runs behind Application Frame Host: name the app asked for.
         let shown = if info.name.eq_ignore_ascii_case(&app.name) { info.name.clone() } else { format!("{} (as {})", app.name, info.name) };
         return Ok(format!(
-            "{shown} is already running (pid {}) — nothing was started. Read it with get_app_state app=\"{}\",              or bring it forward with activate_app",
+            "{shown} is already running (pid {}) — nothing was started. Read it with get_app_state app=\"{}\", or bring it forward with activate_app",
             info.pid, info.pid
         ));
     }
@@ -713,6 +713,20 @@ fn launched_pid(text: &str) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
+/// How long launch_app's return_state waits for a window that so far shows
+/// only its frame.
+const LAUNCH_CONTENT_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Whether a just-launched app's outline is its frame alone: nothing beyond a
+/// title bar's handful of controls (system menu, minimize, maximize, close),
+/// or, with a query, no match yet.
+fn still_loading(outline: &str, filtered: bool) -> bool {
+    if filtered {
+        return outline.contains(NO_MATCHES);
+    }
+    outline.matches("[e").count() <= 4
+}
+
 /// launch_app with `return_state`: the app's first read comes back with the
 /// launch, so a task does not spend a round trip asking for it. Empty when
 /// the state was not asked for.
@@ -727,8 +741,20 @@ fn state_after_launch(desktop: Option<&mut (dyn Desktop + '_)>, launched: &str, 
     let watch = if cfg!(windows) { desktop.resolve_pid(pid).ok().and_then(settle::watch) } else { None };
     settle::settle(watch);
     let options = StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr: OcrMode::Auto };
-    let read = check_app_policy(desktop, pid)
-        .and_then(|()| read_app_state(desktop, pid, options, arg_str(args, "state_query")));
+    let query = arg_str(args, "state_query").filter(|query| !query.trim().is_empty());
+    let mut read = check_app_policy(desktop, pid).and_then(|()| read_app_state(desktop, pid, options, query));
+    // A packaged app's frame is up before what it frames: Settings came back
+    // as its title bar alone, and the task then needed a second call to see
+    // the app. Read again until the content is there, for a little while.
+    let deadline = std::time::Instant::now() + LAUNCH_CONTENT_WAIT;
+    while let Ok(outline) = &read
+        && still_loading(outline, query.is_some())
+        && std::time::Instant::now() < deadline
+        && !user_stop::stopped()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        read = read_app_state(desktop, pid, options, query);
+    }
     match read {
         Ok(outline) => format!("\n\nstate of the app (act on these ids):\n{outline}"),
         Err(error) => format!("\n\n(return_state: could not read the app yet: {error} — call get_app_state)"),
@@ -759,6 +785,11 @@ fn window_tool(name: &str, args: &Value) -> Result<String, DesktopError> {
                 Ok(pid) => {
                     let info = apps::list_apps().ok().and_then(|list| list.into_iter().find(|info| info.pid == pid));
                     match info {
+                        // A Store app found by its window's title: it goes by
+                        // the name asked for, not by the host's.
+                        Some(info) if info.id == apps::FRAME_HOST_ID && hint.is_some() => {
+                            (pid, query.trim().to_string(), query.trim().to_lowercase())
+                        }
                         Some(info) => (pid, info.name, info.id),
                         None => (pid, query.clone(), query.clone()),
                     }
@@ -929,7 +960,34 @@ fn run_steps(
         desktop.keep_foreground(false);
     }
     content.insert(0, json!({ "type": "text", "text": summary }));
-    json!({ "isError": failed.is_some(), "content": content })
+    json!({ "isError": failed.is_some(), "content": join_texts(content) })
+}
+
+/// Text items that follow one another become one item, a line each. A client
+/// that prints a result's items end to end showed the summary and the steps
+/// run together ("ran all 7 steps1. click: pressed e252. click: …"), with
+/// nothing between one step's id and the next step's number. An image keeps
+/// its place, and the text after it starts a new item.
+fn join_texts(items: Vec<Value>) -> Vec<Value> {
+    let text_of = |item: &Value| {
+        (item.get("type").and_then(Value::as_str) == Some("text"))
+            .then(|| item.get("text").and_then(Value::as_str).map(str::to_string))
+            .flatten()
+    };
+    let mut joined: Vec<Value> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(text) = text_of(&item)
+            && let Some(last) = joined.last_mut()
+            && let Some(before) = text_of(last)
+        {
+            // The closing state is a block of its own, not one more step.
+            let gap = if text.starts_with("state after the action") { "\n\n" } else { "\n" };
+            last["text"] = json!(format!("{before}{gap}{text}"));
+            continue;
+        }
+        joined.push(item);
+    }
+    joined
 }
 
 /// A whole-display screenshot (`display` set), live or one-shot. None when the
@@ -1213,8 +1271,11 @@ struct LastRead {
 
 static LAST_READ: std::sync::Mutex<Option<LastRead>> = std::sync::Mutex::new(None);
 
-/// Tools that act on an app and accept `return_state`.
-const STATEFUL_ACTIONS: [&str; 11] = [
+/// Tools that act on an app and accept `return_state`. point_at sends no
+/// input, but with wait click the person does: the state after their click is
+/// what the next guided step is read from.
+const STATEFUL_ACTIONS: [&str; 12] = [
+    "point_at",
     "perform_action",
     "invoke_menu",
     "click",
@@ -1429,11 +1490,37 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
     #[cfg(any(windows, target_os = "linux"))]
     cursor.point(x, y, label.as_deref(), hold);
     let caption = label.map(|label| format!(" with \"{label}\"")).unwrap_or_default();
+    let what = match target {
+        Point::Element(id) => format!("e{id}"),
+        Point::Screen(..) => format!("({x:.0}, {y:.0})"),
+    };
+    // Where the person's own click counts as a click on the target.
+    let mut click_area = || match desktop.locate_bounds(target) {
+        Some((left, top, right, bottom)) => user_click::Area::Rect { left, top, right, bottom },
+        None => user_click::Area::Near { x, y },
+    };
     match wait {
         PointWait::None => Ok(format!(
             "pointing at ({x:.0}, {y:.0}){caption} for {}s — no input was sent",
             format_seconds(seconds)
         )),
+        // A person shown where to press sometimes presses it: that step is
+        // then done, and the agent pressing it again would do it twice (a
+        // second digit in Calculator) or act on whatever the page became.
+        PointWait::Read if user_click::available() => {
+            match user_click::wait(click_area(), hold, &user_stop::stopped) {
+                user_click::Outcome::TimedOut => Ok(format!(
+                    "pointed at ({x:.0}, {y:.0}){caption} for {}s — no input was sent; act on it now",
+                    format_seconds(seconds)
+                )),
+                user_click::Outcome::Clicked(took) => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    cursor.unpoint();
+                    Err(DesktopError::new(pressed_during_caption(&what, took.as_secs_f64())))
+                }
+                user_click::Outcome::Stopped => Err(stopped_by_user()),
+            }
+        }
         PointWait::Read => {
             pause(seconds)?;
             Ok(format!(
@@ -1442,21 +1529,20 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
             ))
         }
         PointWait::Click => {
-            let what = match target {
-                Point::Element(id) => format!("e{id}"),
-                Point::Screen(..) => format!("({x:.0}, {y:.0})"),
-            };
-            let area = match desktop.locate_bounds(target) {
-                Some((left, top, right, bottom)) => user_click::Area::Rect { left, top, right, bottom },
-                None => user_click::Area::Near { x, y },
-            };
+            let area = click_area();
             let outcome = user_click::wait(area, hold, &user_stop::stopped);
             // Their turn is over either way: the caption comes down.
             #[cfg(any(windows, target_os = "linux"))]
             cursor.unpoint();
+            // With return_state the app's new state follows in this result.
+            let next = if args.get("return_state").and_then(Value::as_bool) == Some(true) {
+                ""
+            } else {
+                "; read the app again before the next step"
+            };
             match outcome {
                 user_click::Outcome::Clicked(took) => Ok(format!(
-                    "the person clicked {what} after {:.1}s — no input was sent; read the app again before the next step",
+                    "the person clicked {what} after {:.1}s — no input was sent{next}",
                     took.as_secs_f64()
                 )),
                 user_click::Outcome::TimedOut => Err(DesktopError::new(format!(
@@ -1467,6 +1553,16 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
             }
         }
     }
+}
+
+/// What point_at with wait read answers when the person pressed the target
+/// themselves while its caption was up. An error, so a run_steps list stops
+/// before the step that would press it a second time.
+fn pressed_during_caption(what: &str, after: f64) -> String {
+    format!(
+        "the person clicked {what} themselves {after:.1}s into the caption, so this step is already done — do not \
+         perform it again: read the app, then go on from the next step"
+    )
 }
 
 /// 6 → "6", 2.5 → "2.5".
@@ -2136,10 +2232,11 @@ mod tests {
             &mut browser,
         );
         assert_eq!(result["isError"], json!(false));
-        let texts: Vec<&str> = result["content"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
-        assert_eq!(texts.len(), 4, "{texts:?}");
-        assert!(texts[3].starts_with("state after the action"), "{}", texts[3]);
-        assert!(texts[3].contains("Cancel") && !texts[3].contains("Save"), "{}", texts[3]);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1, "one text item: {result}");
+        let text = text_of(&result);
+        let (steps, state) = text.split_once("\n\nstate after the action").expect("the state follows the steps");
+        assert_eq!(steps.lines().count(), 3, "{steps}");
+        assert!(state.contains("Cancel") && !state.contains("Save"), "{state}");
     }
 
     #[test]
@@ -2195,8 +2292,41 @@ mod tests {
             &mut browser,
         );
         assert_eq!(result["isError"], json!(false));
-        let texts: Vec<&str> = result["content"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
-        assert_eq!(texts, ["ran all 4 steps", "1. click: clicked e1", "2. type_text: typed", "3. wait: waited 10ms", "4. press_key: pressed"]);
+        // One text item, a line per step: items printed end to end would read
+        // "ran all 4 steps1. click: clicked e12. type_text: …".
+        assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(
+            text_of(&result),
+            "ran all 4 steps\n1. click: clicked e1\n2. type_text: typed\n3. wait: waited 10ms\n4. press_key: pressed"
+        );
+    }
+
+    // Settings, read the moment its frame was up: four title-bar controls.
+    #[test]
+    fn a_launched_app_showing_only_its_frame_is_still_loading() {
+        let frame = "19008 (pid 19008), 1 window(s)\n\n── window 0: \"Impostazioni\"  window_id=984382\nWindow \"Impostazioni\"\n      [e1] MenuItem \"Sistema\"\n    [e2] Button \"Riduci a icona Impostazioni\"\n    [e3] Button \"Ripristina Impostazioni\"\n    [e4] Button \"Chiudi Impostazioni\"";
+        assert!(super::still_loading(frame, false));
+        let loaded = format!("{frame}\n    [e5] Edit \"Trova un'impostazione\"\n    [e6] ListItem \"Sistema\"");
+        assert!(!super::still_loading(&loaded, false));
+        assert!(super::still_loading("x\nfilter: \"Colori\" — 0 matching elements", true));
+        assert!(!super::still_loading("x\nfilter: \"Colori\" — 1 matching element\n\n[e35] ListItem \"Colori\"", true));
+    }
+
+    #[test]
+    fn step_texts_are_joined_around_images() {
+        let text = |text: &str| json!({ "type": "text", "text": text });
+        let image = json!({ "type": "image", "data": "x", "mimeType": "image/png" });
+        let joined = super::join_texts(vec![
+            text("ran all 2 steps"),
+            text("1. screenshot: window"),
+            image.clone(),
+            text("2. click: pressed e3"),
+            text("state after the action (earlier ids are no longer valid):\nX"),
+        ]);
+        assert_eq!(joined.len(), 3, "{joined:?}");
+        assert_eq!(joined[0]["text"], json!("ran all 2 steps\n1. screenshot: window"));
+        assert_eq!(joined[1], image);
+        assert_eq!(joined[2]["text"], json!("2. click: pressed e3\n\nstate after the action (earlier ids are no longer valid):\nX"));
     }
 
     #[test]
@@ -2214,7 +2344,8 @@ mod tests {
             &mut browser,
         );
         assert_eq!(result["isError"], json!(true));
-        let texts: Vec<&str> = result["content"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
+        let text = text_of(&result);
+        let texts: Vec<&str> = text.lines().collect();
         assert_eq!(texts.len(), 3, "{texts:?}");
         assert_eq!(texts[0], "stopped at step 2 of 4: click failed, so steps 3–4 did not run");
         assert!(texts[2].starts_with("2. click: error: 'zz' is not an element id"), "{}", texts[2]);
@@ -2224,7 +2355,7 @@ mod tests {
             None,
             &mut browser,
         );
-        assert_eq!(text_of(&last), "step 2 of 2 (click) failed");
+        assert_eq!(text_of(&last).lines().next(), Some("step 2 of 2 (click) failed"));
 
         let nothing = super::run_steps(&json!({ "steps": [{ "tool": "nope" }] }), Some(&mut desktop), &mut browser);
         assert_eq!(text_of(&nothing), "error: step 1: unknown tool 'nope'; nothing was run");

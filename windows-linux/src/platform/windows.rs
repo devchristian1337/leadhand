@@ -14,7 +14,7 @@ use uiautomation::core::{UICacheRequest, UICondition};
 use uiautomation::inputs::{Mouse, MouseButton};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UIRangeValuePattern, UIScrollItemPattern, UIScrollPattern,
-    UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern,
+    UISelectionItemPattern, UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
 use uiautomation::types::{ControlType, Handle, Point as UIPoint, ScrollAmount, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
@@ -303,15 +303,46 @@ impl WindowsDesktop {
             Entry::Element { element, fingerprint, window } => {
                 // A destroyed window's controls can still answer from a
                 // proxy's cache, so check the window itself first.
-                let current = if unsafe { IsWindow(Some(*window)) }.as_bool() { Self::fingerprint(element) } else { None };
-                outline::check_fresh(id, fingerprint, current.as_ref())?;
+                let alive = unsafe { IsWindow(Some(*window)) }.as_bool();
+                let current = if alive { Self::fingerprint(element) } else { None };
+                let element = match outline::check_fresh(id, fingerprint, current.as_ref()) {
+                    Ok(()) => element.clone(),
+                    // The handle went stale; the control may not have. XAML
+                    // and web apps rebuild their elements as a page settles,
+                    // so the one the agent read can live on under a new
+                    // handle. It is taken only when the window holds exactly
+                    // one element with the role and name that were listed.
+                    Err(stale) => match alive.then(|| self.find_again(*window, fingerprint)).flatten() {
+                        Some(found) => found,
+                        None => return Err(stale),
+                    },
+                };
                 Ok(Target::Element {
-                    element: element.clone(),
+                    element,
                     window: *window,
                     minimized: unsafe { IsIconic(*window) }.as_bool(),
                 })
             }
         }
+    }
+
+    /// The one element in `window` that is what `wanted` was listed as, for
+    /// an id whose own handle no longer is. None when it has no name to go
+    /// by, when nothing matches, or when several do: a guess between two
+    /// "Delete" buttons would be worse than the stale-id error.
+    fn find_again(&self, window: HWND, wanted: &Fingerprint) -> Option<UIElement> {
+        if wanted.name.trim().is_empty() {
+            return None;
+        }
+        let root = self.automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
+        let named = self
+            .automation
+            .create_property_condition(UIProperty::Name, Variant::from(wanted.name.as_str()), None)
+            .ok()?;
+        let found = root.find_all(TreeScope::Descendants, &named).ok()?;
+        let mut same = found.into_iter().filter(|element| Self::fingerprint(element).as_ref() == Some(wanted));
+        let only = same.next()?;
+        same.next().is_none().then_some(only)
     }
 
     /// The element's role and name as it is now; `None` once it is gone.
@@ -332,7 +363,23 @@ impl WindowsDesktop {
                 let (mut x, mut y) = Self::center(element)?;
                 // Out of view, or something else in front: let the control
                 // scroll itself into view once, then measure again.
-                let placed = Self::check_on_screen(id, *window, x, y).and_then(|()| self.check_hit(id, element, x, y));
+                let on_screen = Self::check_on_screen(id, *window, x, y);
+                let visible = on_screen.is_ok();
+                let mut placed = on_screen.and_then(|()| self.check_hit(id, element, x, y));
+                // On screen, yet something else answers at its centre: a page
+                // that is still sliding in puts its controls where they will
+                // be a moment before they are there (Settings' colour page
+                // refused a point at its mode menu 240 ms after the click
+                // that opened it). Look again for a little while before
+                // calling the control covered.
+                let started = std::time::Instant::now();
+                while visible && placed.is_err() && started.elapsed() < std::time::Duration::from_millis(600) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if let Ok(now) = Self::center(element) {
+                        (x, y) = now;
+                    }
+                    placed = Self::check_on_screen(id, *window, x, y).and_then(|()| self.check_hit(id, element, x, y));
+                }
                 if let Err(error) = placed {
                     let scrolled = element
                         .get_pattern::<UIScrollItemPattern>()
@@ -1053,6 +1100,29 @@ impl WindowsDesktop {
             .map_err(|error| DesktopError::new(format!("could not move cursor: {error}")))
     }
 
+    /// Where the person's pointer is, before a click that has to use it: an
+    /// app that ignores background input (a Store app such as Settings) only
+    /// takes a real click, which used to leave their pointer on the control.
+    /// None under remote control, where the pointer is the viewer's to move.
+    fn borrow_pointer() -> Option<UIPoint> {
+        if identity::remote_control() {
+            return None;
+        }
+        Mouse::get_cursor_pos().ok()
+    }
+
+    /// Put the person's pointer back where `borrow_pointer` found it, once
+    /// the click has been taken off the input queue with its own position.
+    /// Returns what the result adds to "via cursor".
+    fn return_pointer(borrowed: Option<UIPoint>) -> &'static str {
+        let Some(at) = borrowed else { return "" };
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        match Mouse::set_cursor_pos(&at) {
+            Ok(()) => ", and the pointer was put back where it was",
+            Err(_) => "",
+        }
+    }
+
     /// Press or release a mouse button where the cursor already is.
     fn mouse_button(flags: MOUSE_EVENT_FLAGS) -> Result<()> {
         let input = INPUT {
@@ -1522,11 +1592,16 @@ impl WindowsDesktop {
         if !chrome && is_app_control(control_type, &node.name, enabled) {
             walk.app_control = true;
         }
+        // A drop-down that is not editable has no Value: what it is set to is
+        // its selected item. Without it Settings' "Scegli la modalità" read
+        // as a bare ComboBox, and nothing said the theme was already dark.
+        let selected = (control_type == "ComboBox" && node.value.is_none()).then(|| selected_name(&node.element)).flatten();
+        let value = node.value.as_ref().or(selected.as_ref());
         if let Some(bounds) = node.bounds {
             walk.listed.push(Listed {
                 bounds,
                 name: node.name.clone(),
-                value: node.value.clone().unwrap_or_default(),
+                value: value.cloned().unwrap_or_default(),
                 chrome: control_type == "TitleBar",
             });
         }
@@ -1548,7 +1623,7 @@ impl WindowsDesktop {
         if !node.name.is_empty() {
             row.push_str(&format!(" \"{}\"", truncate(&node.name, 120)));
         }
-        if let Some(value) = &node.value {
+        if let Some(value) = value {
             row.push_str(&format!(" = \"{}\"", truncate(value, 120)));
         }
         if !node.enabled.unwrap_or(true) {
@@ -1851,6 +1926,14 @@ fn is_blocking_dialog(control_type: &str, window_pattern: bool, modal: bool, is_
     } else {
         is_dialog
     }
+}
+
+/// What a list-like control is set to: the name of its selected item (its
+/// first, for a multiple selection), through the Selection pattern.
+fn selected_name(element: &UIElement) -> Option<String> {
+    let chosen = element.get_pattern::<UISelectionPattern>().ok()?.get_selection().ok()?;
+    let name = chosen.first()?.get_name().ok()?;
+    (!name.trim().is_empty()).then_some(name)
 }
 
 /// An element's runtime id from its cache (`UIProperty::RuntimeId`).
@@ -2493,18 +2576,41 @@ fn char_units(text: &str) -> Vec<u16> {
     units
 }
 
+/// The messages one unit of typed text goes to an Edit or RichEdit as:
+/// (message, wParam, lParam). A character is a WM_CHAR. A line break is one
+/// too in an Edit, which inserts it on the character; a RichEdit ends the
+/// paragraph on the Return key going down and ignores the character, so
+/// Windows 11 Notepad (RichEditD2DPT) dropped every line break sent as
+/// WM_CHAR and wrote "1\n2\n3" as "123". There it is the key, down and up.
+fn edit_messages(unit: u16, rich: bool) -> Vec<(u32, usize, isize)> {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const VK_RETURN: usize = 0x0D;
+    // Repeat count 1 and Return's scan code (0x1C); the key-up adds the
+    // previous-state and transition bits.
+    const RETURN_DOWN: isize = 0x001C_0001;
+    const RETURN_UP: isize = 0xC01C_0001u32 as isize;
+    if unit == 0x0D && rich {
+        return vec![(WM_KEYDOWN, VK_RETURN, RETURN_DOWN), (WM_KEYUP, VK_RETURN, RETURN_UP)];
+    }
+    vec![(WM_CHAR, usize::from(unit), 1)]
+}
+
 /// Type `text` into an Edit or RichEdit as characters. Each is sent and
 /// answered before the next, so the control cannot fall behind.
 fn send_chars(edit: HWND, text: &str) -> Result<()> {
-    const WM_CHAR: u32 = 0x0102;
+    let rich = WindowsDesktop::class_name(edit).to_ascii_lowercase().contains("richedit");
     for unit in char_units(text) {
-        let answered = unsafe {
-            SendMessageTimeoutW(edit, WM_CHAR, WPARAM(unit as usize), LPARAM(1), SMTO_ABORTIFHUNG, 2000, None)
-        };
-        if answered.0 == 0 {
-            return Err(DesktopError::new(
-                "the app stopped answering while the text was being typed — look at the field before going on",
-            ));
+        for (message, wparam, lparam) in edit_messages(unit, rich) {
+            let answered = unsafe {
+                SendMessageTimeoutW(edit, message, WPARAM(wparam), LPARAM(lparam), SMTO_ABORTIFHUNG, 2000, None)
+            };
+            if answered.0 == 0 {
+                return Err(DesktopError::new(
+                    "the app stopped answering while the text was being typed — look at the field before going on",
+                ));
+            }
         }
     }
     Ok(())
@@ -2588,7 +2694,7 @@ fn await_typed(
             // (#69), in the single-line fields that complete.
             Some(check @ typed::TypedCheck::Verified) => {
                 if !single_line_field(field, last.as_deref()) {
-                    return check;
+                    return confirm_line_breaks(field, text, last.as_deref());
                 }
                 std::thread::sleep(Duration::from_millis(80));
                 let late = read_field(field).map(|now| typed::check_typed(text, before, Some(&now)));
@@ -2613,6 +2719,28 @@ fn await_typed(
             still_since = Instant::now();
         }
     }
+}
+
+/// A multi-line field holds the typed characters: does it hold their line
+/// breaks too? The read back compares characters only, since a single-line
+/// field acts on Return instead of keeping it, so a document that dropped
+/// every Return still read as verified. A Return typed last can show a moment
+/// after the characters before it, so the field is read again for a while
+/// before the breaks are called lost.
+fn confirm_line_breaks(field: &UIElement, text: &str, seen: Option<&str>) -> typed::TypedCheck {
+    use std::time::{Duration, Instant};
+    let breaks = typed::line_breaks(text);
+    if breaks == 0 || seen.is_some_and(|seen| typed::breaks_kept(text, seen)) {
+        return typed::TypedCheck::Verified;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(20));
+        if read_field(field).is_some_and(|now| typed::breaks_kept(text, &now)) {
+            return typed::TypedCheck::Verified;
+        }
+    }
+    typed::TypedCheck::BreaksLost { breaks }
 }
 
 /// Send keystrokes in as few `SendInput` calls as possible. Each call is
@@ -3123,14 +3251,17 @@ impl Desktop for WindowsDesktop {
         }
 
         let mouse = Mouse::default();
+        let borrowed = Self::borrow_pointer();
         Self::jump_cursor(x, y)?;
-        for _ in 0..click_count.max(1) {
+        let clicked = (0..click_count.max(1)).try_for_each(|_| {
             mouse
                 .click_button(MouseButton::LEFT)
-                .map_err(|error| DesktopError::new(format!("click failed: {error}")))?;
-        }
+                .map_err(|error| DesktopError::new(format!("click failed: {error}")))
+        });
+        let back = Self::return_pointer(borrowed);
+        clicked?;
         Ok(format!(
-            "clicked at ({:.0}, {:.0}) via cursor{}",
+            "clicked at ({:.0}, {:.0}) via cursor{}{back}",
             x,
             y,
             if click_count > 1 {
@@ -3150,11 +3281,14 @@ impl Desktop for WindowsDesktop {
         if !identity::remote_control() && Self::background_click(x, y, true) {
             return Ok(format!("right-clicked at ({x:.0}, {y:.0}) in background"));
         }
+        let borrowed = Self::borrow_pointer();
         Self::jump_cursor(x, y)?;
-        Mouse::default()
+        let clicked = Mouse::default()
             .click_button(MouseButton::RIGHT)
-            .map_err(|error| DesktopError::new(format!("right click failed: {error}")))?;
-        Ok(format!("right-clicked at ({x:.0}, {y:.0}) via cursor"))
+            .map_err(|error| DesktopError::new(format!("right click failed: {error}")));
+        let back = Self::return_pointer(borrowed);
+        clicked?;
+        Ok(format!("right-clicked at ({x:.0}, {y:.0}) via cursor{back}"))
     }
 
     fn locate(&mut self, target: Point) -> Result<(f64, f64)> {
@@ -3229,20 +3363,23 @@ impl Desktop for WindowsDesktop {
         {
             return Ok(format!("clicked {what} in background{extras}"));
         }
+        let borrowed = Self::borrow_pointer();
         Self::jump_cursor(x, y)?;
         let (down, up) = match button {
             Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
             Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         };
-        Self::with_held_mods(mods, || {
+        let clicked = Self::with_held_mods(mods, || {
             for _ in 0..click_count.max(1) {
                 Self::mouse_button(down)?;
                 Self::mouse_button(up)?;
             }
             Ok(())
-        })?;
-        Ok(format!("clicked {what} via cursor{extras}"))
+        });
+        let back = Self::return_pointer(borrowed);
+        clicked?;
+        Ok(format!("clicked {what} via cursor{extras}{back}"))
     }
 
     fn drag_with(&mut self, from: Point, to: Point, mods: Mods) -> Result<String> {
@@ -3881,6 +4018,21 @@ mod tests {
         let named: Vec<u16> = keys.iter().filter(|(vk, ..)| *vk != 0).map(|(vk, ..)| *vk).collect();
         assert_eq!(named, vec![0x0D, 0x0D, 0x09, 0x09]);
         assert_eq!(keys.len(), 2 * 9 + 4);
+    }
+
+    // Measured on Windows 11 Notepad (RichEditD2DPT): 'a', WM_CHAR 0x0D, 'b'
+    // left "ab" on line 1; with the Return key instead, "b" was on line 2.
+    #[test]
+    fn a_line_break_is_a_character_in_an_edit_and_the_return_key_in_a_richedit() {
+        use super::{char_units, edit_messages};
+        assert_eq!(char_units("1\r\n2\n"), [0x31, 0x0D, 0x32, 0x0D]);
+        assert_eq!(edit_messages(0x31, true), [(0x0102, 0x31, 1)]);
+        assert_eq!(edit_messages(0x0D, false), [(0x0102, 0x0D, 1)], "an Edit inserts the break on WM_CHAR");
+        let rich = edit_messages(0x0D, true);
+        assert_eq!(rich.len(), 2);
+        assert_eq!((rich[0].0, rich[0].1), (0x0100, 0x0D), "WM_KEYDOWN VK_RETURN");
+        assert_eq!((rich[1].0, rich[1].1), (0x0101, 0x0D), "WM_KEYUP VK_RETURN");
+        assert_eq!(rich[1].2 as u32 >> 30, 0b11, "the key-up carries the previous-state and transition bits");
     }
 
     #[test]

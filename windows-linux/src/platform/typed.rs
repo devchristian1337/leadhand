@@ -22,8 +22,31 @@ pub enum TypedCheck {
     /// there before: an autocomplete (Chrome's address bar, a search box)
     /// finished it (#69). Pressing Return would use the completed value.
     Completed { before: usize, after: usize, sent: usize },
+    /// A multi-line field holds the typed characters, but not the line breaks
+    /// typed between them: `breaks` were sent. Windows 11 Notepad took "1\n2"
+    /// as "12" while the read back, which never counted line breaks, called
+    /// it verified.
+    BreaksLost { breaks: usize },
     /// Nothing to compare against; the reason says why.
     Unverified(&'static str),
+}
+
+/// `text` with every line break one "\n", however it is written: "\r\n", a
+/// lone "\r" (how a RichEdit ends a paragraph) or "\n".
+fn unified_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// How many line breaks `text` holds, a "\r\n" counted once.
+pub fn line_breaks(text: &str) -> usize {
+    unified_breaks(text).matches('\n').count()
+}
+
+/// Whether a multi-line field that holds the typed characters also holds
+/// their line breaks where they were typed. Only for fields that keep a
+/// Return as text; a single-line one acts on it and is not asked.
+pub fn breaks_kept(text: &str, after: &str) -> bool {
+    line_breaks(text) == 0 || unified_breaks(after).contains(&unified_breaks(text))
 }
 
 /// Characters that count: line breaks are sent as Return, which a multi-line
@@ -147,6 +170,12 @@ pub fn describe_typed(sent: usize, target: &str, check: &TypedCheck) -> String {
         ),
         TypedCheck::Completed { before, after, .. } => format!(
             "typed {sent} characters{into}, but the field now holds {after} characters (had {before}): text that was              not typed was added around them, as an autocomplete does (a browser address bar or a search box completing              the entry). Return would act on the completed value. Look at the field first: press Delete to drop a              selected completion, or use set_value to put exactly this text in it."
+        ),
+        TypedCheck::BreaksLost { breaks } => format!(
+            "INCOMPLETE: typed {sent} characters{into} and the field holds them, but not the {breaks} line break{} \
+             typed with them: Return was dropped, or did something else here. Look at the field before going on. \
+             press_key return sends the key on its own, and set_value replaces a field's whole content in one step.",
+            if *breaks == 1 { "" } else { "s" }
         ),
         TypedCheck::Incomplete { before, after, .. } => format!(
             "INCOMPLETE: sent {sent} characters as keystrokes{into}, but the field does not hold them — it has {after} \
@@ -291,6 +320,26 @@ mod tests {
         assert_eq!(check_typed(note, Some(""), Some(note)), TypedCheck::Verified);
         // A single-line field acts on Return and keeps the rest.
         assert_eq!(check_typed("query\n", Some(""), Some("query")), TypedCheck::Verified);
+    }
+
+    // Windows 11 Notepad: "1\n" … "10\n" arrived as "12345678910" on one line,
+    // and each call still answered "read back: the field holds them".
+    #[test]
+    fn line_breaks_a_multi_line_field_dropped_are_noticed() {
+        use super::{breaks_kept, line_breaks};
+        assert_eq!(line_breaks("1\n2\r\n3\r4"), 3);
+        assert_eq!(line_breaks("plain"), 0);
+        // A RichEdit ends a paragraph with "\r", an Edit with "\r\n".
+        assert!(breaks_kept("1\n2", "1\r2"));
+        assert!(breaks_kept("1\n", "0\r\n1\r\n"));
+        assert!(breaks_kept("no breaks", "no breaks"));
+        assert!(!breaks_kept("1\n", "1"));
+        assert!(!breaks_kept("1\n2", "12"));
+        // The characters alone still compare as before.
+        assert_eq!(check_typed("1\n2", Some(""), Some("12")), TypedCheck::Verified);
+        let message = describe_typed(2, "\"Untitled - Notepad\"", &TypedCheck::BreaksLost { breaks: 1 });
+        assert!(message.starts_with("INCOMPLETE: typed 2 characters into \"Untitled - Notepad\""), "{message}");
+        assert!(message.contains("not the 1 line break typed"), "{message}");
     }
 
     #[test]

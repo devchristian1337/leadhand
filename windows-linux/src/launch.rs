@@ -98,8 +98,16 @@ pub fn choose<'a>(query: &str, installed: &'a [Installed]) -> Result<&'a Install
     }
     let starts = |name: &str| name.starts_with(&wanted);
     let contains = |name: &str| name.contains(&wanted);
-    let tests: [&dyn Fn(&str) -> bool; 2] = [&starts, &contains];
-    for test in tests {
+    let tests: [(&dyn Fn(&str) -> bool, bool); 2] = [(&starts, false), (&contains, true)];
+    for (test, loose) in tests {
+        // A person names Windows' own apps in their language ("Calcolatrice",
+        // "Blocco note"), and a Start menu does not always list them in it.
+        // Such a name is the whole name of a known app, so it comes before a
+        // name that merely contains the word: "Settings" is Windows' Settings
+        // (listed as "Impostazioni"), not "WSL Settings".
+        if loose && let Some(app) = built_in(&wanted, installed) {
+            return Ok(app);
+        }
         let found: Vec<&Installed> = installed.iter().filter(|app| test(&app.name.to_lowercase())).collect();
         match found.as_slice() {
             [] => continue,
@@ -124,6 +132,64 @@ pub fn choose<'a>(query: &str, installed: &'a [Installed]) -> Result<&'a Install
     )))
 }
 
+/// Windows' own apps by the start of their Start menu AppID, with what they
+/// are called in English and other languages (lower case). The Start menu
+/// lists each under one name only, and not always the display language's: an
+/// Italian Windows listed "Calculator" and "Notepad" beside "Impostazioni",
+/// so "Calcolatrice" and "Blocco note", the words its user asked with, named
+/// no installed app.
+const BUILT_IN: [(&str, &[&str]); 10] = [
+    (
+        "microsoft.windowscalculator_",
+        &["calculator", "calcolatrice", "calculatrice", "calculadora", "rechner", "taschenrechner", "rekenmachine", "kalkulator"],
+    ),
+    (
+        "microsoft.windowsnotepad_",
+        &["notepad", "blocco note", "bloc-notes", "bloc notes", "bloc de notas", "bloco de notas", "kladblok", "notatnik"],
+    ),
+    (
+        "windows.immersivecontrolpanel_",
+        &[
+            "settings", "impostazioni", "paramètres", "parametres", "configuración", "configuracion", "einstellungen",
+            "definições", "configurações", "instellingen", "ustawienia",
+        ],
+    ),
+    (
+        "microsoft.windows.explorer",
+        &[
+            "file explorer", "explorer", "esplora file", "esplora risorse", "explorateur de fichiers",
+            "explorador de archivos", "explorador de ficheiros", "datei-explorer", "verkenner",
+        ],
+    ),
+    ("microsoft.paint_", &["paint"]),
+    (
+        "microsoft.screensketch_",
+        &["snipping tool", "strumento di cattura", "outil capture d'écran", "herramienta recortes", "recortes"],
+    ),
+    ("microsoft.windowsterminal_", &["terminal", "terminale", "windows terminal"]),
+    ("microsoft.windowsalarms_", &["clock", "orologio", "horloge", "reloj", "uhr", "relógio", "klok"]),
+    ("microsoft.windowscamera_", &["camera", "fotocamera", "caméra", "cámara", "câmara", "kamera"]),
+    ("microsoft.windows.photos_", &["photos", "foto", "fotos"]),
+];
+
+/// What the Start menu calls the built-in app `query` is another language's
+/// name for, from the remembered list (no new read of the Start menu): the
+/// name its running copy goes by, for get_app_state, screenshot and quit_app.
+pub fn built_in_name(query: &str) -> Option<String> {
+    let wanted = query.trim().to_lowercase();
+    let list = remembered()?;
+    let app = built_in(&wanted, &list)?;
+    (!app.name.eq_ignore_ascii_case(&wanted)).then(|| app.name.clone())
+}
+
+/// The installed built-in app `wanted` (lower case) is another language's
+/// name for. Only a whole name counts, and only after the Start menu's own
+/// names matched nothing.
+fn built_in<'a>(wanted: &str, installed: &'a [Installed]) -> Option<&'a Installed> {
+    let (id, _) = BUILT_IN.iter().find(|(_, names)| names.contains(&wanted))?;
+    installed.iter().find(|app| app.id.to_lowercase().starts_with(id))
+}
+
 /// A running app that is this installed app, matched by name or list_apps id.
 pub fn already_running<'a>(app: &Installed, query: &str, running: &'a [AppInfo]) -> Option<&'a AppInfo> {
     let names = [app.name.to_lowercase(), query.trim().to_lowercase()];
@@ -133,8 +199,7 @@ pub fn already_running<'a>(app: &Installed, query: &str, running: &'a [AppInfo])
         .find(|info| names.iter().any(|name| info.name.to_lowercase() == *name || info.id == name.replace(' ', "-")))
 }
 
-/// The id list_apps gives the process that shows packaged Windows apps.
-const FRAME_HOST_ID: &str = "application-frame-host";
+use crate::apps::FRAME_HOST_ID;
 
 /// Packaged Windows apps (Calculator, Settings…) show their window through
 /// Application Frame Host: list_apps names the host instead of the app, and
@@ -532,6 +597,35 @@ mod tests {
         assert!(several.contains("matches 2 installed apps") && several.contains("\"Visual Studio Installer\""), "{several}");
         assert!(choose("photoshop", &apps).unwrap_err().0.contains("no installed app is named 'photoshop'"));
         assert!(choose("  ", &apps).is_err());
+    }
+
+    // An Italian Windows whose Start menu lists "Calculator" and "Notepad".
+    #[test]
+    fn a_built_in_app_is_found_by_its_name_in_another_language() {
+        let apps = [
+            app("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            app("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            app("Notepad++", "notepad++"),
+            app("Impostazioni", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"),
+            app("Esplora file", "Microsoft.Windows.Explorer"),
+            app("Registry Editor", "regedit"),
+            app("WSL Settings.lnk", "wsl-settings"),
+            app("Paint 3D", "Microsoft.MSPaint_8wekyb3d8bbwe!Microsoft.MSPaint"),
+        ];
+        assert_eq!(choose("Calcolatrice", &apps).unwrap().name, "Calculator");
+        assert_eq!(choose(" blocco note ", &apps).unwrap().name, "Notepad");
+        assert_eq!(choose("Settings", &apps).unwrap().name, "Impostazioni");
+        assert_eq!(choose("File Explorer", &apps).unwrap().name, "Esplora file");
+        // "Settings" is Windows' own Settings, not the app whose name holds the
+        // word: this launched "WSL Settings" on the PC it was found on.
+        assert_eq!(choose("settings", &apps).unwrap().name, "Impostazioni");
+        // A name the Start menu lists, whole or from its start, still comes first.
+        assert_eq!(choose("WSL Settings.lnk", &apps).unwrap().name, "WSL Settings.lnk");
+        assert_eq!(choose("wsl", &apps).unwrap().name, "WSL Settings.lnk");
+        assert_eq!(choose("paint", &apps).unwrap().name, "Paint 3D", "the only app that starts with it");
+        assert_eq!(choose("editor", &apps).unwrap().name, "Registry Editor");
+        // A built-in app that is not installed is still not found.
+        assert!(choose("Fotocamera", &apps).unwrap_err().0.contains("no installed app is named 'Fotocamera'"));
     }
 
     #[test]
