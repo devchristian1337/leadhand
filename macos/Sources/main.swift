@@ -3021,7 +3021,20 @@ func toolPointAt(_ args: [String: Any]) -> String {
     guard agentCursorEnabled else {
         return "error: point_at needs the agent pointer, which is off (COMPUTER_USE_AGENT_CURSOR=0 or remote control)"
     }
-    var seconds = 6.0
+    // What the call does once the pointer is on the spot: return at once,
+    // after the time to read the caption (a demonstration), or when the
+    // person clicks the target themselves (a guided task).
+    var waitMode = "none"
+    if let raw = args["wait"], !(raw is NSNull) {
+        guard let value = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              ["none", "read", "click"].contains(value)
+        else {
+            return "error: wait must be none, read or click"
+        }
+        waitMode = value
+    }
+    // A person needs longer to find and press a control than to read a caption.
+    var seconds = waitMode == "click" ? 60.0 : 6.0
     if let raw = args["seconds"], !(raw is NSNull) {
         guard let value = (raw as? NSNumber)?.doubleValue, value.isFinite, value > 0 else {
             return "error: seconds must be a positive number"
@@ -3041,7 +3054,100 @@ func toolPointAt(_ args: [String: Any]) -> String {
         return "error: the agent pointer could not be shown (its overlay app did not start; see the server's stderr)"
     }
     let caption = label.isEmpty ? "" : " with \"\(label)\""
-    return "pointing at (\(Int(point.x)), \(Int(point.y)))\(caption) for \(formatSeconds(seconds)) — no input was sent"
+    let place = "(\(Int(point.x)), \(Int(point.y)))"
+    switch waitMode {
+    case "read":
+        if let refusal = pauseUnlessStopped(seconds) { return refusal }
+        return "pointed at \(place)\(caption) for \(formatSeconds(seconds)) — no input was sent; act on it now"
+    case "click":
+        let what = (args["element_id"] as? String) ?? place
+        let outcome = waitForUserClick(in: pointClickArea(args, around: point), limit: seconds)
+        // Their turn is over either way: the caption comes down.
+        AgentCursor.shared.point(at: point, label: nil, seconds: 0.1)
+        switch outcome {
+        case .clicked(let took):
+            return "the person clicked \(what) after \(String(format: "%.1f", took))s — no input was sent; "
+                + "read the app again before the next step"
+        case .timedOut:
+            return "error: timed out after \(formatSeconds(seconds)): the person did not click \(what)\(caption) — "
+                + "ask them whether to go on"
+        case .stopped:
+            return UserStop.refusal
+        }
+    default:
+        return "pointing at \(place)\(caption) for \(formatSeconds(seconds)) — no input was sent"
+    }
+}
+
+/// Sleep for `seconds` in slices, so Escape-twice from the user ends it at
+/// once. Returns the refusal when they stopped the agent.
+func pauseUnlessStopped(_ seconds: Double) -> String? {
+    let deadline = Date().addingTimeInterval(seconds)
+    while true {
+        if UserStop.shared.isStopped { return UserStop.refusal }
+        let left = deadline.timeIntervalSinceNow
+        if left <= 0 { return nil }
+        usleep(useconds_t(min(left, 0.05) * 1_000_000))
+    }
+}
+
+/// Where the person's click counts as a click on point_at's target: the
+/// element's frame, or for a bare point or text read by OCR, a 48-point square
+/// around it (the Rust server takes a 24-pixel radius).
+func pointClickArea(_ args: [String: Any], around point: CGPoint) -> CGRect {
+    if let id = args["element_id"] as? String, let element = Registry.get(id),
+       let origin = axPoint(element, kAXPositionAttribute as String),
+       let size = axSize(element, kAXSizeAttribute as String), size.width > 0, size.height > 0
+    {
+        return CGRect(origin: origin, size: size)
+    }
+    return CGRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48)
+}
+
+/// Follows the primary mouse button across readings, as ClickWatch does in the
+/// Rust server's user_click.rs. A click is a press that began on the target
+/// and was let go there. A button already held when the wait started is not
+/// one, nor is a press dragged in from elsewhere or dragged off.
+struct ClickWatch {
+    private var seenUp = false
+    private var pressedInside: Bool?
+
+    mutating func step(down: Bool, inside: Bool) -> Bool {
+        if !down {
+            if let began = pressedInside {
+                pressedInside = nil
+                return began && inside
+            }
+            seenUp = true
+            return false
+        }
+        if pressedInside == nil, seenUp { pressedInside = inside }
+        return false
+    }
+}
+
+enum UserClickOutcome {
+    case clicked(TimeInterval)
+    case timedOut
+    case stopped
+}
+
+/// Block until the person clicks inside `area`, `limit` seconds pass, or they
+/// press Escape twice. The mouse is read from the hardware state, without an
+/// event tap, so nothing of theirs is delayed or swallowed.
+func waitForUserClick(in area: CGRect, limit: TimeInterval) -> UserClickOutcome {
+    let started = Date()
+    var watch = ClickWatch()
+    while true {
+        if UserStop.shared.isStopped { return .stopped }
+        let down = CGEventSource.buttonState(.combinedSessionState, button: .left)
+        if let at = CGEvent(source: nil)?.location, watch.step(down: down, inside: area.contains(at)) {
+            return .clicked(Date().timeIntervalSince(started))
+        }
+        let left = limit - Date().timeIntervalSince(started)
+        if left <= 0 { return .timedOut }
+        usleep(useconds_t(min(left, 0.01) * 1_000_000))
+    }
 }
 
 private func formatSeconds(_ seconds: Double) -> String {
@@ -5190,7 +5296,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "launch_app",
-        "description": "Start an installed app that is not running yet, by the name the system's app list shows (the Start menu on Windows, the app launcher on Linux, Applications on macOS) or its id (bundle id on macOS, Start menu AppID on Windows, desktop file id on Linux), then wait for its first window. A unique start of a name is enough (\"calc\" for Calculator); several matches are listed instead of guessed. If the app is already running, nothing is started and the reply gives its pid: use get_app_state or activate_app. The reply names the running app and its pid for get_app_state. macOS opens it without bringing it to the front; on Windows and Linux its first window may come to the front, so the user's foreground rule applies. The user's app rules apply as they do to every app. Pass open to have it open files or URLs (also in an app that is already running), and args for command-line arguments.",
+        "description": "Start an installed app that is not running yet, by the name the system's app list shows (the Start menu on Windows, the app launcher on Linux, Applications on macOS) or its id (bundle id on macOS, Start menu AppID on Windows, desktop file id on Linux), then wait for its first window. A unique start of a name is enough (\"calc\" for Calculator); several matches are listed instead of guessed. If the app is already running, nothing is started and the reply gives its pid: use get_app_state or activate_app. The reply names the running app and its pid for get_app_state; pass return_state to get that state in the same reply and save a call. macOS opens it without bringing it to the front; on Windows and Linux its first window may come to the front, so the user's foreground rule applies. The user's app rules apply as they do to every app. Pass open to have it open files or URLs (also in an app that is already running), and args for command-line arguments.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -5219,6 +5325,14 @@ let toolDefs: [[String: Any]] = [
                     ],
                     "maxItems": 50,
                     "description": "Command-line arguments for a newly started app.",
+                ],
+                "return_state": [
+                    "type": "boolean",
+                    "description": "Once the app is up, append a get_app_state of it, so you can act on its ids in your next call without a separate read. Also reads an app that was already running.",
+                ],
+                "state_query": [
+                    "type": "string",
+                    "description": "With return_state, list only elements whose role, label or value contains this text, like get_app_state's query",
                 ],
             ],
             "required": ["app"],
@@ -5663,7 +5777,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "point_at",
-        "description": "Show the user where something is: the agent pointer moves to an element or screen position and stays there, with an optional short caption beside it, so a person learning an app can see exactly where to click. Sends no input to any app and never moves the user's own pointer; use click or hover to act. Pass element_id or x and y, not both. Fails when the agent pointer is turned off (COMPUTER_USE_AGENT_CURSOR=0, or remote control, where the real pointer is driven instead). Captions show on macOS and Windows; on Linux only the pointer moves.",
+        "description": "Show the user where something is: the agent pointer moves to an element or screen position and stays there, with an optional short caption beside it, so a person learning an app can see exactly where to click. Sends no input to any app and never moves the user's own pointer; use click or hover to act. It is also one step of a lesson: with wait read the call returns after seconds, the time the person has to read the caption, and you then act yourself (a demonstration); with wait click it returns when the person clicks that spot themselves, and fails if they have not after seconds (a guided task). Pass element_id or x and y, not both. Fails when the agent pointer is turned off (COMPUTER_USE_AGENT_CURSOR=0, or remote control, where the real pointer is driven instead). Captions show on macOS and Windows; on Linux only the pointer moves, and wait click is not available.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -5685,7 +5799,12 @@ let toolDefs: [[String: Any]] = [
                 ],
                 "seconds": [
                     "type": "number",
-                    "description": "How long the pointer stays on the spot before it may fade, in seconds (default 6, maximum 60). Another action moves it sooner.",
+                    "description": "How long the pointer stays on the spot before it may fade, in seconds (default 6, maximum 60). Another action moves it sooner. With wait read it is how long the call waits; with wait click, how long the person has to click (default 60).",
+                ],
+                "wait": [
+                    "type": "string",
+                    "enum": ["none", "read", "click"],
+                    "description": "What the call does once the pointer is on the spot. none (default): return at once. read: return after seconds, so the person can read the caption before you act. click: return when the person clicks the target themselves (anywhere on the element, or close to the point), and fail if they have not after seconds.",
                 ],
             ],
         ],
@@ -7368,7 +7487,7 @@ let serverInfo: [String: Any] = [
 let serverCapabilities: [String: Any] = ["tools": ["listChanged": false]]
 
 /// Returned in the `initialize` result; identical in the Rust server.
-let serverInstructions = "Munim Computer Use operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. Every call costs a round trip, so put a whole known flow in one run_steps: name the app on the first press_key or type_text (app), wait with a wait_for step instead of a separate call, and pass return_state with state_query to get the result back with it. On Windows an app brought forward for keys stays in front until the run_steps list ends, then the user's window comes back: a menu, command palette or popup closes when its window loses the foreground, so the keys that open one and the keys that follow belong in the same list (or after activate_app). For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf."
+let serverInstructions = "Munim Computer Use operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. When the person asks to be shown or taught how a task is done, rather than to have it done, teach it in one of two ways (ask which when it is not clear). Demonstrate, when they want to watch you do it: before each step call point_at on its target with a label naming the step, such as 2/5 Press +, and wait read with a few seconds, then perform the step; a run_steps list can alternate the two. Guide, when they want to do it themselves: call point_at with the label and wait click, which returns once they click the target, then read the app again and point at the next step; for a step that is typed rather than clicked, point at the field and use wait_for to see their result. Send no input of your own during a guided task. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call; on launch_app it returns the new app's state, so a task starts with one call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. Every call costs a round trip, so put a whole known flow in one run_steps: name the app on the first press_key or type_text (app), wait with a wait_for step instead of a separate call, and pass return_state with state_query to get the result back with it. On Windows an app brought forward for keys stays in front until the run_steps list ends, then the user's window comes back: a menu, command palette or popup closes when its window loses the foreground, so the keys that open one and the keys that follow belong in the same list (or after activate_app). For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf."
 
 // MARK: - Clipboard
 
@@ -7398,6 +7517,24 @@ func toolClipboardWrite(_ args: [String: Any]) -> String {
 /// app's accessibility notifications cannot be watched (see Settle.swift).
 let returnStateSettle: useconds_t = 300_000
 
+/// The state launch_app appends with `return_state`: a get_app_state of the
+/// app its result names as "(pid 1234)", once the new window has had a moment
+/// to fill in.
+func stateAfterLaunch(_ launched: String, _ args: [String: Any]) -> String {
+    guard let range = launched.range(of: #"\(pid \d+\)"#, options: .regularExpression) else {
+        return "\n\n(return_state: the app could not be read yet — call get_app_state)"
+    }
+    let pid = launched[range].filter(\.isNumber)
+    usleep(returnStateSettle)
+    var read: [String: Any] = ["app": pid]
+    if let query = args["state_query"] as? String { read["query"] = query }
+    let state = toolGetAppState(read)
+    if state.hasPrefix("error:") {
+        return "\n\n(return_state: could not read the app yet: \(state) — call get_app_state)"
+    }
+    return "\n\nstate of the app (act on these ids):\n" + state
+}
+
 func dispatch(_ name: String, _ args: [String: Any]) -> String {
     let wantsState = statefulActions.contains(name) && args["return_state"] as? Bool == true
     // Note which sources were posting before the action, so the wait after it
@@ -7416,6 +7553,11 @@ func dispatch(_ name: String, _ args: [String: Any]) -> String {
         }
     }
     let out = dispatchTool(name, args)
+    // launch_app with return_state: the app's first read comes back with the
+    // launch, so a task does not spend a round trip asking for it.
+    if name == "launch_app", args["return_state"] as? Bool == true, !out.hasPrefix("error:") {
+        return out + stateAfterLaunch(out, args)
+    }
     guard wantsState, !out.hasPrefix("error:") else {
         return out
     }

@@ -29,6 +29,57 @@ pub struct Installed {
     pub command: Vec<String>,
 }
 
+/// The installed apps, remembered. Asking Windows for its Start menu starts a
+/// PowerShell, about a second each time, and the list changes only when the
+/// person installs or removes something.
+static REMEMBERED: std::sync::Mutex<Option<Vec<Installed>>> = std::sync::Mutex::new(None);
+/// Held while the list is being read, so two readers do not both ask.
+static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn remembered() -> Option<Vec<Installed>> {
+    REMEMBERED.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+}
+
+/// Ask the system for the list and remember it. With `unless_known`, a list
+/// another reader remembered while this one waited its turn is used as it is.
+fn read_and_remember(unless_known: bool) -> Result<Vec<Installed>> {
+    let _reading = READING.lock().unwrap_or_else(|poison| poison.into_inner());
+    if unless_known && let Some(list) = remembered() {
+        return Ok(list);
+    }
+    let fresh = installed()?;
+    *REMEMBERED.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(fresh.clone());
+    Ok(fresh)
+}
+
+/// Read the list ahead of the first launch_app, on a thread of its own, so
+/// that launch does not wait for it either. Called once, as the server starts.
+pub fn warm() {
+    let _ = std::thread::Builder::new().name("installed-apps".into()).spawn(|| {
+        let _ = read_and_remember(true);
+    });
+}
+
+/// Drop the remembered list: a launch from it failed, so it may be stale.
+pub fn forget() {
+    *REMEMBERED.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+}
+
+/// The installed app `query` names (see `choose`), from the remembered list.
+/// A name that list does not settle (missing, or ambiguous) is looked up
+/// afresh, so an app installed a moment ago is still found.
+pub fn find(query: &str) -> Result<Installed> {
+    // A read in flight finishes first: waiting for it beats asking twice.
+    drop(READING.lock().unwrap_or_else(|poison| poison.into_inner()));
+    if let Some(list) = remembered()
+        && let Ok(app) = choose(query, &list)
+    {
+        return Ok(app.clone());
+    }
+    let fresh = read_and_remember(false)?;
+    choose(query, &fresh).cloned()
+}
+
 /// Choose the one installed app `query` names: an exact name or id first
 /// (ignoring case), then a unique name that starts with it, then a unique name
 /// that contains it. Several candidates are an error that lists them, as an
@@ -82,6 +133,44 @@ pub fn already_running<'a>(app: &Installed, query: &str, running: &'a [AppInfo])
         .find(|info| names.iter().any(|name| info.name.to_lowercase() == *name || info.id == name.replace(' ', "-")))
 }
 
+/// The id list_apps gives the process that shows packaged Windows apps.
+const FRAME_HOST_ID: &str = "application-frame-host";
+
+/// Packaged Windows apps (Calculator, Settings…) show their window through
+/// Application Frame Host: list_apps names the host instead of the app, and
+/// the host's pid is not new when another such app is already open. A copy of
+/// `app` there is found by its window's title. `windows` is every window's
+/// pid and title.
+pub fn hosted<'a>(app: &Installed, running: &'a [AppInfo], windows: &[(u32, String)]) -> Option<&'a AppInfo> {
+    let name = app.name.to_lowercase();
+    running.iter().filter(|info| info.id == FRAME_HOST_ID).find(|info| {
+        windows.iter().any(|(pid, title)| *pid == info.pid && title.trim().to_lowercase() == name)
+    })
+}
+
+#[cfg(windows)]
+fn hosted_now<'a>(app: &Installed, running: &'a [AppInfo]) -> Option<&'a AppInfo> {
+    if !running.iter().any(|info| info.id == FRAME_HOST_ID) {
+        return None;
+    }
+    let windows: Vec<(u32, String)> = crate::desktop_extra::window_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (row.pid, row.title))
+        .collect();
+    hosted(app, running, &windows)
+}
+
+#[cfg(not(windows))]
+fn hosted_now<'a>(_: &Installed, _: &'a [AppInfo]) -> Option<&'a AppInfo> {
+    None
+}
+
+/// A running copy of this installed app: by name or id, or behind the frame host.
+pub fn running_copy<'a>(app: &Installed, query: &str, running: &'a [AppInfo]) -> Option<&'a AppInfo> {
+    already_running(app, query, running).or_else(|| hosted_now(app, running))
+}
+
 /// The app that appeared after a launch: among apps whose pid is new, the one
 /// whose name shares a word with what was launched, else the only new one.
 pub fn newcomer<'a>(app: &Installed, before: &HashSet<u32>, now: &'a [AppInfo]) -> Option<&'a AppInfo> {
@@ -113,9 +202,11 @@ pub fn launch_and_wait(app: &Installed, wait: Duration, extra: &[String]) -> Res
     start(app, extra)?;
     let deadline = Instant::now() + wait;
     loop {
-        std::thread::sleep(Duration::from_millis(250));
+        // Listing the apps takes a millisecond or two, so look often: the
+        // window is acted on as soon as it is up.
+        std::thread::sleep(Duration::from_millis(50));
         let now = crate::apps::list_apps().unwrap_or_default();
-        if let Some(info) = newcomer(app, &before, &now) {
+        if let Some(info) = newcomer(app, &before, &now).or_else(|| hosted_now(app, &now)) {
             return Ok(format!(
                 "launched {} — it is running as {} (pid {}) with {} window{}. Read it with get_app_state app=\"{}\"",
                 app.name,
@@ -441,6 +532,19 @@ mod tests {
         assert!(several.contains("matches 2 installed apps") && several.contains("\"Visual Studio Installer\""), "{several}");
         assert!(choose("photoshop", &apps).unwrap_err().0.contains("no installed app is named 'photoshop'"));
         assert!(choose("  ", &apps).is_err());
+    }
+
+    #[test]
+    fn a_packaged_app_is_found_behind_the_frame_host_by_its_window_title() {
+        let calc = app("Calculator", "x");
+        let mut host = running("Application Frame Host", 10);
+        host.id = "application-frame-host".into();
+        let list = [host, running("Explorer", 4)];
+        let windows = [(10, "Settings".to_string()), (10, " calculator ".to_string()), (4, "Calculator".to_string())];
+        assert_eq!(hosted(&calc, &list, &windows).map(|info| info.pid), Some(10));
+        assert!(hosted(&app("Clock", "c"), &list, &windows).is_none(), "another app's title is not this one");
+        // A window titled like the app in an ordinary process is not a hosted copy.
+        assert!(hosted(&calc, &list, &[(4, "Calculator".to_string())]).is_none());
     }
 
     #[test]

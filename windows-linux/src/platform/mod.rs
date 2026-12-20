@@ -284,6 +284,13 @@ pub trait Desktop {
         let _ = target;
         Err(DesktopError::new("point_at is not available on this platform"))
     }
+    /// The screen rectangle (left, top, right, bottom) of an element target,
+    /// where point_at counts the person's own click as a click on it. None for
+    /// coordinates, text read by OCR, or an element that cannot be measured.
+    fn locate_bounds(&mut self, target: Point) -> Option<(f64, f64, f64, f64)> {
+        let _ = target;
+        None
+    }
     fn drag(&mut self, from: Point, to: Point) -> Result<String>;
     /// A click with a button other than left, or with modifier keys held
     /// (shift-click, ctrl-click). Never an element's press action: it presses

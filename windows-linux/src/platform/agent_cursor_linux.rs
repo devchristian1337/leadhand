@@ -107,6 +107,13 @@ impl AgentCursor {
         move_and_wait(x, y, false);
     }
 
+    /// End point_at's hold early, once the person has done what it asked.
+    pub fn unpoint(&self) {
+        if ENABLED.load(Ordering::Relaxed) {
+            HOLD_UNTIL_MS.store(0, Ordering::SeqCst);
+        }
+    }
+
     pub fn hide(&self) {
         if !ENABLED.load(Ordering::Relaxed) {
             return;

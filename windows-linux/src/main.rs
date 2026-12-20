@@ -38,6 +38,7 @@ mod secure_desktop;
 mod settle;
 mod speed;
 mod tools;
+mod user_click;
 mod user_stop;
 mod voice;
 
@@ -186,6 +187,10 @@ fn main() {
     };
     // Escape pressed twice by the person at the computer stops the agent.
     user_stop::start();
+    // Have the installed-app list ready before the first launch_app: reading
+    // it takes about a second on Windows, more than the launch itself.
+    #[cfg(windows)]
+    launch::warm();
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -621,7 +626,10 @@ fn call_tool(
     // Launching reads the system's app list, not the accessibility tree.
     if name == "launch_app" {
         return match launch_app(&args) {
-            Ok(text) => text_result(text, false),
+            Ok(text) => {
+                let state = state_after_launch(desktop, &text, &args);
+                text_result(text + &state, false)
+            }
             Err(error) => text_result(format!("error: {error}"), true),
         };
     }
@@ -668,10 +676,9 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
         )));
     }
     let (open, extra_args) = desktop_extra::launch_extras(args)?;
-    let installed = launch::installed()?;
-    let app = launch::choose(query, &installed)?;
+    let app = &launch::find(query)?;
     let running = apps::list_apps().unwrap_or_default();
-    if let Some(info) = launch::already_running(app, query, &running) {
+    if let Some(info) = launch::running_copy(app, query, &running) {
         if !open.is_empty() {
             policy::check_app(&app.name, &app.id)?;
             launch::open_in(app, &open)?;
@@ -684,16 +691,48 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
                 info.pid
             ));
         }
+        // A packaged app runs behind Application Frame Host: name the app asked for.
+        let shown = if info.name.eq_ignore_ascii_case(&app.name) { info.name.clone() } else { format!("{} (as {})", app.name, info.name) };
         return Ok(format!(
-            "{} is already running (pid {}) — nothing was started. Read it with get_app_state app=\"{}\",              or bring it forward with activate_app",
-            info.name, info.pid, info.pid
+            "{shown} is already running (pid {}) — nothing was started. Read it with get_app_state app=\"{}\",              or bring it forward with activate_app",
+            info.pid, info.pid
         ));
     }
     policy::check_app(&app.name, &app.id)?;
     // A new app's first window usually comes to the front.
     policy::check_foreground(&format!("open {}, whose first window may come to the front", app.name))?;
     let extra: Vec<String> = extra_args.into_iter().chain(open).collect();
-    launch::launch_and_wait(app, std::time::Duration::from_secs_f64(wait), &extra)
+    // A launch that fails may mean the remembered app list is out of date.
+    launch::launch_and_wait(app, std::time::Duration::from_secs_f64(wait), &extra).inspect_err(|_| launch::forget())
+}
+
+/// The pid a launch_app result names: "… (pid 1234) …".
+fn launched_pid(text: &str) -> Option<&str> {
+    let rest = &text[text.find("(pid ")? + 5..];
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    (end > 0).then(|| &rest[..end])
+}
+
+/// launch_app with `return_state`: the app's first read comes back with the
+/// launch, so a task does not spend a round trip asking for it. Empty when
+/// the state was not asked for.
+fn state_after_launch(desktop: Option<&mut (dyn Desktop + '_)>, launched: &str, args: &Value) -> String {
+    if args.get("return_state").and_then(Value::as_bool) != Some(true) {
+        return String::new();
+    }
+    let (Some(desktop), Some(pid)) = (desktop, launched_pid(launched)) else {
+        return "\n\n(return_state: the app could not be read yet — call get_app_state)".to_string();
+    };
+    // A window that just appeared is still filling in: let it go quiet first.
+    let watch = if cfg!(windows) { desktop.resolve_pid(pid).ok().and_then(settle::watch) } else { None };
+    settle::settle(watch);
+    let options = StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr: OcrMode::Auto };
+    let read = check_app_policy(desktop, pid)
+        .and_then(|()| read_app_state(desktop, pid, options, arg_str(args, "state_query")));
+    match read {
+        Ok(outline) => format!("\n\nstate of the app (act on these ids):\n{outline}"),
+        Err(error) => format!("\n\n(return_state: could not read the app yet: {error} — call get_app_state)"),
+    }
 }
 
 /// list_windows, set_window and quit_app.
@@ -825,15 +864,15 @@ fn run_steps(
     let total = plan.len();
     // return_state goes to the last step, but only the actions in
     // STATEFUL_ACTIONS (and browser steps, which read their page) act on it.
-    // After any other last step (wait, activate_app, launch_app…), read the
-    // app here instead of dropping the request. A read as the last step
-    // already is the state.
+    // After any other last step (wait, activate_app…), read the app here
+    // instead of dropping the request. A read as the last step already is
+    // the state, and launch_app reads the app it started itself.
     let append_state = args.get("return_state").and_then(Value::as_bool) == Some(true)
         && desktop.is_some()
         && plan.last().is_some_and(|(tool, _)| {
             !STATEFUL_ACTIONS.contains(&tool.as_str())
                 && !tool.starts_with("browser_")
-                && !matches!(tool.as_str(), "get_app_state" | "wait_for")
+                && !matches!(tool.as_str(), "get_app_state" | "wait_for" | "launch_app")
         });
     let mut watch: Option<settle::Watch> = None;
     let mut content: Vec<Value> = Vec::new();
@@ -1010,6 +1049,27 @@ fn wait_request(args: &Value) -> Result<f64, DesktopError> {
     }
 }
 
+/// The refusal an acting tool returns once the person has pressed Escape twice.
+fn stopped_by_user() -> DesktopError {
+    DesktopError::new(user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT))
+}
+
+/// Sleep for `seconds`, in slices, so Escape pressed twice by the person ends
+/// it at once.
+fn pause(seconds: f64) -> Result<(), DesktopError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+    loop {
+        if user_stop::stopped() {
+            return Err(stopped_by_user());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+    }
+}
+
 /// Blocks the request loop on purpose: the client is waiting on this call, and
 /// a pause the model asked for is exactly the time nothing else should happen.
 fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
@@ -1018,20 +1078,7 @@ fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
         return Err(DesktopError::new("the wait must be a positive number"));
     }
     let seconds = requested.min(30.0);
-    // Sliced so Escape pressed twice by the person ends the wait at once.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
-    loop {
-        if user_stop::stopped() {
-            return Err(DesktopError::new(
-                user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT),
-            ));
-        }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
-    }
+    pause(seconds)?;
     let waited = if seconds < 1.0 { format!("{:.0}ms", seconds * 1000.0) } else { format!("{seconds:.1}s") };
     Ok(format!("waited {waited}{}", if seconds < requested { " (capped at 30s)" } else { "" }))
 }
@@ -1309,10 +1356,41 @@ fn point_label(args: &Value) -> Option<String> {
     Some(cut)
 }
 
-/// point_at's hold: default 6 s, at most 60.
-fn point_seconds(args: &Value) -> Result<f64, DesktopError> {
+/// What point_at does once the pointer is on the spot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PointWait {
+    /// Return at once; the pointer stays for `seconds`.
+    None,
+    /// Return after `seconds`, the time the person has to read the caption.
+    Read,
+    /// Return when the person clicks the target themselves.
+    Click,
+}
+
+impl PointWait {
+    fn parse(args: &Value) -> Result<Self, DesktopError> {
+        match args.get("wait").filter(|value| !value.is_null()) {
+            None => Ok(Self::None),
+            Some(value) => match value.as_str().map(|text| text.trim().to_ascii_lowercase()).as_deref() {
+                Some("none") => Ok(Self::None),
+                Some("read") => Ok(Self::Read),
+                Some("click") => Ok(Self::Click),
+                _ => Err(DesktopError::new("wait must be none, read or click")),
+            },
+        }
+    }
+
+    /// Seconds when none are given: long enough to find and press a control
+    /// when the person is the one clicking.
+    fn default_seconds(self) -> f64 {
+        if self == Self::Click { 60.0 } else { 6.0 }
+    }
+}
+
+/// point_at's hold: 6 s unless told (60 s while waiting for a click), at most 60.
+fn point_seconds(args: &Value, default: f64) -> Result<f64, DesktopError> {
     match args.get("seconds").filter(|value| !value.is_null()) {
-        None => Ok(6.0),
+        None => Ok(default),
         Some(value) => match value.as_f64() {
             Some(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(seconds.min(60.0)),
             _ => Err(DesktopError::new("seconds must be a positive number")),
@@ -1321,10 +1399,19 @@ fn point_seconds(args: &Value) -> Result<f64, DesktopError> {
 }
 
 /// point_at: show the person where something is, with the agent pointer and an
-/// optional caption. Sends no input.
+/// optional caption. Sends no input. With `wait` it is also one step of a
+/// lesson: "read" holds the call while they read the caption, before the agent
+/// acts (a demonstration); "click" holds it until they press the control
+/// themselves (a guided task).
 fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopError> {
-    let seconds = point_seconds(args)?;
+    let wait = PointWait::parse(args)?;
+    let seconds = point_seconds(args, wait.default_seconds())?;
     let label = point_label(args);
+    if wait == PointWait::Click && !user_click::available() {
+        return Err(DesktopError::new(
+            "wait \"click\" cannot read the person's mouse on this platform — use wait \"read\", or wait_for to see the result of their step",
+        ));
+    }
     #[cfg(any(windows, target_os = "linux"))]
     let cursor = platform::agent_cursor::AgentCursor::shared();
     #[cfg(any(windows, target_os = "linux"))]
@@ -1336,11 +1423,50 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
             "point_at needs the agent pointer, which is off (COMPUTER_USE_AGENT_CURSOR=0 or remote control)",
         ));
     }
-    let (x, y) = desktop.locate(point_from(args, "element_id", "x", "y")?)?;
+    let target = point_from(args, "element_id", "x", "y")?;
+    let (x, y) = desktop.locate(target)?;
+    let hold = std::time::Duration::from_secs_f64(seconds);
     #[cfg(any(windows, target_os = "linux"))]
-    cursor.point(x, y, label.as_deref(), std::time::Duration::from_secs_f64(seconds));
+    cursor.point(x, y, label.as_deref(), hold);
     let caption = label.map(|label| format!(" with \"{label}\"")).unwrap_or_default();
-    Ok(format!("pointing at ({x:.0}, {y:.0}){caption} for {}s — no input was sent", format_seconds(seconds)))
+    match wait {
+        PointWait::None => Ok(format!(
+            "pointing at ({x:.0}, {y:.0}){caption} for {}s — no input was sent",
+            format_seconds(seconds)
+        )),
+        PointWait::Read => {
+            pause(seconds)?;
+            Ok(format!(
+                "pointed at ({x:.0}, {y:.0}){caption} for {}s — no input was sent; act on it now",
+                format_seconds(seconds)
+            ))
+        }
+        PointWait::Click => {
+            let what = match target {
+                Point::Element(id) => format!("e{id}"),
+                Point::Screen(..) => format!("({x:.0}, {y:.0})"),
+            };
+            let area = match desktop.locate_bounds(target) {
+                Some((left, top, right, bottom)) => user_click::Area::Rect { left, top, right, bottom },
+                None => user_click::Area::Near { x, y },
+            };
+            let outcome = user_click::wait(area, hold, &user_stop::stopped);
+            // Their turn is over either way: the caption comes down.
+            #[cfg(any(windows, target_os = "linux"))]
+            cursor.unpoint();
+            match outcome {
+                user_click::Outcome::Clicked(took) => Ok(format!(
+                    "the person clicked {what} after {:.1}s — no input was sent; read the app again before the next step",
+                    took.as_secs_f64()
+                )),
+                user_click::Outcome::TimedOut => Err(DesktopError::new(format!(
+                    "timed out after {}s: the person did not click {what}{caption} — ask them whether to go on",
+                    format_seconds(seconds)
+                ))),
+                user_click::Outcome::Stopped => Err(stopped_by_user()),
+            }
+        }
+    }
 }
 
 /// 6 → "6", 2.5 → "2.5".
@@ -1652,14 +1778,30 @@ mod tests {
 
     #[test]
     fn point_at_holds_six_seconds_by_default_and_at_most_sixty() {
-        assert_eq!(super::point_seconds(&json!({})).unwrap(), 6.0);
-        assert_eq!(super::point_seconds(&json!({ "seconds": 2.5 })).unwrap(), 2.5);
-        assert_eq!(super::point_seconds(&json!({ "seconds": 600 })).unwrap(), 60.0);
-        assert!(super::point_seconds(&json!({ "seconds": 0 })).is_err());
-        assert!(super::point_seconds(&json!({ "seconds": -1 })).is_err());
-        assert!(super::point_seconds(&json!({ "seconds": "soon" })).is_err());
+        assert_eq!(super::point_seconds(&json!({}), 6.0).unwrap(), 6.0);
+        assert_eq!(super::point_seconds(&json!({ "seconds": 2.5 }), 6.0).unwrap(), 2.5);
+        assert_eq!(super::point_seconds(&json!({ "seconds": 600 }), 6.0).unwrap(), 60.0);
+        assert!(super::point_seconds(&json!({ "seconds": 0 }), 6.0).is_err());
+        assert!(super::point_seconds(&json!({ "seconds": -1 }), 6.0).is_err());
+        assert!(super::point_seconds(&json!({ "seconds": "soon" }), 6.0).is_err());
         assert_eq!(super::format_seconds(6.0), "6");
         assert_eq!(super::format_seconds(2.5), "2.5");
+    }
+
+    #[test]
+    fn point_at_waits_for_nothing_a_read_or_a_click() {
+        use super::PointWait;
+        assert_eq!(PointWait::parse(&json!({})).unwrap(), PointWait::None);
+        assert_eq!(PointWait::parse(&json!({ "wait": null })).unwrap(), PointWait::None);
+        assert_eq!(PointWait::parse(&json!({ "wait": "none" })).unwrap(), PointWait::None);
+        assert_eq!(PointWait::parse(&json!({ "wait": "Read" })).unwrap(), PointWait::Read);
+        assert_eq!(PointWait::parse(&json!({ "wait": "click" })).unwrap(), PointWait::Click);
+        assert!(PointWait::parse(&json!({ "wait": "forever" })).is_err());
+        assert!(PointWait::parse(&json!({ "wait": true })).is_err());
+        // A person needs longer to find and press a control than to read a caption.
+        assert_eq!(super::point_seconds(&json!({}), PointWait::Click.default_seconds()).unwrap(), 60.0);
+        assert_eq!(super::point_seconds(&json!({}), PointWait::Read.default_seconds()).unwrap(), 6.0);
+        assert_eq!(super::point_seconds(&json!({ "seconds": 20 }), PointWait::Click.default_seconds()).unwrap(), 20.0);
     }
 
     #[test]
@@ -1879,6 +2021,18 @@ mod tests {
         assert!(text.0.contains("seconds must be a number"), "{}", text.0);
         assert!(super::wait_seconds(&json!({ "ms": 0 })).is_err());
         assert_eq!(super::wait_seconds(&json!({ "ms": 20 })).unwrap(), "waited 20ms");
+    }
+
+    #[test]
+    fn a_launch_result_names_the_pid_to_read() {
+        assert_eq!(super::launched_pid("launched Calculator — it is running as Application Frame Host (pid 10480) with 1 window."), Some("10480"));
+        assert_eq!(super::launched_pid("Notepad is already running (pid 77) — nothing was started."), Some("77"));
+        assert_eq!(super::launched_pid("asked the system to start Calculator, but no new window appeared within 10 s"), None);
+        assert_eq!(super::launched_pid("odd (pid ) text"), None);
+        // Without return_state nothing is read or appended.
+        assert_eq!(super::state_after_launch(None, "launched X (pid 1) with 1 window", &json!({})), "");
+        let unread = super::state_after_launch(None, "launched X (pid 1) with 1 window", &json!({ "return_state": true }));
+        assert!(unread.contains("call get_app_state"), "{unread}");
     }
 
     #[test]

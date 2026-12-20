@@ -645,10 +645,16 @@ impl WindowsDesktop {
     /// the click on checkboxes, list rows and tabs.
     fn press_through_patterns(id: u32, element: &UIElement, minimized: bool) -> Option<String> {
         if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
-            // Show the agent pointer heading there, without waiting for it to
-            // land: Invoke needs no pointer, so its flight is only a visual.
+            // Show the agent pointer heading there. Invoke needs no pointer,
+            // so its flight is only a visual and is not waited for, except at
+            // `smooth`: that pace is for a person watching, who should see the
+            // pointer arrive before the control reacts.
             if !minimized && let Ok((x, y)) = Self::center(element) {
-                AgentCursor::shared().glide(x, y);
+                if crate::speed::current() == crate::speed::Speed::Smooth {
+                    AgentCursor::shared().press(x, y);
+                } else {
+                    AgentCursor::shared().glide(x, y);
+                }
             }
             if invoke.invoke().is_ok() {
                 return Some(format!("pressed e{id}"));
@@ -3153,6 +3159,20 @@ impl Desktop for WindowsDesktop {
 
     fn locate(&mut self, target: Point) -> Result<(f64, f64)> {
         self.point_coordinates(target)
+    }
+
+    fn locate_bounds(&mut self, target: Point) -> Option<(f64, f64, f64, f64)> {
+        let Point::Element(id) = target else { return None };
+        let Ok(Target::Element { element, .. }) = self.resolve(id) else { return None };
+        let rect = element.get_bounding_rectangle().ok()?;
+        (rect.get_right() > rect.get_left() && rect.get_bottom() > rect.get_top()).then(|| {
+            (
+                f64::from(rect.get_left()),
+                f64::from(rect.get_top()),
+                f64::from(rect.get_right()),
+                f64::from(rect.get_bottom()),
+            )
+        })
     }
 
     fn hover(&mut self, target: Point) -> Result<String> {

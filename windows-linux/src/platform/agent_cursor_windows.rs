@@ -1,9 +1,9 @@
-//! Windows agent-cursor overlay — Mac parity.
+//! Windows agent-cursor overlay.
 //!
-//! Matches `macos/Sources/AgentCursor.swift`:
-//! soft lavender glow, rounded arrow, curved Bezier flight with heading that
-//! follows the path tangent (frozen on land — no upright settle wiggle),
-//! idle breathe. No click ring. Disabled with `COMPUTER_USE_AGENT_CURSOR=0`.
+//! Flies like `macos/Sources/AgentCursor.swift`:
+//! curved Bezier flight, fade in and out. The pointer itself is a pixel-art
+//! hand (see `cursor_rgba`), drawn upright with no glow; the macOS arrow turns
+//! with its flight. No click ring. Disabled with `COMPUTER_USE_AGENT_CURSOR=0`.
 //!
 //! Fade is driven by Computer Use `tools/call` activity (see
 //! `note_desktop_tool_*`), not a wall-clock idle after the last move.
@@ -119,6 +119,16 @@ impl AgentCursor {
         }
         move_and_wait_keeping_caption(x, y, false);
         post_label();
+    }
+
+    /// End point_at's hold early and take its caption down, once the person
+    /// has done what it asked. The pointer then fades as after any action.
+    pub fn unpoint(&self) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        HOLD_UNTIL_MS.store(0, Ordering::SeqCst);
+        drop_caption();
     }
 
     pub fn hide(&self) {
@@ -611,7 +621,8 @@ unsafe fn present_caption(state: &Anim) {
         let Some(caption) = slot.as_mut() else { return };
         let src = POINT { x: 0, y: 0 };
         let size = SIZE { cx: caption.width, cy: caption.height };
-        let dst = POINT { x: (cx + 18.0).round() as i32, y: (cy + 26.0).round() as i32 };
+        // Beside the hand, which reaches 13 px right of its fingertip and 23 px below it.
+        let dst = POINT { x: (cx + 20.0).round() as i32, y: (cy + 8.0).round() as i32 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -1039,81 +1050,23 @@ fn put_px(buf: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
     buf[i + 3] = out_a.min(255) as u8;
 }
 
-fn radial_glow(buf: &mut [u8], cx: f64, cy: f64, radius: f64) {
-    // lavender → purple → transparent, matching Mac gradient stops.
-    let min_x = (cx - radius).floor() as i32;
-    let max_x = (cx + radius).ceil() as i32;
-    let min_y = (cy - radius).floor() as i32;
-    let max_y = (cy + radius).ceil() as i32;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let dx = x as f64 + 0.5 - cx;
-            let dy = y as f64 + 0.5 - cy;
-            let t = ((dx * dx + dy * dy).sqrt() / radius).clamp(0.0, 1.0);
-            // stops: 0→0.72 lavender, 0.30→0.38, 0.65→0.14 purple, 1→0
-            let (rf, gf, bf, af) = if t < 0.30 {
-                let u = t / 0.30;
-                lerp4((0.76, 0.72, 0.99, 0.72), (0.76, 0.72, 0.99, 0.38), u)
-            } else if t < 0.65 {
-                let u = (t - 0.30) / 0.35;
-                lerp4((0.76, 0.72, 0.99, 0.38), (0.58, 0.52, 0.94, 0.14), u)
-            } else {
-                let u = (t - 0.65) / 0.35;
-                lerp4((0.58, 0.52, 0.94, 0.14), (0.58, 0.52, 0.94, 0.0), u)
-            };
-            if af > 0.002 {
-                put_px(
-                    buf,
-                    x,
-                    y,
-                    (rf * 255.0) as u8,
-                    (gf * 255.0) as u8,
-                    (bf * 255.0) as u8,
-                    (af * 255.0) as u8,
-                );
-            }
-        }
-    }
-}
-
-fn lerp4(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64), t: f64) -> (f64, f64, f64, f64) {
-    (
-        a.0 + (b.0 - a.0) * t,
-        a.1 + (b.1 - a.1) * t,
-        a.2 + (b.2 - a.2) * t,
-        a.3 + (b.3 - a.3) * t,
-    )
-}
-
-unsafe fn render(fb: &mut Framebuf, state: &Anim) {
+unsafe fn render(fb: &mut Framebuf, _state: &Anim) {
     let len = (SIDE * SIDE * 4) as usize;
     let buf = unsafe { std::slice::from_raw_parts_mut(fb.bits, len) };
     buf.fill(0);
-
-    let tip = (HOTSPOT, HOTSPOT);
-    let breathe = 1.0 + 0.03 * state.phase.sin();
-
-    // Soft lavender wash with idle breathe (no click ring).
-    radial_glow(buf, tip.0 + 6.0, tip.1 + 9.0, 34.0 * breathe);
-
-    // Pure 2D: heading rotation only — no squash/stretch.
-    let sx = 1.0;
-    let sy = 1.0;
-    let cos_t = state.tilt.cos();
-    let sin_t = state.tilt.sin();
-
-    // Arrow-only render of the Mac BubbleView (the glow is drawn above, so the sprite
-    // must not carry its own or the halo doubles up against the Mac and Chrome look).
-    blit_cursor_png(buf, tip, sx, sy, cos_t, sin_t);
+    blit_cursor_png(buf);
 }
 
+/// The pointer's artwork: "Bold Cartoon Pixel - Link" by JosiElPro, released
+/// under CC0 (public domain), from cursors-4u.com. The 32 px frame of the .cur
+/// sits on a 112 px canvas with the fingertip at the centre.
 fn cursor_rgba() -> &'static [(u8, u8, u8, u8)] {
     use std::sync::OnceLock;
     static PIXELS: OnceLock<Vec<(u8, u8, u8, u8)>> = OnceLock::new();
     PIXELS.get_or_init(|| {
-        let bytes = include_bytes!("cursor_arrow_112.png");
+        let bytes = include_bytes!("cursor_hand_112.png");
         let img = image::load_from_memory(bytes)
-            .expect("cursor_arrow_112.png")
+            .expect("cursor_hand_112.png")
             .into_rgba8();
         assert_eq!(img.width(), SIDE as u32);
         assert_eq!(img.height(), SIDE as u32);
@@ -1126,72 +1079,11 @@ fn cursor_rgba() -> &'static [(u8, u8, u8, u8)] {
     })
 }
 
-fn blit_cursor_png(buf: &mut [u8], tip: (f64, f64), sx: f64, sy: f64, cos_t: f64, sin_t: f64) {
-    let pixels = cursor_rgba();
-    // Large travel spikes can drive scale ≤ 0 (div-by-zero / mirrored sprite)
-    // or make the scan radius cover millions of off-frame pixels.
-    let sx = sx.max(0.01);
-    let sy = sy.max(0.01);
-    let inv_det = 1.0 / (sx * sy);
-    let isx = sy * inv_det;
-    let isy = sx * inv_det;
-    let radius = (SIDE as f64) * 0.55 * sx.max(sy);
-    let min_x = (tip.0 - radius).floor().max(0.0) as i32;
-    let max_x = (tip.0 + radius).ceil().min((SIDE - 1) as f64) as i32;
-    let min_y = (tip.1 - radius).floor().max(0.0) as i32;
-    let max_y = (tip.1 + radius).ceil().min((SIDE - 1) as f64) as i32;
-
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let dx = x as f64 + 0.5 - tip.0;
-            let dy = y as f64 + 0.5 - tip.1;
-            let rx = dx * cos_t + dy * sin_t;
-            let ry = -dx * sin_t + dy * cos_t;
-            let u = rx * isx + HOTSPOT;
-            let v = ry * isy + HOTSPOT;
-            if u < 0.0 || v < 0.0 || u >= (SIDE as f64) - 1.0 || v >= (SIDE as f64) - 1.0 {
-                continue;
-            }
-            let x0 = u.floor() as i32;
-            let y0 = v.floor() as i32;
-            let fx = u - x0 as f64;
-            let fy = v - y0 as f64;
-            let sample = |xx: i32, yy: i32| -> (f64, f64, f64, f64) {
-                if xx < 0 || yy < 0 || xx >= SIDE || yy >= SIDE {
-                    return (0.0, 0.0, 0.0, 0.0);
-                }
-                let (r, g, b, a) = pixels[(yy * SIDE + xx) as usize];
-                (r as f64, g as f64, b as f64, a as f64)
-            };
-            let c00 = sample(x0, y0);
-            let c10 = sample(x0 + 1, y0);
-            let c01 = sample(x0, y0 + 1);
-            let c11 = sample(x0 + 1, y0 + 1);
-            let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
-            let r0 = (
-                mix(c00.0, c10.0, fx),
-                mix(c00.1, c10.1, fx),
-                mix(c00.2, c10.2, fx),
-                mix(c00.3, c10.3, fx),
-            );
-            let r1 = (
-                mix(c01.0, c11.0, fx),
-                mix(c01.1, c11.1, fx),
-                mix(c01.2, c11.2, fx),
-                mix(c01.3, c11.3, fx),
-            );
-            let a = mix(r0.3, r1.3, fy);
-            if a > 1.0 {
-                put_px(
-                    buf,
-                    x,
-                    y,
-                    mix(r0.0, r1.0, fy) as u8,
-                    mix(r0.1, r1.1, fy) as u8,
-                    mix(r0.2, r1.2, fy) as u8,
-                    a as u8,
-                );
-            }
-        }
+/// Copy the hand onto the frame as it is: upright and unscaled, so the pixel
+/// art stays crisp. Its fingertip is the sprite's centre, the window's hotspot.
+fn blit_cursor_png(buf: &mut [u8]) {
+    for (index, &(r, g, b, a)) in cursor_rgba().iter().enumerate() {
+        let index = index as i32;
+        put_px(buf, index % SIDE, index / SIDE, r, g, b, a);
     }
 }
