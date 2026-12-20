@@ -1,15 +1,10 @@
 #!/usr/bin/env node
 // Draws the README's comparison and benchmark charts as static SVGs, one light
 // and one dark file each, into .github/resources/. GitHub strips scripts from
-// README images, so every value a reader needs is printed on the chart, and the
-// README's tables carry the same numbers.
+// README images, so every value a reader needs is printed on the chart.
 //
 //   node scripts/readme-charts.mjs
-//
-// Capability coverage is counted from the README's capability matrix, so the
-// chart cannot drift from the table. The benchmark numbers are the ones under
-// "Benchmarks" in the README; change both together.
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,10 +28,8 @@ const THEMES = {
     accentSoft: "#fef3c7",
     accentBorder: "#fcd34d",
     partial: "#fbbf24",
-    reference: "#e11d48",
-    referenceText: "#be123c",
+    cua: "#2563eb",
     rowHighlight: "#fffbeb",
-    areaTopOpacity: "0.15",
   },
   dark: {
     surface: "#0d1322",
@@ -54,10 +47,8 @@ const THEMES = {
     accentSoft: "#281f0d",
     accentBorder: "#5c4314",
     partial: "#9a6d14",
-    reference: "#fb7185",
-    referenceText: "#fda4af",
+    cua: "#60a5fa",
     rowHighlight: "#162036",
-    areaTopOpacity: "0.18",
   },
 };
 
@@ -113,60 +104,33 @@ ${body}
 `;
 }
 
-// --- 1. Every server reading a growing folder, on each OS -------------------
+// --- 1. Reading a growing folder on Windows 11 (File Explorer) --------------
 
-// Each server's own "read this window" tool on the file manager showing a
-// folder of N files, text only where the server has a switch for it. Every
-// server stays running and they take turns call by call in a reshuffled order,
-// so a busy moment on a shared machine lands on all of them alike; median of
-// 12 passes (10 on Linux; 6 for macOS at 20,000 files, see the README).
-// Tokens are characters / 4. Measured 17 December 2026 with 0.20.0 against
-// each competitor's latest release; the README's tables carry the same numbers.
+// Each server's own "read this window" tool on File Explorer showing 100 to
+// 20,000 files, text only where the server has a switch for it. All five
+// servers stay running over stdio and take turns in a newly shuffled order each
+// pass; median of 12 warm passes after 1 warm-up pass. Tokens are chars / 4.
+// Measured 21 December 2026 on Windows 11 Pro (Build 26200, Intel i7-13700KF).
 const SIZES = [100, 1000, 5000, 20000];
-const SCALE_RUNS = {
-  windows: {
-    file: "chart-scale",
-    title: "Windows 11 · File Explorer",
-    footer: "Windows 11 laptop (Ryzen 9 5900HX) · servers take turns, median of 12 passes · Leadhand shares munim 0.20.0's read code",
-    series: [
-      { name: "munim-computer-use 0.20.0", short: "munim", ms: [94, 95, 95, 95], tokens: [2918, 2920, 2921, 2924] },
-      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [157, 157, 161, 155], tokens: [5882, 5885, 5886, 5888] },
-      { name: "Windows-MCP 0.9.1", short: "Windows-MCP", ms: [612, 659, 645, 661], tokens: [5404, 5403, 5406, 5409] },
-      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [496, 496, 492, 478], tokens: [12582, 12584, 12584, 12587] },
-      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [1885, 1752, 1744, 1736], tokens: [8786, 8793, 8790, 8792] },
-    ],
-  },
-  macos: {
-    file: "chart-scale-macos",
-    title: "macOS 27 · Finder (list view)",
-    footer: "MacBook Air (M1, macOS 27.2.1) · servers take turns, median of 12 passes (6 at 20K) · Leadhand shares munim 0.20.0's read code",
-    series: [
-      { name: "munim-computer-use 0.20.0", short: "munim", ms: [51, 57, 79, 158], tokens: [979, 980, 981, 979] },
-      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [129, 176, 200, 423], tokens: [2333, 2334, 2334, 2335] },
-      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [1203, 1346, 1181, 2302], tokens: [22384, 22386, 22386, 22386] },
-      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [1106, 10143, 12926, 22637], tokens: [2421, 16626, 20180, 19786] },
-      { name: "MacOS-MCP 0.4.7", short: "MacOS-MCP", ms: [516, 4324, 20282, 128310], tokens: [2553, 2553, 2553, 2563] },
-    ],
-  },
-  linux: {
-    file: "chart-scale-linux",
-    title: "Linux · Thunar (details view)",
-    footer: "Ubuntu in WSL 2 (Ryzen 9 5900HX), X11 Xvfb 1920×1080 · median of 10 passes · Leadhand shares munim 0.20.0's read code",
-    series: [
-      { name: "munim-computer-use 0.20.0", short: "munim", ms: [200, 212, 267, 238], tokens: [1268, 1269, 1269, 1270] },
-      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [633, 292, 304, 293], tokens: [5660, 2384, 2384, 2384] },
-      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [871, 897, 910, 881], tokens: [28670, 28670, 28670, 28671] },
-      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [900, 292, 296, 300], tokens: [12078, 4570, 4570, 4571] },
-    ],
-  },
+const SCALE_RUN = {
+  file: "chart-scale",
+  title: "Windows 11 · File Explorer",
+  footer: "Windows 11 Pro (i7-13700KF), 21 Dec 2026 · 5 servers taking turns in shuffled order, median of 12 warm passes",
+  series: [
+    { name: "Leadhand 0.20.1", short: "Leadhand", ms: [44, 45, 44, 44], tokens: [2049, 2063, 2063, 2077] },
+    { name: "Cua Driver 0.78.0", short: "Cua Driver", ms: [75, 66, 66, 64], tokens: [4322, 4337, 4337, 4352] },
+    { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [220, 192, 193, 188], tokens: [9362, 9377, 9377, 9392] },
+    { name: "Windows-MCP 0.9.1", short: "Windows-MCP", ms: [308, 258, 252, 267], tokens: [3943, 3953, 3953, 3963] },
+    { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [811, 825, 812, 806], tokens: [6975, 6986, 6986, 6998] },
+  ],
 };
 
-// One colour per project across every scale chart; slot 0 carries Leadhand's amber/gold.
+// One colour per project; slot 0 carries Leadhand's amber/gold.
 const SERIES = {
   light: ["#d97706", "#2563eb", "#0d9488", "#7c3aed", "#e11d48"],
   dark: ["#ffb401", "#60a5fa", "#2dd4bf", "#a78bfa", "#fb7185"],
 };
-const SLOT = { munim: 0, "Cua Driver": 1, "Windows-MCP": 2, "MacOS-MCP": 2, zavora: 3, "open-computer-use": 4 };
+const SLOT = { Leadhand: 0, "Cua Driver": 1, "Windows-MCP": 2, zavora: 3, "open-computer-use": 4 };
 
 // A log axis over whichever of `steps` the data needs, pruning dense interior ticks.
 function logAxis(values, steps, plotH, minGap = 22) {
@@ -179,7 +143,6 @@ function logAxis(values, steps, plotH, minGap = 22) {
   const span = Math.log10(max) - Math.log10(min);
   const pos = (v) => plotH - ((Math.log10(v) - Math.log10(min)) / span) * plotH;
 
-  // Always keep endpoints; prioritize clean powers of 10, then fill wider gaps.
   const kept = new Set([all[0], all[all.length - 1]]);
   const fits = (v) => [...kept].every((k) => Math.abs(pos(v) - pos(k)) >= minGap);
   const isDecade = (v) => Math.abs(Math.log10(v) - Math.round(Math.log10(v))) < 1e-9;
@@ -247,14 +210,14 @@ function scaleChart(t, mode, run) {
     makePanel(
       "Time per read (log scale)",
       "ms",
-      [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000],
+      [20, 50, 100, 200, 500, 1000, 2000, 5000],
       (v) => (v < 1000 ? `${v} ms` : `${v / 1000} s`),
       (v) => (v < 1000 ? `${v} ms` : `${(v / 1000).toFixed(1)} s`),
     ),
     makePanel(
       "Tokens per read (≈, log scale)",
       "tokens",
-      [250, 500, 1000, 2500, 5000, 10000, 25000, 50000],
+      [500, 1000, 2000, 5000, 10000, 20000],
       (v) => (v >= 1000 ? `${v / 1000}K` : `${v}`),
       (v) => `${(v / 1000).toFixed(1)}K`,
     ),
@@ -286,13 +249,11 @@ function scaleChart(t, mode, run) {
     body += `<rect x="${panelX}" y="${panelY}" width="${panelW}" height="${panelH}" rx="10" fill="${t.panel}" stroke="${t.panelBorder}" stroke-width="1"/>`;
     body += text(panelX + 16, panelY + 24, p.title, { fill: t.ink, size: 12.5, weight: 600 });
 
-    // Subtle vertical guides for folder sizes.
     for (const size of SIZES) {
       const sx = x(size);
       body += `<line x1="${f1(sx)}" x2="${f1(sx)}" y1="${y0}" y2="${yBottom}" stroke="${t.grid}" stroke-width="1" stroke-dasharray="3 3" opacity="0.65"/>`;
     }
 
-    // Horizontal log gridlines and Y-axis ticks.
     for (const tick of p.ticks) {
       const y = p.y(tick, y0);
       const isBase = tick === p.ticks[0];
@@ -300,12 +261,11 @@ function scaleChart(t, mode, run) {
       body += text(plotLeft - 10, y + 4, p.tick(tick), { fill: t.muted, size: 11, anchor: "end", tabular: true });
     }
 
-    // X-axis labels.
     for (const size of SIZES) {
       body += text(x(size), yBottom + 20, `${size.toLocaleString("en-US")} files`, { fill: t.muted, size: 11, anchor: "middle", tabular: true });
     }
 
-    // Draw munim last so it always sits cleanly on top where lines cross.
+    // Draw Leadhand last so it sits cleanly on top where lines cross.
     for (const i of runs.map((_, idx) => idx).reverse()) {
       const s = runs[i];
       const isLead = i === 0;
@@ -320,7 +280,6 @@ function scaleChart(t, mode, run) {
       });
     }
 
-    // Right-side endpoint labels with iterative collision avoidance and leader lines.
     const ends = placeLabels(
       runs.map((s, i) => ({
         i,
@@ -355,27 +314,82 @@ function scaleChart(t, mode, run) {
   return svg(W, H, `Computer-use servers reading a growing folder: ${run.title}`, desc, t, body);
 }
 
-// --- 2. Capability coverage, counted from the README matrix -----------------
+// --- 2. Acting on Windows 11 Calculator (5 clicks: 1 + 2 =) -----------------
 
-function readMatrix() {
-  const lines = readFileSync(join(root, "README.md"), "utf8").split(/\r?\n/);
-  const start = lines.findIndex((l) => l.startsWith("| Capability"));
-  const rows = [];
-  for (let i = start; lines[i]?.startsWith("|"); i++) rows.push(lines[i].trim().slice(1, -1).split("|").map((c) => c.trim()));
-  const [header, , ...cells] = rows;
-  return header.slice(1, -1).map((name, c) => {
-    const col = cells.map((r) => r[c + 1]);
-    return {
-      name: name.replace(/\*/g, ""),
-      yes: col.filter((v) => v.includes("✅")).length,
-      partial: col.filter((v) => v.includes("⚠️")).length,
-      applicable: col.filter((v) => !v.startsWith("n/a")).length,
-    };
+// Clear, 1, +, 2, = on Windows 11 Calculator by element id after one read;
+// median of 5 runs after warm-up, display verified as 3 after every sequence.
+// Measured 21 December 2026 on Windows 11 Pro (Build 26200, Intel i7-13700KF).
+const ACTING_RUNS = [
+  { name: "Leadhand 0.20.1 (fastest)", ms: 20.5, perClick: 4.1, lead: true, top: true },
+  { name: "Leadhand 0.20.1 (run_steps)", ms: 20.6, perClick: 4.1, lead: true },
+  { name: "Leadhand 0.20.1 (fast, default)", ms: 25.0, perClick: 5.0, lead: true },
+  { name: "Cua Driver 0.78.0", ms: 38.3, perClick: 7.7, lead: false },
+];
+
+function actingChart(t) {
+  const W = 820, pad = 24;
+  const panelX = pad, panelW = W - pad * 2;
+  const panelY = 78;
+  const labelX = panelX + 16, barX = 258, plotW = 358;
+  const rowH = 40, barH = 20;
+  const rowsTop = panelY + 14;
+  const rowsH = ACTING_RUNS.length * rowH;
+  const panelH = rowsH + 44;
+  const H = panelY + panelH + 34;
+  const maxMs = 40;
+  const ticks = [0, 10, 20, 30, 40];
+
+  let body = text(pad, 34, "Acting on Calculator · Windows 11 (five clicks: 1 + 2 =)", { fill: t.ink, size: 16, weight: 600 });
+  body += pill(W - pad, 17, "Lower is better", t);
+  body += text(pad, 56, "Clear, 1, +, 2, = by element id after one read; median of 5 warm runs, display verified as 3 after every run.", { fill: t.ink2, size: 12.5 });
+
+  body += `<rect x="${panelX}" y="${panelY}" width="${panelW}" height="${panelH}" rx="10" fill="${t.panel}" stroke="${t.panelBorder}" stroke-width="1"/>`;
+
+  for (const tick of ticks) {
+    const x = barX + (tick / maxMs) * plotW;
+    body += `<line x1="${f1(x)}" x2="${f1(x)}" y1="${rowsTop}" y2="${rowsTop + rowsH}" stroke="${tick ? t.grid : t.axis}" stroke-width="1"${tick ? ` stroke-dasharray="3 3"` : ""}/>`;
+    body += text(x, rowsTop + rowsH + 18, `${tick} ms`, { fill: t.muted, size: 11, anchor: "middle", tabular: true });
+  }
+
+  ACTING_RUNS.forEach((r, j) => {
+    const rowY = rowsTop + j * rowH;
+    const y = rowY + (rowH - barH) / 2;
+    if (r.top) {
+      body += `<rect x="${panelX + 8}" y="${rowY + 3}" width="${panelW - 16}" height="${rowH - 6}" rx="6" fill="${t.rowHighlight}"/>`;
+    }
+    body += text(labelX, y + 14.5, r.name, { fill: r.lead ? t.ink : t.ink2, size: 12.5, weight: r.top ? 600 : r.lead ? 500 : 400 });
+    body += `<rect x="${barX}" y="${f1(y)}" width="${plotW}" height="${barH}" rx="4" fill="${t.track}"/>`;
+    const w = (r.ms / maxMs) * plotW;
+    body += bar(barX, y, w, barH, r.lead ? t.accent : t.cua);
+    const label = `${r.ms.toFixed(1)} ms (${r.perClick.toFixed(1)} ms/click)`;
+    body += text(barX + plotW + 14, y + 14.5, label, { fill: r.lead ? t.accentText : t.ink2, size: 11.5, weight: r.top ? 600 : 400, tabular: true });
   });
+
+  body += text(pad, H - 13, "Windows 11 Pro (i7-13700KF), 21 Dec 2026 · Leadhand smooth mode (waits for pointer flight): 1,385 ms (277 ms/click)", { fill: t.muted, size: 11 });
+
+  const desc = ACTING_RUNS.map((r) => `${r.name}: ${r.ms} ms total (${r.perClick} ms/click)`).join("; ");
+  return svg(W, H, "Five clicks on Windows 11 Calculator by element id", desc, t, body);
 }
 
+// --- 3. Capability coverage across computer-use projects --------------------
+
+// 33 tracked capabilities compared from each project's README/docs (Sep–Dec 2026);
+// rows marked n/a for a project are omitted from `applicable`.
+const COVERAGE = [
+  { name: "Leadhand", yes: 31, partial: 1, applicable: 33 },
+  { name: "Cua Driver", yes: 16, partial: 10, applicable: 32 },
+  { name: "computer-use-mcp (zavora)", yes: 14, partial: 1, applicable: 32 },
+  { name: "Windows-MCP", yes: 6, partial: 5, applicable: 31 },
+  { name: "open-computer-use", yes: 7, partial: 3, applicable: 32 },
+  { name: "Codex Computer Use", yes: 4, partial: 5, applicable: 28 },
+  { name: "Anthropic reference demo", yes: 6, partial: 1, applicable: 24 },
+  { name: "OpenAI Skydive", yes: 6, partial: 0, applicable: 24 },
+  { name: "MacOS-MCP", yes: 4, partial: 2, applicable: 31 },
+  { name: "OpenAI Agents API", yes: 3, partial: 1, applicable: 18 },
+];
+
 function coverageChart(t) {
-  const cols = readMatrix().sort((a, b) => b.yes + b.partial / 2 - (a.yes + a.partial / 2));
+  const cols = [...COVERAGE].sort((a, b) => b.yes + b.partial / 2 - (a.yes + a.partial / 2));
   const total = Math.max(...cols.map((c) => c.applicable));
   const W = 820, pad = 24;
   const panelX = pad, panelW = W - pad * 2;
@@ -389,16 +403,15 @@ function coverageChart(t) {
   const unit = plotW / total;
 
   let body = text(pad, 34, "Capability coverage", { fill: t.ink, size: 16, weight: 600 });
-  body += pill(W - pad, 17, `${total} matrix rows`, t);
-  body += text(pad, 56, `How many of the ${total} rows in the capability matrix each project has; n/a rows are omitted from its track.`, { fill: t.ink2, size: 12.5 });
+  body += pill(W - pad, 17, `${total} capabilities`, t);
+  body += text(pad, 56, `How many of ${total} tracked capabilities each project supports; n/a items are omitted from its track.`, { fill: t.ink2, size: 12.5 });
   body += swatch(pad, 84, t.accent, "Has it", t)
     + swatch(pad + 80, 84, t.partial, "Partly", t)
     + swatch(pad + 150, 84, t.track, "Absent or not documented", t);
-  body += text(W - pad, 84, "We picked the rows — feature map, not a neutral benchmark.", { fill: t.muted, size: 11, anchor: "end" });
+  body += text(W - pad, 84, "We picked the items — feature map, not a neutral benchmark.", { fill: t.muted, size: 11, anchor: "end" });
 
   body += `<rect x="${panelX}" y="${panelY}" width="${panelW}" height="${panelH}" rx="10" fill="${t.panel}" stroke="${t.panelBorder}" stroke-width="1"/>`;
 
-  // Even ticks every 5 up to total, dropping the last multiple of 5 only if it crowds total.
   const ticks = [];
   for (let v = 0; v < total; v += 5) if (total - v >= 3) ticks.push(v);
   ticks.push(total);
@@ -425,136 +438,15 @@ function coverageChart(t) {
     body += text(barX + plotW + 14, y + 13.5, label, { fill: isLead ? t.accentText : t.ink2, size: 11.5, weight: isLead ? 600 : 400, tabular: true });
   });
 
-  body += text(pad, H - 13, "Counted directly from the capability matrix in README.md · redraw with node scripts/readme-charts.mjs", { fill: t.muted, size: 11 });
+  body += text(pad, H - 13, "Compared from each project's docs (Sep–Dec 2026) · redraw with node scripts/readme-charts.mjs", { fill: t.muted, size: 11 });
 
   const desc = cols.map((c) => `${c.name}: ${c.yes} yes, ${c.partial} partly, of ${c.applicable} applicable`).join("; ");
   return svg(W, H, "Capability coverage across computer-use servers", desc, t, body);
 }
 
-// --- 3. Every Windows release on the same window -----------------------------
-
-// get_app_state on File Explorer at C:\Windows\System32, median of 10 warm calls
-// per release (two rounds of 5), and Windows-MCP 0.8.5's Snapshot in the same
-// rounds. Tokens are characters / 4.
-const HISTORY = [
-  ["0.2.0", 0.402, 9860], ["0.3.0", 0.43, 9860], ["0.3.1", 0.384, 9860], ["0.4.0", 0.384, 9860],
-  ["0.4.1", 0.378, 9860], ["0.4.2", 0.391, 9860], ["0.4.3", 0.404, 9860], ["0.4.4", 0.379, 9860],
-  ["0.5.0", 0.376, 9860], ["0.5.1", 0.372, 9860], ["0.5.2", 0.428, 9860], ["0.6.0", 0.374, 9860],
-  ["0.6.1", 0.413, 9860], ["0.7.0", 0.233, 7499], ["0.7.1", 0.285, 7499], ["0.7.2", 0.248, 7520],
-  ["0.7.3", 0.251, 7520], ["0.8.0", 0.158, 7515],
-].map(([version, seconds, chars]) => ({ version, seconds, tokens: Math.round(chars / 4) }));
-
-const MILESTONES = [
-  { version: "0.7.0", note: "0.7.0: on-screen only" },
-  { version: "0.8.0", note: "0.8.0: 1 request" },
-];
-const MARKED = MILESTONES.map((m) => m.version);
-const HISTORY_REFERENCE = { label: "Windows-MCP 0.8.5", seconds: 0.753, tokens: Math.round(14929 / 4) };
-
-function historyChart(t) {
-  const W = 820, pad = 24;
-  const panelX = pad, panelW = W - pad * 2;
-  const plotLeft = panelX + 60, plotRight = panelX + panelW - 148;
-  const xPad = 12, xStart = plotLeft + xPad, xEnd = plotRight - xPad;
-  const plotH = 148, panelH = 224, panelGap = 16, panelsTop = 100;
-  const panels = [
-    { id: "time", title: "Read time (seconds)", key: "seconds", max: 0.8, ticks: [0, 0.2, 0.4, 0.6, 0.8], fmt: (v) => `${v.toFixed(2)} s`, tick: (v) => `${v} s` },
-    { id: "tokens", title: "Tokens per read (≈)", key: "tokens", max: 4000, ticks: [0, 1000, 2000, 3000, 4000], fmt: (v) => `${(v / 1000).toFixed(1)}K`, tick: (v) => (v ? `${v / 1000}K` : "0") },
-  ];
-  const H = panelsTop + panels.length * panelH + (panels.length - 1) * panelGap + 36;
-  const x = (i) => xStart + (i / (HISTORY.length - 1)) * (xEnd - xStart);
-
-  const defs = panels.map((p) =>
-    `<linearGradient id="area-${p.id}" x1="0" y1="0" x2="0" y2="1">` +
-    `<stop offset="0%" stop-color="${t.accent}" stop-opacity="${t.areaTopOpacity}"/>` +
-    `<stop offset="100%" stop-color="${t.accent}" stop-opacity="0"/>` +
-    `</linearGradient>`,
-  ).join("");
-
-  let body = text(pad, 34, "get_app_state across Windows releases", { fill: t.ink, size: 16, weight: 600 });
-  body += pill(W - pad, 17, "Lower is better", t);
-  body += text(pad, 56, "Same File Explorer window (C:\\Windows\\System32, 4,837 items), median of 10 warm calls per release.", { fill: t.ink2, size: 12.5 });
-
-  // Legend row.
-  body += `<line x1="${pad}" x2="${pad + 16}" y1="80" y2="80" stroke="${t.accent}" stroke-width="2.75" stroke-linecap="round"/>`;
-  body += `<circle cx="${pad + 8}" cy="80" r="3.5" fill="${t.accent}"/>`;
-  body += text(pad + 23, 84, "munim-computer-use (0.2.0 – 0.8.0)", { fill: t.ink, size: 12, weight: 600 });
-
-  body += `<line x1="${pad + 258}" x2="${pad + 278}" y1="80" y2="80" stroke="${t.reference}" stroke-width="2" stroke-dasharray="5 3" stroke-linecap="round"/>`;
-  body += text(pad + 285, 84, `${HISTORY_REFERENCE.label} (reference, same rounds)`, { fill: t.ink2, size: 12 });
-
-  panels.forEach((p, n) => {
-    const panelY = panelsTop + n * (panelH + panelGap);
-    const y0 = panelY + 42;
-    const yBottom = y0 + plotH;
-    const y = (v) => yBottom - (v / p.max) * plotH;
-
-    body += `<rect x="${panelX}" y="${panelY}" width="${panelW}" height="${panelH}" rx="10" fill="${t.panel}" stroke="${t.panelBorder}" stroke-width="1"/>`;
-    body += text(panelX + 16, panelY + 24, p.title, { fill: t.ink, size: 12.5, weight: 600 });
-
-    // Milestone annotations above the top panel so the vertical rules explain themselves.
-    if (n === 0) {
-      const i07 = HISTORY.findIndex((h) => h.version === "0.7.0");
-      const i08 = HISTORY.findIndex((h) => h.version === "0.8.0");
-      body += pill(x(i07) - 6, panelY + 9, MILESTONES[0].note, t, { align: "right", padX: 8, height: 19, size: 10.5 });
-      body += pill(x(i08), panelY + 9, MILESTONES[1].note, t, { align: "right", padX: 8, height: 19, size: 10.5 });
-    }
-
-    for (const tick of p.ticks) {
-      const ty = y(tick);
-      body += `<line x1="${plotLeft}" x2="${plotRight}" y1="${f1(ty)}" y2="${f1(ty)}" stroke="${tick ? t.grid : t.axis}" stroke-width="1"/>`;
-      body += text(plotLeft - 10, ty + 4, p.tick(tick), { fill: t.muted, size: 11, anchor: "end", tabular: true });
-    }
-
-    for (const marked of HISTORY.flatMap((h, i) => (MARKED.includes(h.version) ? [i] : []))) {
-      body += `<line x1="${f1(x(marked))}" x2="${f1(x(marked))}" y1="${y0}" y2="${yBottom}" stroke="${t.accent}" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>`;
-    }
-
-    // Reference benchmark line.
-    const refY = y(HISTORY_REFERENCE[p.key]);
-    body += `<line x1="${plotLeft}" x2="${plotRight}" y1="${f1(refY)}" y2="${f1(refY)}" stroke="${t.reference}" stroke-width="1.8" stroke-dasharray="6 4" stroke-linecap="round"/>`;
-    body += text(plotRight + 10, refY + 4, `${p.fmt(HISTORY_REFERENCE[p.key])} Windows-MCP`, { fill: t.referenceText, size: 11.5, tabular: true });
-
-    // Soft area fill beneath the release curve.
-    const linePts = HISTORY.map((h, i) => `${f1(x(i))},${f1(y(h[p.key]))}`);
-    const areaD = `M${f1(x(0))},${yBottom} L${linePts.join(" L")} L${f1(x(HISTORY.length - 1))},${yBottom} Z`;
-    body += `<path d="${areaD}" fill="url(#area-${p.id})"/>`;
-
-    body += `<polyline points="${linePts.join(" ")}" fill="none" stroke="${t.accent}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`;
-    HISTORY.forEach((h, i) => {
-      const cx = x(i), cy = y(h[p.key]);
-      const isLast = i === HISTORY.length - 1;
-      const isMilestone = MARKED.includes(h.version);
-      if (isLast) {
-        body += `<circle cx="${f1(cx)}" cy="${f1(cy)}" r="7.5" fill="${t.accent}" fill-opacity="0.22"/>`;
-      }
-      body += `<circle cx="${f1(cx)}" cy="${f1(cy)}" r="${isLast ? 4.4 : isMilestone ? 4 : 3.2}" fill="${t.accent}" stroke="${t.panel}" stroke-width="1.8"/>`;
-    });
-
-    const last = HISTORY[HISTORY.length - 1], first = HISTORY[0];
-    const endLabel = `${p.fmt(last[p.key])} in ${last.version}`;
-    const endY = y(last[p.key]);
-    body += pill(plotRight + 7, endY - 10, endLabel, t, { align: "left", padX: 8, height: 20, size: 11.5, rx: 5 });
-
-    const startOffset = n === 0 ? 18 : 13;
-    body += text(x(0), y(first[p.key]) - startOffset, `${p.fmt(first[p.key])} in ${first.version}`, { fill: t.ink2, size: 11.5, tabular: true });
-
-    HISTORY.forEach((h, i) => {
-      const marked = MARKED.includes(h.version);
-      body += text(x(i), yBottom + 19, h.version, { fill: marked ? t.accentText : t.muted, size: 9.8, weight: marked ? 600 : 400, anchor: "middle", tabular: true });
-    });
-  });
-
-  body += text(pad, H - 13, "0.7.0: on-screen items only (1 req/element) · 0.8.0: whole window in 1 request · measured 27 Oct 2026 on a smaller window", { fill: t.muted, size: 11 });
-
-  const desc = HISTORY.map((h) => `${h.version}: ${h.seconds} s, about ${h.tokens} tokens`).join("; ")
-    + `; ${HISTORY_REFERENCE.label}: ${HISTORY_REFERENCE.seconds} s, about ${HISTORY_REFERENCE.tokens} tokens`;
-  return svg(W, H, "get_app_state read time and size in every Windows release", desc, t, body, defs);
-}
-
 for (const [mode, t] of Object.entries(THEMES)) {
-  for (const run of Object.values(SCALE_RUNS)) writeFileSync(join(out, `${run.file}-${mode}.svg`), scaleChart(t, mode, run));
+  writeFileSync(join(out, `${SCALE_RUN.file}-${mode}.svg`), scaleChart(t, mode, SCALE_RUN));
+  writeFileSync(join(out, `chart-acting-${mode}.svg`), actingChart(t));
   writeFileSync(join(out, `chart-coverage-${mode}.svg`), coverageChart(t));
-  writeFileSync(join(out, `chart-history-${mode}.svg`), historyChart(t));
 }
-console.log(readMatrix().map((c) => `${c.name}: ${c.yes} yes, ${c.partial} partly, ${c.applicable} applicable`).join("\n"));
+console.log("Generated light/dark charts: chart-scale, chart-acting, chart-coverage");
