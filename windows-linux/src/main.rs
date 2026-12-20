@@ -838,6 +838,11 @@ fn run_steps(
     let mut watch: Option<settle::Watch> = None;
     let mut content: Vec<Value> = Vec::new();
     let mut failed: Option<(usize, String)> = None;
+    // The steps are one flow: a window they bring forward for keys stays in
+    // front until the last of them, and the closing read, are done.
+    if let Some(desktop) = desktop.as_deref_mut() {
+        desktop.keep_foreground(true);
+    }
     for (index, (tool, step_args)) in plan.into_iter().enumerate() {
         let number = index + 1;
         if append_state && number == total {
@@ -880,6 +885,9 @@ fn run_steps(
         let query = args.get("state_query").cloned().unwrap_or(Value::Null);
         let state = state_after_action(desktop, &json!({ "state_query": query }), watch);
         content.push(json!({ "type": "text", "text": state.trim_start().to_string() }));
+    }
+    if let Some(desktop) = desktop.as_deref_mut() {
+        desktop.keep_foreground(false);
     }
     content.insert(0, json!({ "type": "text", "text": summary }));
     json!({ "isError": failed.is_some(), "content": content })

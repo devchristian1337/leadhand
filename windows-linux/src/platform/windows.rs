@@ -97,6 +97,12 @@ pub struct WindowsDesktop {
     /// Apps (pids) where a field read back while typing never changed: their
     /// later type_text calls answer "not read back" without the long watch.
     unfollowed: std::collections::HashSet<u32>,
+    /// While a run_steps list runs: keep a window brought forward for keys
+    /// in front until the list ends, rather than handing the foreground back
+    /// after every step.
+    keep_loan: bool,
+    /// The loan being kept: where the foreground goes back to.
+    kept_loan: Option<Lent>,
 }
 
 /// The foreground, lent to the agent's window by `borrow_foreground`.
@@ -166,6 +172,8 @@ impl WindowsDesktop {
             batch,
             input_window: None,
             unfollowed: std::collections::HashSet::new(),
+            keep_loan: false,
+            kept_loan: None,
         })
     }
 
@@ -905,6 +913,29 @@ impl WindowsDesktop {
                 // activation can be lost or land before its caret is restored;
                 // keep holding the user's until it has.
                 settle_activation(lent.previous, 80);
+            }
+        }
+    }
+
+    /// `give_foreground_back`, unless a run_steps list is running: then the
+    /// target stays in front until the list ends (`keep_foreground(false)`).
+    /// A command palette, a menu or a popup closes when its window loses the
+    /// foreground, so handing it back between "open the palette" and "type
+    /// the command" sent the command into the document; and a browser does
+    /// not load or describe a page in a window that is covered.
+    fn return_loan(&mut self, lent: Lent, keys: usize) {
+        if !self.keep_loan {
+            return self.give_foreground_back(lent, keys);
+        }
+        match self.kept_loan {
+            None => self.kept_loan = Some(lent),
+            // A second window brought forward in the same list: the first
+            // loan already knows the user's window and holds their keys, and
+            // dropping this hold would replay them into the agent's window.
+            Some(_) => {
+                if let Some(held) = lent._held {
+                    std::mem::forget(held);
+                }
             }
         }
     }
@@ -2649,6 +2680,9 @@ impl WindowsDesktop {
     /// front afterwards. `requested` is the window_id the caller asked for.
     fn bring_window_forward(&mut self, app: &str, pid: u32, window: HWND, requested: Option<u64>) -> Result<String> {
         crate::policy::check_foreground(&format!("bring {app} to the front"))?;
+        // Asked for by name, this window is to stay in front: a loan kept for
+        // a run_steps list must not put the earlier window back over it.
+        self.kept_loan = None;
         // Only a minimized window needs restoring; SW_RESTORE on a maximized
         // one would shrink it back to its normal size.
         if unsafe { IsIconic(window) }.as_bool() {
@@ -3005,6 +3039,14 @@ impl Desktop for WindowsDesktop {
             DesktopError::new(format!("{app} (pid {pid}) has no window to activate"))
         })?;
         self.bring_window_forward(app, pid, window, None)
+    }
+
+    fn keep_foreground(&mut self, keep: bool) {
+        self.keep_loan = keep;
+        if !keep && let Some(lent) = self.kept_loan.take() {
+            // The last keys may still be on their way to the target.
+            self.give_foreground_back(lent, 1);
+        }
     }
 
     fn target_app(&mut self, app: &str) -> Result<()> {
@@ -3516,7 +3558,7 @@ impl Desktop for WindowsDesktop {
         }
         if let Some(lent) = lent {
             // await_typed already waited out the settle, or saw the text arrive.
-            self.give_foreground_back(lent, 0);
+            self.return_loan(lent, 0);
         }
         sent?;
         Ok(typed::describe_typed(text.chars().count(), &describe_window(receiving), &check))
@@ -3573,7 +3615,7 @@ impl Desktop for WindowsDesktop {
                 if routed {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
-                self.give_foreground_back(lent, if routed { 0 } else { repeat.max(1) as usize });
+                self.return_loan(lent, if routed { 0 } else { repeat.max(1) as usize });
             }
             sent?;
             receiving

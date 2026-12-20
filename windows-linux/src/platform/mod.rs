@@ -323,6 +323,12 @@ pub trait Desktop {
     fn target_app(&mut self, app: &str) -> Result<()> {
         self.activate_app(app).map(|_| ())
     }
+    /// Around a run_steps list: while `keep`, a window brought forward for
+    /// keys stays in front; `false` hands the foreground back to the window
+    /// the user had. Backends that do not borrow the foreground ignore it.
+    fn keep_foreground(&mut self, keep: bool) {
+        let _ = keep;
+    }
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String>;
     fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<String>;
     /// press_key `repeat` times, 15 ms apart. `between` runs before each
