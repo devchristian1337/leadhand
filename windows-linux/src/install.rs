@@ -1,4 +1,4 @@
-//! `munim-computer-use install-native-host`: register this binary as Chrome's
+//! `leadhand install-native-host`: register this binary as Chrome's
 //! native-messaging host for the current identity.
 //!
 //! Chrome starts the host itself and passes no arguments of ours, so the host
@@ -27,7 +27,7 @@ pub fn run(args: &[String]) -> i32 {
         match arg.as_str() {
             "--binary" => binary = iter.next().map(PathBuf::from),
             other => {
-                eprintln!("munim-computer-use: install-native-host: unknown option {other}");
+                eprintln!("leadhand: install-native-host: unknown option {other}");
                 return 2;
             }
         }
@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> i32 {
     let binary = match binary.map(Ok).unwrap_or_else(std::env::current_exe) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("munim-computer-use: cannot locate this binary: {error}");
+            eprintln!("leadhand: cannot locate this binary: {error}");
             return 1;
         }
     };
@@ -44,20 +44,20 @@ pub fn run(args: &[String]) -> i32 {
             let registered = report["registered"].as_array().map_or(0, Vec::len);
             println!("{report}");
             for problem in report["problems"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                eprintln!("munim-computer-use: warning: {problem}");
+                eprintln!("leadhand: warning: {problem}");
             }
             if report["problems"].as_array().is_some_and(|problems| !problems.is_empty()) {
-                eprintln!("munim-computer-use: run `munim-computer-use check-native-host` for the full lookup");
+                eprintln!("leadhand: run `leadhand check-native-host` for the full lookup");
             }
             if registered == 0 {
-                eprintln!("munim-computer-use: no Chrome or Chromium profile found to register with");
+                eprintln!("leadhand: no Chrome or Chromium profile found to register with");
                 1
             } else {
                 0
             }
         }
         Err(error) => {
-            eprintln!("munim-computer-use: install-native-host failed: {error}");
+            eprintln!("leadhand: install-native-host failed: {error}");
             1
         }
     }
@@ -334,13 +334,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wrapper = write_wrapper(
             &dir,
-            Path::new("/Applications/It's An App.app/bin/munim-computer-use"),
+            Path::new("/Applications/It's An App.app/bin/leadhand"),
             Some(&dir.join("profile.json")),
         )
         .unwrap();
         let text = std::fs::read_to_string(&wrapper).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(text.starts_with("#!/bin/sh\nexec '/Applications/It'\\''s An App.app/bin/munim-computer-use' --profile '"));
+        assert!(text.starts_with("#!/bin/sh\nexec '/Applications/It'\\''s An App.app/bin/leadhand' --profile '"));
         assert!(text.trim_end().ends_with("profile.json' native-host"));
     }
 
@@ -348,9 +348,9 @@ mod tests {
     fn default_wrapper_has_no_profile() {
         let dir = std::env::temp_dir().join(format!("cu-install-default-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let wrapper = write_wrapper(&dir, Path::new("/usr/bin/munim-computer-use"), None).unwrap();
+        let wrapper = write_wrapper(&dir, Path::new("/usr/bin/leadhand"), None).unwrap();
         let text = std::fs::read_to_string(&wrapper).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(text, "#!/bin/sh\nexec '/usr/bin/munim-computer-use' native-host\n");
+        assert_eq!(text, "#!/bin/sh\nexec '/usr/bin/leadhand' native-host\n");
     }
 }

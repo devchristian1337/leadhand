@@ -69,7 +69,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     /// How long a fresh stream gets to deliver its first frame.
     private static let firstFrameWait: TimeInterval = 3
 
-    private let sampleQueue = DispatchQueue(label: "munim-computer-use.live-capture")
+    private let sampleQueue = DispatchQueue(label: "leadhand.live-capture")
     private let condition = NSCondition()
 
     // Guarded by `condition`.
@@ -217,7 +217,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             return "error: could not start the live capture (\(reason)) — check Screen Recording permission"
         }
         startReaper()
-        fputs("munim-computer-use: live capture started on display \(index) at \(config.width)×\(config.height)\n", stderr)
+        fputs("leadhand: live capture started on display \(index) at \(config.width)×\(config.height)\n", stderr)
         return nil
     }
 
@@ -246,7 +246,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         condition.unlock()
         guard let running else { return }
         running.stopCapture { _ in }
-        if let reason { fputs("munim-computer-use: live capture stopped (\(reason))\n", stderr) }
+        if let reason { fputs("leadhand: live capture stopped (\(reason))\n", stderr) }
     }
 
     private func startReaper() {
@@ -316,7 +316,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             if (error as NSError).code == SCStreamError.Code.userStopped.rawValue {
                 userStopped = true
             }
-            fputs("munim-computer-use: live capture stopped (\(error.localizedDescription))\n", stderr)
+            fputs("leadhand: live capture stopped (\(error.localizedDescription))\n", stderr)
             condition.broadcast()
         }
         condition.unlock()

@@ -36,7 +36,7 @@ final class UserKeyHold {
     /// Start holding, or nil when the tap cannot be created. Returns once the
     /// tap is live, so nothing slips through before the loan begins.
     static func start() -> UserKeyHold? {
-        if ProcessInfo.processInfo.environment["MUNIM_COMPUTER_USE_HOLD_USER_KEYS"] == "0" { return nil }
+        if ProcessInfo.processInfo.environment["LEADHAND_HOLD_USER_KEYS"] == "0" { return nil }
         let hold = UserKeyHold()
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread {
@@ -101,7 +101,7 @@ final class UserKeyHold {
             lock.unlock()
             if dropped > 0 {
                 FileHandle.standardError.write(Data(
-                    "munim-computer-use: \(dropped) key events typed during the agent's action were dropped: the agent's window kept focus\n".utf8))
+                    "leadhand: \(dropped) key events typed during the agent's action were dropped: the agent's window kept focus\n".utf8))
             }
             return dropped
         }

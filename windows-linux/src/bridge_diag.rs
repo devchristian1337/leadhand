@@ -60,7 +60,7 @@ impl OwnerRecord {
         })
     }
 
-    /// `pid 1234 (munim-computer-use 0.7.3, C:\…\munim-computer-use.exe, started 3h ago)`.
+    /// `pid 1234 (leadhand 0.7.3, C:\…\leadhand.exe, started 3h ago)`.
     pub fn describe(&self) -> String {
         let started = match unix_now().checked_sub(self.started_unix) {
             Some(seconds) if self.started_unix > 0 => format!(", started {} ago", ago_secs(seconds)),
@@ -68,7 +68,7 @@ impl OwnerRecord {
         };
         let exe = if self.exe.is_empty() { String::new() } else { format!(", {}", self.exe) };
         let context = if self.context.is_empty() { String::new() } else { format!(", running {}", self.context) };
-        format!("pid {} (munim-computer-use {}{exe}{started}{context})", self.pid, self.version)
+        format!("pid {} (leadhand {}{exe}{started}{context})", self.pid, self.version)
     }
 
     /// Whether this owner opens the bridge to every process of its user,
@@ -174,7 +174,7 @@ pub fn read_owner_record() -> Option<OwnerRecord> {
     match process_exe(record.pid) {
         Some(exe) => (record.exe.is_empty() || same_path(&exe, Path::new(&record.exe))).then_some(record),
         // An owner elevated or sandboxed away from this process may refuse to
-        // be opened (#84). A live munim-computer-use under that pid is still
+        // be opened (#84). A live leadhand under that pid is still
         // the owner that wrote the record, not one too old to write it.
         None => processes()
             .iter()
@@ -221,7 +221,7 @@ pub fn process_exe(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// A munim-computer-use process other than this one.
+/// A leadhand process other than this one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Server {
     pub pid: u32,
@@ -229,7 +229,7 @@ pub struct Server {
     pub exe: String,
 }
 
-/// The munim-computer-use processes running now, other than this one and the
+/// The leadhand processes running now, other than this one and the
 /// relays Chrome starts (those are children of a browser).
 pub fn running_servers() -> Vec<Server> {
     let me = std::process::id();
@@ -282,7 +282,7 @@ fn is_browser_process(name: &str) -> bool {
 
 fn is_server_image(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name == "munim-computer-use" || name == "munim-computer-use.exe"
+    name == "leadhand" || name == "leadhand.exe"
 }
 
 fn is_browser_image(name: &str) -> bool {
@@ -445,7 +445,7 @@ impl Presence {
 }
 
 pub const INSTALL_EXTENSION: &str = "at chrome://extensions turn on Developer mode, choose Load unpacked, and \
-     select the chrome-extension folder (from a checkout, or munim-computer-use-chrome-extension.zip from the \
+     select the chrome-extension folder (from a checkout, or leadhand-chrome-extension.zip from the \
      release, extracted)";
 
 /// Whether a profile has the extension, and if so whether it is enabled.
@@ -528,16 +528,16 @@ mod tests {
         let process = |pid: u32, parent: u32, name: &str| Process { pid, parent, name: name.into() };
         let all = vec![
             process(1, 0, "chrome.exe"),
-            process(2, 1, "munim-computer-use.exe"),
+            process(2, 1, "leadhand.exe"),
             process(3, 1, "cmd.exe"),
-            process(4, 3, "munim-computer-use.exe"),
+            process(4, 3, "leadhand.exe"),
             process(5, 0, "claude.exe"),
-            process(6, 5, "munim-computer-use.exe"),
+            process(6, 5, "leadhand.exe"),
             process(7, 5, "cmd.exe"),
-            process(8, 7, "munim-computer-use.exe"),
+            process(8, 7, "leadhand.exe"),
             // A cmd.exe whose recorded parent is itself (a reused pid).
             process(9, 9, "cmd.exe"),
-            process(10, 9, "munim-computer-use.exe"),
+            process(10, 9, "leadhand.exe"),
         ];
         let browser_started: Vec<u32> =
             all.iter().filter(|p| started_by_browser(&all, p)).map(|p| p.pid).collect();
@@ -549,7 +549,7 @@ mod tests {
         let record = OwnerRecord {
             pid: 4242,
             version: "0.7.3".into(),
-            exe: r"C:\tools\munim-computer-use.exe".into(),
+            exe: r"C:\tools\leadhand.exe".into(),
             started_unix: unix_now() - 3 * 3600,
             extension_connected: false,
             host_connections: 0,
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(OwnerRecord::from_json(&record.to_json()), Some(record.clone()));
         assert_eq!(
             record.describe(),
-            r"pid 4242 (munim-computer-use 0.7.3, C:\tools\munim-computer-use.exe, started 3h ago)"
+            r"pid 4242 (leadhand 0.7.3, C:\tools\leadhand.exe, started 3h ago)"
         );
         assert!(record.extension_state().contains("no connection from the extension since it started"));
         assert!(!record.admits_any_context(), "0.7.3 opened the bridge to its own security context only");
@@ -627,11 +627,11 @@ mod tests {
 
     #[test]
     fn only_server_images_count_and_browsers_are_recognised() {
-        assert!(is_server_image("munim-computer-use.exe") && is_server_image("MUNIM-COMPUTER-USE.EXE"));
-        assert!(!is_server_image("munim-computer-use-helper.exe"));
+        assert!(is_server_image("leadhand.exe") && is_server_image("LEADHAND.EXE"));
+        assert!(!is_server_image("leadhand-helper.exe"));
         assert!(is_browser_image("chrome.exe") && is_browser_image("msedge.exe") && !is_browser_image("node.exe"));
         // #118: an installed web app's stub does not mean Chrome is open.
         assert!(is_browser_process("chrome.exe") && is_browser_process("chrome") && is_browser_process("brave"));
-        assert!(!is_browser_process("chrome_proxy.exe") && !is_browser_process("munim-computer-use.exe"));
+        assert!(!is_browser_process("chrome_proxy.exe") && !is_browser_process("leadhand.exe"));
     }
 }

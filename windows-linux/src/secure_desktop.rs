@@ -71,11 +71,11 @@ use crate::platform::ScrollDirection;
 use crate::platform::windows::raw;
 use crate::{arg_f64, arg_i64, arg_str, text_result};
 
-const SERVICE_NAME: &str = "MunimComputerUseSecureDesktop";
-const SERVICE_DISPLAY_NAME: &str = "Munim Computer Use secure desktop";
+const SERVICE_NAME: &str = "LeadhandSecureDesktop";
+const SERVICE_DISPLAY_NAME: &str = "Leadhand secure desktop";
 const SERVICE_DESCRIPTION: &str = "Lets the person viewing this computer in MT Code's Computer View see and \
      answer administrator (UAC) and lock-screen prompts.";
-const BINARY_NAME: &str = "munim-computer-use.exe";
+const BINARY_NAME: &str = "leadhand.exe";
 
 /// Tools a viewer uses. Everything else needs UI Automation, which cannot
 /// reach the Winlogon desktop.
@@ -83,7 +83,7 @@ const ROUTED_TOOLS: [&str; 9] =
     ["screenshot", "list_displays", "hover", "click", "right_click", "drag", "scroll", "press_key", "type_text"];
 
 const NOT_INSTALLED: &str = "the screen is showing an administrator (UAC) or lock-screen prompt, which this \
-     process cannot see or answer. To show those prompts here, run `munim-computer-use install-secure-desktop` \
+     process cannot see or answer. To show those prompts here, run `leadhand install-secure-desktop` \
      once and approve it (in MT Code: Settings → Computer Use → Admin prompts)";
 
 /// The subcommands this module owns; None for any other mode.
@@ -98,7 +98,7 @@ pub fn run(mode: &str) -> Option<i32> {
         "secure-desktop-service" => match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("munim-computer-use: secure-desktop-service must be started by Windows: {error}");
+                eprintln!("leadhand: secure-desktop-service must be started by Windows: {error}");
                 1
             }
         },
@@ -117,14 +117,14 @@ fn session_of(pid: u32) -> Option<u32> {
 }
 
 fn pipe_name(session: u32) -> String {
-    format!(r"\\.\pipe\munim-computer-use-secure-desktop-{session}")
+    format!(r"\\.\pipe\leadhand-secure-desktop-{session}")
 }
 
 fn install_dir() -> PathBuf {
     let base = std::env::var_os("ProgramW6432")
         .or_else(|| std::env::var_os("ProgramFiles"))
         .unwrap_or_else(|| OsString::from(r"C:\Program Files"));
-    PathBuf::from(base).join("Munim").join("munim-computer-use")
+    PathBuf::from(base).join("Leadhand")
 }
 
 // ---------------------------------------------------------------------------
@@ -161,13 +161,13 @@ fn elevated(mode: &str, action: fn() -> Result<(), String>) -> i32 {
                 0
             }
             Err(error) => {
-                eprintln!("munim-computer-use: {mode} failed: {error}");
+                eprintln!("leadhand: {mode} failed: {error}");
                 1
             }
         };
     }
     let Ok(exe) = std::env::current_exe() else {
-        eprintln!("munim-computer-use: cannot find this binary to relaunch it elevated");
+        eprintln!("leadhand: cannot find this binary to relaunch it elevated");
         return 1;
     };
     let file = wide(&exe.to_string_lossy());
@@ -184,9 +184,9 @@ fn elevated(mode: &str, action: fn() -> Result<(), String>) -> i32 {
     };
     if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
         if error.code() == ERROR_CANCELLED.to_hresult() {
-            eprintln!("munim-computer-use: the administrator prompt was declined; nothing changed");
+            eprintln!("leadhand: the administrator prompt was declined; nothing changed");
         } else {
-            eprintln!("munim-computer-use: could not ask for administrator rights: {error}");
+            eprintln!("leadhand: could not ask for administrator rights: {error}");
         }
         return 1;
     }
@@ -334,7 +334,7 @@ enum Event {
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(error) = run_service() {
-        eprintln!("munim-computer-use: secure-desktop-service stopped: {error}");
+        eprintln!("leadhand: secure-desktop-service stopped: {error}");
     }
 }
 
@@ -388,7 +388,7 @@ fn run_service() -> windows_service::Result<()> {
             if session != u32::MAX {
                 match spawn_helper(session) {
                     Ok(process) => helper = Some((session, process)),
-                    Err(error) => eprintln!("munim-computer-use: could not start the helper: {error}"),
+                    Err(error) => eprintln!("leadhand: could not start the helper: {error}"),
                 }
             }
         }
@@ -473,7 +473,7 @@ fn run_helper() -> i32 {
         match session_user_sid(session) {
             Some(sid) => {
                 if let Err(error) = serve_pipe(session, &sid) {
-                    eprintln!("munim-computer-use: secure desktop pipe failed: {error}");
+                    eprintln!("leadhand: secure desktop pipe failed: {error}");
                 }
             }
             None => {}
@@ -557,7 +557,7 @@ fn serve_pipe(session: u32, user_sid: &str) -> Result<(), String> {
     }
 }
 
-/// Only a munim-computer-use process in this session. The ACL already admits
+/// Only a leadhand process in this session. The ACL already admits
 /// only the session's user; this keeps other programs of theirs off it.
 fn client_allowed(pipe: HANDLE, session: u32) -> bool {
     let mut pid = 0u32;

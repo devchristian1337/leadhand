@@ -25,9 +25,9 @@ import Foundation
 // for everything that looks for files beside it (the cursor overlay app).
 enum PrivateExecutable {
     /// Set across the exec so the new image knows it already runs from its copy.
-    private static let copyKey = "MUNIM_COMPUTER_USE_EXEC_COPY"
+    private static let copyKey = "LEADHAND_EXEC_COPY"
     /// `1` skips the re-exec, for debugging or a host that forbids it.
-    private static let optOutKey = "MUNIM_COMPUTER_USE_SHARED_EXECUTABLE"
+    private static let optOutKey = "LEADHAND_SHARED_EXECUTABLE"
 
     private static let lock = NSLock()
     private static var copyDirectory: URL?
@@ -56,7 +56,7 @@ enum PrivateExecutable {
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            fputs("munim-computer-use: could not create \(directory.path) (\(error.localizedDescription)); "
+            fputs("leadhand: could not create \(directory.path) (\(error.localizedDescription)); "
                 + "running from the shared path\n", stderr)
             return
         }
@@ -64,7 +64,7 @@ enum PrivateExecutable {
         // COPYFILE_CLONE falls back to a full copy. The signature travels with
         // the file either way.
         if copyfile(binary, copy.path, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE)) != 0 {
-            fputs("munim-computer-use: could not copy the binary into \(directory.path) "
+            fputs("leadhand: could not copy the binary into \(directory.path) "
                 + "(\(String(cString: strerror(errno)))); running from the shared path\n", stderr)
             try? fm.removeItem(at: directory)
             return
@@ -75,7 +75,7 @@ enum PrivateExecutable {
         let execErrno = errno
         unsetenv(copyKey)
         try? fm.removeItem(at: directory)
-        fputs("munim-computer-use: could not re-exec from \(copy.path) "
+        fputs("leadhand: could not re-exec from \(copy.path) "
             + "(\(String(cString: strerror(execErrno)))); running from the shared path\n", stderr)
     }
 

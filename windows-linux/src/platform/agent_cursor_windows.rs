@@ -73,7 +73,7 @@ impl AgentCursor {
             ENABLED.store(agent_cursor_enabled(), Ordering::Relaxed);
             if ENABLED.load(Ordering::Relaxed) {
                 let _ = thread::Builder::new()
-                    .name("munim-agent-cursor".into())
+                    .name("leadhand-agent-cursor".into())
                     .spawn(ui_thread);
                 thread::sleep(Duration::from_millis(120));
             }
@@ -201,7 +201,7 @@ fn ensure_fade_watcher() {
         return;
     }
     let _ = thread::Builder::new()
-        .name("munim-agent-cursor-fade".into())
+        .name("leadhand-agent-cursor-fade".into())
         .spawn(|| {
             loop {
                 thread::sleep(Duration::from_millis(50));

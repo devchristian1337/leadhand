@@ -10,16 +10,16 @@
 //
 // Needs Screen Recording for the terminal that runs it, so it is a local check:
 //
-//   node scripts/capture-peers.test.mjs [path/to/munim-computer-use] [servers]
+//   node scripts/capture-peers.test.mjs [path/to/leadhand] [servers]
 //
-// MUNIM_COMPUTER_USE_SHARED_EXECUTABLE=1 turns the private path off, which
+// LEADHAND_SHARED_EXECUTABLE=1 turns the private path off, which
 // brings the eviction loop back; the "peers" part should then fail.
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const bin = realpathSync(process.argv[2] ?? "macos/.build/release/munim-computer-use");
+const bin = realpathSync(process.argv[2] ?? "macos/.build/release/leadhand");
 const count = Number(process.argv[3] ?? 3);
 const dir = mkdtempSync(join(tmpdir(), "cu-capture-"));
 const profile = JSON.stringify({
@@ -107,7 +107,7 @@ function executableOf(pid) {
 }
 
 const linkDir = (pid) => join(realpathSync(dir), "exec", String(pid));
-const shared = process.env.MUNIM_COMPUTER_USE_SHARED_EXECUTABLE === "1";
+const shared = process.env.LEADHAND_SHARED_EXECUTABLE === "1";
 
 try {
   // 1. Peers: every server captures, concurrently, twice.
@@ -140,7 +140,7 @@ try {
   // 2. Hang: ScreenCaptureKit never answers. The first capture of each kind
   // waits out its timeout and comes back from the screencapture fallback; the
   // ones after it skip ScreenCaptureKit and come back at once.
-  const hung = startServer({ MUNIM_COMPUTER_USE_TEST_SCK_HANG: "1" });
+  const hung = startServer({ LEADHAND_TEST_SCK_HANG: "1" });
   await hung.ready;
   // The frontmost app has a window to capture.
   const front = execFileSync(

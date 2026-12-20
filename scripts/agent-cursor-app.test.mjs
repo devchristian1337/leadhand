@@ -3,11 +3,11 @@
 //
 // A bundle whose signature does not bind its Info.plist and seal its resources
 // is refused by Launch Services, and Gatekeeper shows "MunimAgentCursor.app is
-// damaged" on every pointer start. `munim-computer-use agent-cursor-app` finds
+// damaged" on every pointer start. `leadhand agent-cursor-app` finds
 // or builds the bundle the server would launch, without launching it. Needs no
 // permission and no window server.
 //
-//   node scripts/agent-cursor-app.test.mjs <path to munim-computer-use binary>
+//   node scripts/agent-cursor-app.test.mjs <path to leadhand binary>
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,7 +69,7 @@ try {
   });
 
   check("a changed binary rebuilds it", () => {
-    const changed = join(root, "changed", "munim-computer-use");
+    const changed = join(root, "changed", "leadhand");
     mkdirSync(join(root, "changed"));
     cpSync(binary, changed);
     execFileSync("codesign", ["--force", "--sign", "-", "--identifier", "mcu-test", changed]);
@@ -91,7 +91,7 @@ try {
   });
 
   const shipped = join(root, "shipped");
-  const shippedBinary = join(shipped, "munim-computer-use");
+  const shippedBinary = join(shipped, "leadhand");
   const sibling = join(shipped, appName);
   mkdirSync(shipped);
   cpSync(binary, shippedBinary);

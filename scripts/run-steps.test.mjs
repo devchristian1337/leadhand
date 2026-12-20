@@ -4,7 +4,7 @@
 // labelled, and the first failure stops the rest. Uses only wait and
 // clipboard_* steps, which need no accessibility permission or open app.
 //
-//   node scripts/run-steps.test.mjs <path to munim-computer-use binary>
+//   node scripts/run-steps.test.mjs <path to leadhand binary>
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";

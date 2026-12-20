@@ -19,7 +19,7 @@ enum ScreenCaptureHealth {
 
     /// Test hook: ScreenCaptureKit calls hang instead of running, as when
     /// replayd stops answering.
-    static let simulateHang = ProcessInfo.processInfo.environment["MUNIM_COMPUTER_USE_TEST_SCK_HANG"] == "1"
+    static let simulateHang = ProcessInfo.processInfo.environment["LEADHAND_TEST_SCK_HANG"] == "1"
 
     private static let lock = NSLock()
     private static var suspendedUntil = Date.distantPast
@@ -30,7 +30,7 @@ enum ScreenCaptureHealth {
     static func noteTimeout() {
         lock.withLock { suspendedUntil = Date().addingTimeInterval(suspension) }
         DisplayCache.shared.invalidate()
-        fputs("munim-computer-use: ScreenCaptureKit did not answer; capturing with screencapture "
+        fputs("leadhand: ScreenCaptureKit did not answer; capturing with screencapture "
             + "for \(Int(suspension)) s\n", stderr)
     }
 
@@ -124,7 +124,7 @@ enum ScreencaptureFallback {
     /// Runs screencapture into a private temporary file and loads the image.
     private static func run(_ arguments: [String]) -> CGImage? {
         let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("munim-computer-use-\(getpid())-\(UUID().uuidString).png")
+            .appendingPathComponent("leadhand-\(getpid())-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: file) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
@@ -137,16 +137,16 @@ enum ScreencaptureFallback {
         do {
             try process.run()
         } catch {
-            fputs("munim-computer-use: could not run screencapture: \(error.localizedDescription)\n", stderr)
+            fputs("leadhand: could not run screencapture: \(error.localizedDescription)\n", stderr)
             return nil
         }
         if done.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
-            fputs("munim-computer-use: screencapture did not finish within \(Int(timeout)) s\n", stderr)
+            fputs("leadhand: screencapture did not finish within \(Int(timeout)) s\n", stderr)
             return nil
         }
         guard process.terminationStatus == 0 else {
-            fputs("munim-computer-use: screencapture \(arguments.joined(separator: " ")) exited "
+            fputs("leadhand: screencapture \(arguments.joined(separator: " ")) exited "
                 + "\(process.terminationStatus)\n", stderr)
             return nil
         }
@@ -156,7 +156,7 @@ enum ScreencaptureFallback {
               let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else {
-            fputs("munim-computer-use: screencapture \(arguments.joined(separator: " ")) wrote no image\n", stderr)
+            fputs("leadhand: screencapture \(arguments.joined(separator: " ")) wrote no image\n", stderr)
             return nil
         }
         return image
@@ -173,7 +173,7 @@ enum ScreencaptureFallback {
         if pointResolution { limit = min(limit, max(1, Int(frame.width.rounded()))) }
         let sized = scaled(image, toWidth: limit)
         guard let data = encoding.encode(sized) else {
-            fputs("munim-computer-use: could not encode the screencapture image as \(encoding.mimeType)\n", stderr)
+            fputs("leadhand: could not encode the screencapture image as \(encoding.mimeType)\n", stderr)
             return nil
         }
         return CaptureShot(

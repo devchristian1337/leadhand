@@ -1,7 +1,7 @@
 # Register the native messaging host so Chrome can reach the desktop server.
 #
 # The Windows counterpart to install.sh. The server registers itself
-# (`munim-computer-use install-native-host`): it writes a small .cmd that Chrome
+# (`leadhand install-native-host`): it writes a small .cmd that Chrome
 # runs in host mode, a host manifest per host name, and the registry keys
 # Chrome reads. This script only finds a checkout's build.
 #
@@ -15,7 +15,7 @@ $ExtensionId = 'kgdolgnijopbghhomnblabjkmjhnoage'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $binary = $env:COMPUTER_USE_PATH
 if (-not $binary) {
-  $binary = Join-Path $here '..\windows-linux\target\release\munim-computer-use.exe'
+  $binary = Join-Path $here '..\windows-linux\target\release\leadhand.exe'
 }
 if (-not (Test-Path $binary)) {
   Write-Error "desktop server binary not found at: $binary`nbuild it first:  cargo build --release --manifest-path windows-linux/Cargo.toml"

@@ -3,14 +3,14 @@
 // GCD's shared pool; every idle peer pinned a worker thread, and past ~64 of
 // them the owner stopped answering (and stopped accepting) new peers.
 //
-//   node scripts/bridge-peers.test.mjs [path/to/munim-computer-use] [peers]
+//   node scripts/bridge-peers.test.mjs [path/to/leadhand] [peers]
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const bin = process.argv[2] ?? "macos/.build/release/munim-computer-use";
+const bin = process.argv[2] ?? "macos/.build/release/leadhand";
 const peers = Number(process.argv[3] ?? 120);
 // Short path: unix socket paths are limited to ~104 bytes.
 const dir = mkdtempSync(join(tmpdir(), "cu-peers-"));

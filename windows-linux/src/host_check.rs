@@ -1,4 +1,4 @@
-//! `munim-computer-use check-native-host`: look for this identity's
+//! `leadhand check-native-host`: look for this identity's
 //! native-messaging host the way Chrome does, start it the way Chrome does, and
 //! say which step would fail.
 //!
@@ -113,15 +113,15 @@ pub fn run(args: &[String]) -> i32 {
             "--no-launch" => launch = false,
             "--extension-id" => extension_id = iter.next().cloned(),
             other => {
-                eprintln!("munim-computer-use: check-native-host: unknown option {other}");
-                eprintln!("usage: munim-computer-use check-native-host [--extension-id ID] [--no-launch] [--json]");
+                eprintln!("leadhand: check-native-host: unknown option {other}");
+                eprintln!("usage: leadhand check-native-host [--extension-id ID] [--no-launch] [--json]");
                 return 2;
             }
         }
     }
     let identity = crate::identity::get();
     let Some(extension_id) = extension_id.or_else(|| identity.extension_ids.first().cloned()) else {
-        eprintln!("munim-computer-use: check-native-host: this identity names no extension id; pass --extension-id");
+        eprintln!("leadhand: check-native-host: this identity names no extension id; pass --extension-id");
         return 2;
     };
     let report = check(identity, &extension_id, launch);
@@ -573,7 +573,7 @@ fn throwaway_bridge() -> String {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let name = format!("munim-computer-use-hostcheck-{}-{stamp}", std::process::id());
+    let name = format!("leadhand-hostcheck-{}-{stamp}", std::process::id());
     if cfg!(windows) {
         name
     } else {
@@ -646,7 +646,7 @@ fn launch_like_chrome(program: &Path, origin: &str) -> Step {
         ),
         // Our relay says this when the bridge is missing: it ran, in host mode.
         Some(_) if stderr.contains("native host stopped") => {
-            Step::pass("launch", "Chrome's command line started munim-computer-use in native-host mode")
+            Step::pass("launch", "Chrome's command line started leadhand in native-host mode")
         }
         Some(status) => Step::fail(
             "launch",
@@ -755,7 +755,7 @@ fn ask_owner() -> OwnerReport {
                 "owner: {} (a build before 0.7.3, which does not report itself)",
                 match link.and_then(|link| link.get("pid")).and_then(Value::as_u64) {
                     Some(pid) => format!(
-                        "pid {pid}, munim-computer-use {}",
+                        "pid {pid}, leadhand {}",
                         link.and_then(|link| link.get("version")).and_then(Value::as_str).unwrap_or("?")
                     ),
                     None => "unknown".into(),
@@ -776,12 +776,12 @@ fn ask_owner() -> OwnerReport {
     } else if reply.is_none() {
         let servers = crate::bridge_diag::running_servers();
         report.lines.push(if servers.is_empty() {
-            "owner: not a munim-computer-use process visible from here (another program, or a server running \
+            "owner: not a leadhand process visible from here (another program, or a server running \
              as another user, elevated, or in a sandbox)"
                 .into()
         } else {
             format!(
-                "owner: left no record readable from here (servers before 0.7.3 write none); munim-computer-use processes \
+                "owner: left no record readable from here (servers before 0.7.3 write none); leadhand processes \
                  running, one of which is probably the owner: {}",
                 servers.iter().map(|server| format!("pid {} ({})", server.pid, server.exe)).collect::<Vec<_>>().join(", ")
             )

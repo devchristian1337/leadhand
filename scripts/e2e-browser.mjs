@@ -5,7 +5,7 @@
 // identity (support dir, bridge socket). Nothing the user's Chrome or another
 // Computer Use server is using is touched.
 //
-//   node scripts/e2e-browser.mjs --server <munim-computer-use binary> --chrome <Chrome for Testing binary>
+//   node scripts/e2e-browser.mjs --server <leadhand binary> --chrome <Chrome for Testing binary>
 //       [--headed] [--shots <dir>]
 //
 // Chrome for Testing is the one to use: branded Chrome ignores --load-extension.

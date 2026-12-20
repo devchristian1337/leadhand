@@ -8,7 +8,7 @@
 // get exactly the answers they always did. Uses only the wait tool, which
 // needs no permission or open app.
 //
-//   node scripts/mcp-protocol.test.mjs <path to munim-computer-use binary>
+//   node scripts/mcp-protocol.test.mjs <path to leadhand binary>
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";

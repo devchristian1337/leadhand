@@ -2510,7 +2510,7 @@ test("a snapshot lists controls inside frames, numbered after the page's and pla
     const snapshots = sent.filter(([method, params]) => method === "Runtime.evaluate" && params.expression.includes("const base = options.base"));
     assert.deepEqual(snapshots.map(([, params, session]) => `${session ?? "tab"}:${params.contextId ?? "-"}`), ["tab:-", "tab:7", "S-CHAT:-"]);
     const worlds = sent.filter(([method]) => method === "Page.createIsolatedWorld");
-    assert.ok(worlds.every(([, params]) => params.worldName === "munim-computer-use" && params.frameId === "SAME"));
+    assert.ok(worlds.every(([, params]) => params.worldName === "leadhand" && params.frameId === "SAME"));
     assert.ok(!sent.some(([method]) => method === "Runtime.enable"), "Runtime was turned on");
     assert.equal(tabs.get(tab).active, false, "the tab was activated");
   } finally {

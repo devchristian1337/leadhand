@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value, json};
 
 /// Directory and pipe-name stem when no `name` is configured.
-pub const DEFAULT_NAME: &str = "munim-computer-use";
+pub const DEFAULT_NAME: &str = "leadhand";
 pub const DEFAULT_AGENT_CURSOR_NAME: &str = "MunimAgentCursor";
 pub const DEFAULT_AGENT_CURSOR_BUNDLE_ID: &str = "com.munimtech.computer-use.agent-cursor";
 /// The standalone server's own host comes first and is always registered.
@@ -39,7 +39,7 @@ pub const DEFAULT_NATIVE_HOST_NAMES: [&str; 2] =
     ["com.munimtech.computer_use.desktop", "com.munim.mtcode.desktop"];
 /// Pinned by the `key` in chrome-extension/manifest.json.
 pub const DEFAULT_EXTENSION_IDS: [&str; 1] = ["kgdolgnijopbghhomnblabjkmjhnoage"];
-pub const DEFAULT_NATIVE_HOST_DESCRIPTION: &str = "Munim Computer Use browser bridge";
+pub const DEFAULT_NATIVE_HOST_DESCRIPTION: &str = "Leadhand browser bridge";
 
 const KNOWN_KEYS: [&str; 11] = [
     "name",
@@ -104,7 +104,7 @@ static IDENTITY: OnceLock<Identity> = OnceLock::new();
 pub fn get() -> &'static Identity {
     IDENTITY.get_or_init(|| {
         Identity::resolve(None, &|name| std::env::var(name).ok()).unwrap_or_else(|error| {
-            eprintln!("munim-computer-use: {error}; using the default identity");
+            eprintln!("leadhand: {error}; using the default identity");
             Identity::default()
         })
     })
@@ -122,7 +122,7 @@ pub fn init_from_args(args: Vec<String>) -> Vec<String> {
             match iter.next() {
                 Some(value) => profile = Some(value),
                 None => {
-                    eprintln!("munim-computer-use: --profile needs a file path or a JSON object");
+                    eprintln!("leadhand: --profile needs a file path or a JSON object");
                     std::process::exit(2);
                 }
             }
@@ -137,7 +137,7 @@ pub fn init_from_args(args: Vec<String>) -> Vec<String> {
             let _ = IDENTITY.set(identity);
         }
         Err(error) => {
-            eprintln!("munim-computer-use: {error}");
+            eprintln!("leadhand: {error}");
             std::process::exit(2);
         }
     }
@@ -225,7 +225,7 @@ impl Identity {
             if !KNOWN_KEYS.contains(&key.as_str()) {
                 // Forward compatibility: a newer embedder may pass keys this
                 // build does not know. Say so, but keep going.
-                eprintln!("munim-computer-use: ignoring unknown profile key {key:?}");
+                eprintln!("leadhand: ignoring unknown profile key {key:?}");
                 continue;
             }
             match key.as_str() {
@@ -461,7 +461,7 @@ mod tests {
         // Chrome refuses a host name it considers malformed, so every default must pass.
         assert!(identity.native_host_names.iter().all(|name| valid_host_name(name)));
         #[cfg(windows)]
-        assert!(identity.bridge_pipe_name().starts_with("munim-computer-use-bridge-"));
+        assert!(identity.bridge_pipe_name().starts_with("leadhand-bridge-"));
     }
 
     #[test]

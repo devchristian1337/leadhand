@@ -1,6 +1,6 @@
 //! Computer History daemon for Windows and Linux.
 //!
-//! Invoked as `munim-computer-use computer-history --root <dir>`.
+//! Invoked as `leadhand computer-history --root <dir>`.
 //! Samples the frontmost app / focused accessibility node on an interval and
 //! writes Skysight-style segment JSONL under `<root>/segments/`.
 
@@ -97,7 +97,7 @@ pub fn run(root: PathBuf) -> Result<(), String> {
     )?;
 
     eprintln!(
-        "munim-computer-use: computer-history daemon started root={}",
+        "leadhand: computer-history daemon started root={}",
         root.display()
     );
 

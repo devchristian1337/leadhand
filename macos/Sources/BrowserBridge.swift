@@ -20,7 +20,7 @@ func chromiumRunning() -> Bool {
 // over that process's stdio. The MCP server is a different process with its own
 // lifetime, so the two are joined by a Unix socket:
 //
-//     Chrome  ──stdio(length-prefixed)──▶  `munim-computer-use native-host`
+//     Chrome  ──stdio(length-prefixed)──▶  `leadhand native-host`
 //                                              │ unix socket
 //                                              ▼
 //                                        MCP server (this process)
@@ -135,7 +135,7 @@ enum NativeMessaging {
     static func write(_ handle: FileHandle, _ payload: Data) {
         guard payload.count <= maxPayloadBytes else {
             fputs(
-                "munim-computer-use: native messaging payload exceeds \(maxPayloadBytes) bytes\n",
+                "leadhand: native messaging payload exceeds \(maxPayloadBytes) bytes\n",
                 stderr
             )
             return
@@ -265,7 +265,7 @@ func bridgeSocketIsLive() -> Bool {
 
 // MARK: - Host mode
 
-/// `munim-computer-use native-host` — relays between Chrome's stdio and the socket.
+/// `leadhand native-host` — relays between Chrome's stdio and the socket.
 /// Chrome launches this; it is not the MCP server.
 enum NativeHost {
     static func run() -> Never {
@@ -782,7 +782,7 @@ final class BrowserBridge {
                 + "it within seconds more, so \(retryOnce)"
         case .owner(let kind, let pid, let version, let detail):
             let owner = pid.map { "pid \($0)" } ?? "another MCP server"
-            let build = version.map { $0 == serverVersion ? "" : ", munim-computer-use \($0) while this server is \(serverVersion)" } ?? ""
+            let build = version.map { $0 == serverVersion ? "" : ", leadhand \($0) while this server is \(serverVersion)" } ?? ""
             what = "this MCP server (pid \(me)) reaches Chrome through the browser bridge owner (\(owner)\(build)), "
                 + "which reports: \(detail)"
             let stale = "the bridge owner has no connection from Chrome. \(chooser). If \(owner) is a stale MCP server, one from "

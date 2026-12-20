@@ -10,7 +10,7 @@
 //! lifetime, so the two are joined by a local socket:
 //!
 //! ```text
-//!   Chrome ──stdio(length-prefixed)──▶ `munim-computer-use native-host`
+//!   Chrome ──stdio(length-prefixed)──▶ `leadhand native-host`
 //!                                          │ local socket
 //!                                          ▼
 //!                                    MCP server (this process)
@@ -74,64 +74,64 @@ fn bridge_socket_path() -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     // `create_dir_all` / `metadata` / `set_permissions` follow symlinks. A
-    // pre-planted `/tmp/munim-computer-use-{uid}` → victim-dir symlink would let us
+    // pre-planted `/tmp/leadhand-{uid}` → victim-dir symlink would let us
     // chmod someone else's directory and drop `bridge.sock` there. Reject
     // symlinks via `symlink_metadata` before and after create.
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            eprintln!("munim-computer-use: bridge dir is a symlink; refusing");
+            eprintln!("leadhand: bridge dir is a symlink; refusing");
             return None;
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if let Err(error) = std::fs::create_dir_all(&dir) {
-                eprintln!("munim-computer-use: bridge dir create failed: {error}");
+                eprintln!("leadhand: bridge dir create failed: {error}");
                 return None;
             }
         }
         Err(error) => {
-            eprintln!("munim-computer-use: bridge dir metadata failed: {error}");
+            eprintln!("leadhand: bridge dir metadata failed: {error}");
             return None;
         }
     }
 
     let metadata = match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            eprintln!("munim-computer-use: bridge dir became a symlink; refusing");
+            eprintln!("leadhand: bridge dir became a symlink; refusing");
             return None;
         }
         Ok(metadata) => metadata,
         Err(error) => {
-            eprintln!("munim-computer-use: bridge dir metadata failed: {error}");
+            eprintln!("leadhand: bridge dir metadata failed: {error}");
             return None;
         }
     };
     if !metadata.is_dir() {
-        eprintln!("munim-computer-use: bridge path is not a directory");
+        eprintln!("leadhand: bridge path is not a directory");
         return None;
     }
     if metadata.uid() != unsafe { libc::getuid() } {
-        eprintln!("munim-computer-use: bridge dir not owned by current user");
+        eprintln!("leadhand: bridge dir not owned by current user");
         return None;
     }
     if let Err(error) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
-        eprintln!("munim-computer-use: bridge dir chmod failed: {error}");
+        eprintln!("leadhand: bridge dir chmod failed: {error}");
         return None;
     }
     // Re-check mode after chmod — refuse a sticky/world-writable directory.
     let mode = match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            eprintln!("munim-computer-use: bridge dir became a symlink after chmod; refusing");
+            eprintln!("leadhand: bridge dir became a symlink after chmod; refusing");
             return None;
         }
         Ok(metadata) => metadata.mode() & 0o777,
         Err(error) => {
-            eprintln!("munim-computer-use: bridge dir re-stat failed: {error}");
+            eprintln!("leadhand: bridge dir re-stat failed: {error}");
             return None;
         }
     };
     if mode != 0o700 {
-        eprintln!("munim-computer-use: bridge dir mode {mode:o} is not 0700");
+        eprintln!("leadhand: bridge dir mode {mode:o} is not 0700");
         return None;
     }
     Some(dir.join(file))
@@ -585,7 +585,7 @@ impl Hub {
                 let owner = pid.map_or_else(|| "another MCP server".to_string(), |pid| format!("pid {pid}"));
                 let build = match version {
                     Some(version) if version != VERSION => {
-                        format!(", munim-computer-use {version} while this server is {VERSION}")
+                        format!(", leadhand {version} while this server is {VERSION}")
                     }
                     _ => String::new(),
                 };
@@ -651,7 +651,7 @@ impl Hub {
             None => {
                 let servers = bridge_diag::running_servers();
                 if servers.is_empty() {
-                    "no other munim-computer-use process is visible to this one, so it is held by another \
+                    "no other leadhand process is visible to this one, so it is held by another \
                      program, or by a server running as another user, elevated, or in a sandbox"
                         .to_string()
                 } else {
@@ -659,7 +659,7 @@ impl Hub {
                         servers.iter().take(6).map(|server| format!("pid {} ({})", server.pid, server.exe)).collect();
                     format!(
                         "its owner left no record this server can read (servers before 0.7.3 write none); the \
-                         other munim-computer-use processes running now, one of which is probably the owner: {}",
+                         other leadhand processes running now, one of which is probably the owner: {}",
                         listed.join(", ")
                     )
                 }
@@ -699,7 +699,7 @@ impl Hub {
             None if denied && holder.contains("probably the owner") => steps.push(
                 "one of the processes above runs elevated (as administrator) or sandboxed, and if it is a build \
                  before 0.14.2 it lets only processes in that same context join. Ending it, or updating the app \
-                 that started it to munim-computer-use 0.14.2 or later, lets this server take the bridge over; this \
+                 that started it to leadhand 0.14.2 or later, lets this server take the bridge over; this \
                  server retries every 2 seconds, so the next browser call after that works"
                     .into(),
             ),
@@ -734,7 +734,7 @@ fn denied_step(record: &OwnerRecord) -> String {
         let context = if record.context.is_empty() { "in another sandbox or account".into() } else { record.context.clone() };
         format!(
             "pid {pid} runs {context}, and this server is outside it. Start both MCP servers as the same \
-             unsandboxed user, or end pid {pid} (it is munim-computer-use) so this server can take the bridge \
+             unsandboxed user, or end pid {pid} (it is leadhand) so this server can take the bridge \
              over; {then}"
         )
     } else {
@@ -744,8 +744,8 @@ fn denied_step(record: &OwnerRecord) -> String {
             record.context.clone()
         };
         format!(
-            "pid {pid} is munim-computer-use {}, which lets only processes in its own security context join, and it \
-             probably runs {context}. Ending pid {pid}, or updating the app that started it to munim-computer-use \
+            "pid {pid} is leadhand {}, which lets only processes in its own security context join, and it \
+             probably runs {context}. Ending pid {pid}, or updating the app that started it to leadhand \
              0.14.2 or later, lets this server take the bridge over; {then}",
             record.version
         )
@@ -793,7 +793,7 @@ const PROFILE_CHOOSER: &str = "If Chrome shows only its \"Who's using Chrome?\" 
      yet, so the extension is not running: choose the profile that has the extension (get_app_state on that window, \
      then click it) and retry before anything else";
 const CHECK_HOST: &str =
-    "`munim-computer-use check-native-host` in the user's own terminal shows which step Chrome fails at";
+    "`leadhand check-native-host` in the user's own terminal shows which step Chrome fails at";
 const DESKTOP_MEANWHILE: &str =
     "The desktop tools still work meanwhile: get_app_state on the browser window, then click";
 const HANDOVER_RETRY: &str = "retry in a few seconds (browser_list_tabs with the same session_id shows when the \
@@ -1155,7 +1155,7 @@ fn bind_bridge() -> Option<(interprocess::local_socket::Listener, Option<BridgeS
         })?;
         use std::os::unix::fs::PermissionsExt;
         if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-            eprintln!("munim-computer-use: bridge socket chmod failed: {error}");
+            eprintln!("leadhand: bridge socket chmod failed: {error}");
             return None;
         }
         Some((listener, Some(BridgeSocketCleanup(path, Some(lock)))))
@@ -1179,7 +1179,7 @@ fn pipe_security_sddl() -> Option<String> {
     SDDL.get_or_init(|| {
         let sid = crate::platform::session::user_sid_string();
         if sid.is_none() {
-            eprintln!("munim-computer-use: could not read this user's SID; the bridge keeps the default pipe access");
+            eprintln!("leadhand: could not read this user's SID; the bridge keeps the default pipe access");
         }
         sid.map(|sid| format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
     })
@@ -1332,7 +1332,7 @@ fn serve_peers_for_life(hub: &Arc<Hub>) {
                 serve_peers(hub, &listener);
             }
             None if !reported => {
-                eprintln!("munim-computer-use: could not open the bridge for other MCP servers; retrying");
+                eprintln!("leadhand: could not open the bridge for other MCP servers; retrying");
                 reported = true;
             }
             None => {}
@@ -3077,7 +3077,7 @@ mod tests {
             context: String::new(),
         };
         let step = denied_step(&old);
-        assert!(step.contains("munim-computer-use 0.14.1") && step.contains("0.14.2 or later"), "{step}");
+        assert!(step.contains("leadhand 0.14.1") && step.contains("0.14.2 or later"), "{step}");
         assert!(step.contains("elevated (as administrator) or sandboxed"), "{step}");
         assert!(step.contains("Ending pid 47748") && step.contains("retries every 2 seconds"), "{step}");
 
@@ -3188,7 +3188,7 @@ mod tests {
         });
         route(&hub.rpc_pending, &line.to_string(), true);
         let error = hub.explain("open_tab", &json!({ "session_id": "s1" }), reply.recv().unwrap().unwrap_err());
-        assert!(error.contains("through the browser bridge owner (pid 4242, munim-computer-use 0.6.1"), "{error}");
+        assert!(error.contains("through the browser bridge owner (pid 4242, leadhand 0.6.1"), "{error}");
         assert!(error.contains("none has connected since it took the bridge 2h ago"), "{error}");
         assert!(error.contains("If pid 4242 is a stale MCP server"), "{error}");
         assert!(error.contains("session_id \"s1\" is not the cause"), "{error}");

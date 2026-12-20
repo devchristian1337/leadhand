@@ -239,7 +239,7 @@ final class AgentCursor {
         if listenerFD >= 0 { return }
 
         guard let appURL = OverlayBundle.ensureApp() else {
-            fputs("munim-computer-use: agent cursor: could not materialise MunimAgentCursor.app\n", stderr)
+            fputs("leadhand: agent cursor: could not materialise MunimAgentCursor.app\n", stderr)
             pending.removeAll()
             return
         }
@@ -251,7 +251,7 @@ final class AgentCursor {
         startupGeneration &+= 1
         let generation = startupGeneration
         guard startListening(at: path) else {
-            fputs("munim-computer-use: agent cursor: could not listen on \(path)\n", stderr)
+            fputs("leadhand: agent cursor: could not listen on \(path)\n", stderr)
             pending.removeAll()
             return
         }
@@ -277,7 +277,7 @@ final class AgentCursor {
             guard let self else { return }
             if let error {
                 fputs(
-                    "munim-computer-use: agent cursor: NSWorkspace open failed (\(error.localizedDescription)); falling back to Process\n",
+                    "leadhand: agent cursor: NSWorkspace open failed (\(error.localizedDescription)); falling back to Process\n",
                     stderr
                 )
                 self.lock.lock()
@@ -294,7 +294,7 @@ final class AgentCursor {
             if self.connection == nil, self.process?.isRunning != true,
                self.socketPath == path, self.startupGeneration == generation
             {
-                fputs("munim-computer-use: agent cursor: NSWorkspace timed out; falling back to Process\n", stderr)
+                fputs("leadhand: agent cursor: NSWorkspace timed out; falling back to Process\n", stderr)
                 self.launchViaProcess(executable: executable, socketPath: path)
             }
         }
@@ -306,7 +306,7 @@ final class AgentCursor {
             self.lock.lock()
             defer { self.lock.unlock() }
             if self.connection == nil, self.socketPath == path, self.startupGeneration == generation {
-                fputs("munim-computer-use: agent cursor: overlay never connected; resetting\n", stderr)
+                fputs("leadhand: agent cursor: overlay never connected; resetting\n", stderr)
                 self.tearDownLocked()
             }
         }
@@ -325,7 +325,7 @@ final class AgentCursor {
             try child.run()
             process = child
         } catch {
-            fputs("munim-computer-use: agent cursor: Process launch failed (\(error.localizedDescription))\n", stderr)
+            fputs("leadhand: agent cursor: Process launch failed (\(error.localizedDescription))\n", stderr)
             tearDownLocked()
         }
     }
@@ -471,7 +471,7 @@ enum OverlayBundle {
         let sibling = selfURL.deletingLastPathComponent().appendingPathComponent(overlayAppName, isDirectory: true)
         if hasBundleLayout(sibling) {
             if isSealed(sibling) { return sibling }
-            fputs("munim-computer-use: agent cursor: \(sibling.path) is not validly signed; "
+            fputs("leadhand: agent cursor: \(sibling.path) is not validly signed; "
                 + "using a sealed copy in the support directory\n", stderr)
         }
 
@@ -484,7 +484,7 @@ enum OverlayBundle {
             try materialize(at: appURL, executable: selfURL)
             return appURL
         } catch {
-            fputs("munim-computer-use: agent cursor: could not build \(appURL.path) (\(error.localizedDescription))\n", stderr)
+            fputs("leadhand: agent cursor: could not build \(appURL.path) (\(error.localizedDescription))\n", stderr)
             return hasBundleLayout(appURL) ? appURL : nil
         }
     }
@@ -563,7 +563,7 @@ enum OverlayBundle {
         // copy signed here it would turn the launch into a Gatekeeper prompt.
         _ = removexattr(exe.path, "com.apple.quarantine", 0)
         if !seal(built) {
-            fputs("munim-computer-use: agent cursor: could not sign \(built.path); "
+            fputs("leadhand: agent cursor: could not sign \(built.path); "
                 + "macOS may call the overlay damaged\n", stderr)
         }
         try install(built, at: appURL)
@@ -583,13 +583,13 @@ enum OverlayBundle {
         do {
             try codesign.run()
         } catch {
-            fputs("munim-computer-use: agent cursor: codesign: \(error.localizedDescription)\n", stderr)
+            fputs("leadhand: agent cursor: codesign: \(error.localizedDescription)\n", stderr)
             return false
         }
         let output = errors.fileHandleForReading.readDataToEndOfFile()
         codesign.waitUntilExit()
         if codesign.terminationStatus != 0 {
-            fputs("munim-computer-use: agent cursor: codesign: \(String(decoding: output, as: UTF8.self))", stderr)
+            fputs("leadhand: agent cursor: codesign: \(String(decoding: output, as: UTF8.self))", stderr)
             return false
         }
         return isSealed(appURL)

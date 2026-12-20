@@ -51,8 +51,8 @@ use platform::outline::OcrMode;
 use platform::{Desktop, DesktopError, Point, ScrollDirection, StateOptions};
 
 const SERVER_NAME: &str = "mt-desktop";
-const SERVER_TITLE: &str = "Munim Computer Use";
-const SERVER_WEBSITE: &str = "https://munimtech.com/munim-computer-use";
+const SERVER_TITLE: &str = "Leadhand";
+const SERVER_WEBSITE: &str = "https://github.com/devchristian1337/munim-computer-use";
 const SERVER_VERSION: &str = "0.20.1";
 
 /// Keeps the agent pointer up for the duration of a `tools/call`, then
@@ -115,7 +115,7 @@ fn main() {
     // the process is a relay, not a server.
     if mode == Some("native-host") {
         if let Err(error) = browser::run_native_host() {
-            eprintln!("munim-computer-use: native host stopped: {error}");
+            eprintln!("leadhand: native host stopped: {error}");
         }
         return;
     }
@@ -152,11 +152,11 @@ fn main() {
             }
         }
         let Some(root) = root else {
-            eprintln!("munim-computer-use: computer-history requires --root <dir> (or a historyDir in the profile)");
+            eprintln!("leadhand: computer-history requires --root <dir> (or a historyDir in the profile)");
             std::process::exit(2);
         };
         if let Err(error) = history::run(root) {
-            eprintln!("munim-computer-use: computer-history stopped: {error}");
+            eprintln!("leadhand: computer-history stopped: {error}");
             std::process::exit(1);
         }
         return;
@@ -171,14 +171,14 @@ fn main() {
     let mut desktop = match platform::backend() {
         Ok(backend) => Some(backend),
         Err(error) => {
-            eprintln!("munim-computer-use: desktop backend unavailable: {error}");
+            eprintln!("leadhand: desktop backend unavailable: {error}");
             None
         }
     };
     // Said once up front for whoever reads the log; the tools repeat it on
     // the results it explains.
     if let Some(warning) = platform::desktop_access_warning() {
-        eprintln!("munim-computer-use: warning: {warning}");
+        eprintln!("leadhand: warning: {warning}");
     }
     let mut browser = if tools::browser_control_enabled() {
         browser::BrowserBridge::new()
@@ -196,7 +196,7 @@ fn main() {
         let line = match line {
             Ok(line) => line,
             Err(error) => {
-                eprintln!("munim-computer-use: stdin closed: {error}");
+                eprintln!("leadhand: stdin closed: {error}");
                 break;
             }
         };
@@ -208,7 +208,7 @@ fn main() {
         let request: Value = match serde_json::from_str(trimmed) {
             Ok(value) => value,
             Err(error) => {
-                eprintln!("munim-computer-use: malformed JSON: {error}");
+                eprintln!("leadhand: malformed JSON: {error}");
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": null,
@@ -1974,7 +1974,7 @@ mod tests {
         .expect("initialize succeeds");
         assert_eq!(result["protocolVersion"], json!("2025-06-18"));
         assert_eq!(result["serverInfo"]["name"], json!("mt-desktop"));
-        assert_eq!(result["serverInfo"]["title"], json!("Munim Computer Use"));
+        assert_eq!(result["serverInfo"]["title"], json!("Leadhand"));
         assert!(result["instructions"].as_str().is_some_and(|text| text.contains("get_app_state")));
     }
 

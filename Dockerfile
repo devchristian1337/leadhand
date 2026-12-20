@@ -43,10 +43,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /src/target/release/munim-computer-use /usr/local/bin/munim-computer-use
+COPY --from=build /src/target/release/leadhand /usr/local/bin/leadhand
 
 # Browser control stays enabled so `tools/list` reports the full tool set. With
 # no Chrome to pair with, the bridge socket simply never receives a connection
 # and every browser_* call returns an actionable error.
 
-ENTRYPOINT ["/usr/local/bin/munim-computer-use"]
+ENTRYPOINT ["/usr/local/bin/leadhand"]

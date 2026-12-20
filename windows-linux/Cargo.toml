@@ -1,5 +1,5 @@
 [package]
-name = "munim-computer-use-native"
+name = "leadhand-native"
 version = "0.20.1"
 edition = "2024"
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ publish = false
 # API. This crate covers the platforms Swift cannot reach, and ships the same
 # binary name so the server's resolver treats all three identically.
 [[bin]]
-name = "munim-computer-use"
+name = "leadhand"
 path = "src/main.rs"
 
 [dependencies]

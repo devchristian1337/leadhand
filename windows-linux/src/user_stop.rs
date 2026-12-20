@@ -154,7 +154,7 @@ pub fn start() {
     let Some(mut key) = keyboard::EscapeKey::open() else {
         return;
     };
-    let _ = std::thread::Builder::new().name("munim-escape-stop".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("leadhand-escape-stop".into()).spawn(move || {
         let mut was_down = false;
         loop {
             std::thread::sleep(POLL);
@@ -163,7 +163,7 @@ pub fn start() {
             };
             if down && !was_down && with_state(|state| state.press(Instant::now())) {
                 eprintln!(
-                    "munim-computer-use: the user pressed Escape twice; actions are refused until the agent goes quiet"
+                    "leadhand: the user pressed Escape twice; actions are refused until the agent goes quiet"
                 );
                 #[cfg(any(windows, target_os = "linux"))]
                 crate::platform::agent_cursor::AgentCursor::shared().hide();

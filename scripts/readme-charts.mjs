@@ -226,7 +226,7 @@ function coverageChart(t) {
   }
   cols.forEach((c, j) => {
     const y = top + j * rowH + (rowH - barH) / 2;
-    const isMunim = c.name === "Munim Computer Use";
+    const isMunim = c.name === "Leadhand";
     body += text(20, y + 14, c.name, { fill: t.ink, size: 13, weight: isMunim ? 600 : 400 });
     // The track shows the applicable rows; the gap between segments is 2px of surface.
     body += `<rect x="${labelW}" y="${y}" width="${c.applicable * unit}" height="${barH}" rx="4" fill="${t.grid}"/>`;

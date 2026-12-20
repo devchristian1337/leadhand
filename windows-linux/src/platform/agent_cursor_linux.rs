@@ -62,7 +62,7 @@ impl AgentCursor {
                 let (tx, rx) = mpsc::channel();
                 let _ = CMD_TX.set(tx);
                 let _ = thread::Builder::new()
-                    .name("munim-agent-cursor".into())
+                    .name("leadhand-agent-cursor".into())
                     .spawn(move || ui_thread(rx));
                 thread::sleep(Duration::from_millis(120));
             }
@@ -177,7 +177,7 @@ fn ensure_fade_watcher() {
         return;
     }
     let _ = thread::Builder::new()
-        .name("munim-agent-cursor-fade".into())
+        .name("leadhand-agent-cursor-fade".into())
         .spawn(|| {
             loop {
                 thread::sleep(Duration::from_millis(50));

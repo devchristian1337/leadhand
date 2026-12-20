@@ -1,7 +1,7 @@
 #!/bin/sh
 # Register the native messaging host so Chrome can reach the desktop server.
 #
-# The server registers itself (`munim-computer-use install-native-host`): it
+# The server registers itself (`leadhand install-native-host`): it
 # writes a small wrapper that Chrome runs in host mode, and a host manifest for
 # each of its identity's host names in every Chrome/Chromium profile directory.
 # This script only finds a checkout's build. The extension id is pinned by the
@@ -17,21 +17,21 @@ EXTENSION_ID="kgdolgnijopbghhomnblabjkmjhnoage"
 
 here=$(cd "$(dirname "$0")" && pwd)
 # macOS builds the Swift package; Linux builds the Rust crate that also covers
-# Windows. Either way the binary is called munim-computer-use.
+# Windows. Either way the binary is called leadhand.
 default_binary=""
 case "$(uname -s)" in
   Darwin)
     for candidate in \
-      "$here/../macos/.build/out/Products/Release/munim-computer-use" \
-      "$here/../macos/.build/apple/Products/Release/munim-computer-use" \
-      "$here/../macos/.build/release/munim-computer-use"; do
+      "$here/../macos/.build/out/Products/Release/leadhand" \
+      "$here/../macos/.build/apple/Products/Release/leadhand" \
+      "$here/../macos/.build/release/leadhand"; do
       if [ -x "$candidate" ]; then
         default_binary="$candidate"
         break
       fi
     done
     ;;
-  *)      default_binary="$here/../windows-linux/target/release/munim-computer-use" ;;
+  *)      default_binary="$here/../windows-linux/target/release/leadhand" ;;
 esac
 binary="${COMPUTER_USE_PATH:-$default_binary}"
 if [ -z "$binary" ] || [ ! -x "$binary" ]; then

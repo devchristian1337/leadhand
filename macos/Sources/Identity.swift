@@ -25,7 +25,7 @@ import Foundation
 // The Rust server (windows-linux/src/identity.rs) reads the same keys.
 
 struct Identity {
-    static let defaultName = "munim-computer-use"
+    static let defaultName = "leadhand"
     /// The macOS support directory predates the rename and keeps its name.
     static let defaultSupportDirName = "computer-use"
     static let defaultAgentCursorName = "MunimAgentCursor"
@@ -41,7 +41,7 @@ struct Identity {
     static let defaultNativeHostNames = ["com.munimtech.computer_use.desktop", "com.munim.mtcode.desktop"]
     /// Pinned by the `key` in chrome-extension/manifest.json.
     static let defaultExtensionIds = ["kgdolgnijopbghhomnblabjkmjhnoage"]
-    static let defaultNativeHostDescription = "Munim Computer Use browser bridge"
+    static let defaultNativeHostDescription = "Leadhand browser bridge"
 
     static let knownKeys: Set<String> = [
         "name", "supportDir", "bridgeSocket", "envPrefix", "agentCursorName",
@@ -78,7 +78,7 @@ struct Identity {
         do {
             identity = try resolve(profile: nil, env: ProcessInfo.processInfo.environment)
         } catch {
-            fputs("munim-computer-use: \(error); using the default identity\n", stderr)
+            fputs("leadhand: \(error); using the default identity\n", stderr)
             identity = Identity()
         }
         resolved = identity
@@ -96,7 +96,7 @@ struct Identity {
             let argument = arguments[index]
             if argument == "--profile" {
                 guard index + 1 < arguments.count else {
-                    fputs("munim-computer-use: --profile needs a file path or a JSON object\n", stderr)
+                    fputs("leadhand: --profile needs a file path or a JSON object\n", stderr)
                     exit(2)
                 }
                 profile = arguments[index + 1]
@@ -113,7 +113,7 @@ struct Identity {
         do {
             resolved = try resolve(profile: profile, env: ProcessInfo.processInfo.environment)
         } catch {
-            fputs("munim-computer-use: \(error)\n", stderr)
+            fputs("leadhand: \(error)\n", stderr)
             exit(2)
         }
         return rest
@@ -149,7 +149,7 @@ struct Identity {
         for (key, value) in fields {
             guard Identity.knownKeys.contains(key) else {
                 // A newer embedder may pass keys this build does not know.
-                fputs("munim-computer-use: ignoring unknown profile key \"\(key)\"\n", stderr)
+                fputs("leadhand: ignoring unknown profile key \"\(key)\"\n", stderr)
                 continue
             }
             switch key {
@@ -277,7 +277,7 @@ struct Identity {
         return env["COMPUTER_USE_" + suffix]
     }
 
-    /// For `munim-computer-use identity`.
+    /// For `leadhand identity`.
     func describe() -> [String: Any] {
         var out: [String: Any] = [
             "supportDir": supportDirectory.path,
@@ -303,7 +303,7 @@ struct IdentityError: Error, CustomStringConvertible {
 
 // MARK: - install-native-host
 
-/// `munim-computer-use install-native-host [--binary <path>]`: register this
+/// `leadhand install-native-host [--binary <path>]`: register this
 /// binary as Chrome's native-messaging host for the current identity.
 ///
 /// Chrome starts the host itself and passes no arguments of ours, so each host
@@ -327,7 +327,7 @@ enum NativeHostInstaller {
                 binary = arguments[index + 1]
                 index += 2
             default:
-                fputs("munim-computer-use: install-native-host: unknown option \(arguments[index])\n", stderr)
+                fputs("leadhand: install-native-host: unknown option \(arguments[index])\n", stderr)
                 exit(2)
             }
         }
@@ -339,12 +339,12 @@ enum NativeHostInstaller {
                 print(text)
             }
             if (report["registered"] as? [String])?.isEmpty ?? true {
-                fputs("munim-computer-use: no Chrome or Chromium profile found to register with\n", stderr)
+                fputs("leadhand: no Chrome or Chromium profile found to register with\n", stderr)
                 exit(1)
             }
             exit(0)
         } catch {
-            fputs("munim-computer-use: install-native-host failed: \(error)\n", stderr)
+            fputs("leadhand: install-native-host failed: \(error)\n", stderr)
             exit(1)
         }
     }

@@ -967,7 +967,7 @@ const childSetups = new Map();
 /** tabId → [{ start, end, frame }]: which frame holds which snapshot indices. */
 const frameIndexes = new Map();
 /** Isolated world the extension's scripts run in inside same-site frames. */
-const FRAME_WORLD = "munim-computer-use";
+const FRAME_WORLD = "leadhand";
 /** Most frames one call searches; pages with dozens of ad frames stop here. */
 const FRAME_LIMIT = 40;
 

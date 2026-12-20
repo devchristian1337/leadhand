@@ -52,29 +52,29 @@ jobs:
         working-directory: .
         run: |
           cargo build --locked --manifest-path windows-linux/Cargo.toml
-          python scripts/test-native-host-restart.py --binary windows-linux/target/debug/munim-computer-use.exe
+          python scripts/test-native-host-restart.py --binary windows-linux/target/debug/leadhand.exe
       - name: run_steps over stdio
         if: runner.os == 'Windows'
         working-directory: .
-        run: node scripts/run-steps.test.mjs windows-linux/target/debug/munim-computer-use.exe
+        run: node scripts/run-steps.test.mjs windows-linux/target/debug/leadhand.exe
       - name: run_script over stdio
         if: runner.os == 'Windows'
         working-directory: .
-        run: node scripts/run-script.test.mjs windows-linux/target/debug/munim-computer-use.exe
+        run: node scripts/run-script.test.mjs windows-linux/target/debug/leadhand.exe
       - name: MCP protocol eras over stdio (2026-07-28 and legacy)
         if: runner.os == 'Windows'
         working-directory: .
-        run: node scripts/mcp-protocol.test.mjs windows-linux/target/debug/munim-computer-use.exe
+        run: node scripts/mcp-protocol.test.mjs windows-linux/target/debug/leadhand.exe
       - name: browser tools end to end (real Chrome)
         if: runner.os == 'Linux'
         working-directory: .
         run: |
           cargo build --release --locked --manifest-path windows-linux/Cargo.toml
-          node scripts/mcp-protocol.test.mjs windows-linux/target/release/munim-computer-use
+          node scripts/mcp-protocol.test.mjs windows-linux/target/release/leadhand
           chrome=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft" | tail -1 | sed 's/^[^ ]* //')
           node scripts/snapshot-dom.test.mjs --chrome "$chrome"
           node scripts/browser-tools.test.mjs --chrome "$chrome"
-          node scripts/e2e-browser.mjs --server "$PWD/windows-linux/target/release/munim-computer-use" --chrome "$chrome"
+          node scripts/e2e-browser.mjs --server "$PWD/windows-linux/target/release/leadhand" --chrome "$chrome"
 
   swift:
     name: swift build (macOS)
@@ -87,28 +87,28 @@ jobs:
       - run: swift build -c release
       - name: run_steps over stdio
         working-directory: .
-        run: node scripts/run-steps.test.mjs macos/.build/release/munim-computer-use
+        run: node scripts/run-steps.test.mjs macos/.build/release/leadhand
       - name: run_script over stdio
         working-directory: .
-        run: node scripts/run-script.test.mjs macos/.build/release/munim-computer-use
+        run: node scripts/run-script.test.mjs macos/.build/release/leadhand
       - name: MCP protocol eras over stdio (2026-07-28 and legacy)
         working-directory: .
-        run: node scripts/mcp-protocol.test.mjs macos/.build/release/munim-computer-use
+        run: node scripts/mcp-protocol.test.mjs macos/.build/release/leadhand
       - name: Escape twice stops the agent
         working-directory: .
-        run: node scripts/escape-stop.test.mjs macos/.build/release/munim-computer-use
+        run: node scripts/escape-stop.test.mjs macos/.build/release/leadhand
       - name: agent pointer overlay app is validly signed (#122)
         working-directory: .
-        run: node scripts/agent-cursor-app.test.mjs macos/.build/release/munim-computer-use
+        run: node scripts/agent-cursor-app.test.mjs macos/.build/release/leadhand
       - name: bridge keeps serving new peers with many connected
         working-directory: .
-        run: node scripts/bridge-peers.test.mjs macos/.build/release/munim-computer-use 120
+        run: node scripts/bridge-peers.test.mjs macos/.build/release/leadhand 120
       - name: browser tools end to end (real Chrome)
         working-directory: .
         run: |
           chrome=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft" | tail -1 | sed 's/^[^ ]* //')
           node scripts/browser-tools.test.mjs --chrome "$chrome"
-          node scripts/e2e-browser.mjs --server "$PWD/macos/.build/release/munim-computer-use" --chrome "$chrome"
+          node scripts/e2e-browser.mjs --server "$PWD/macos/.build/release/leadhand" --chrome "$chrome"
 
   node:
     name: extension tests and tool parity
@@ -123,4 +123,4 @@ jobs:
       - run: node scripts/build-extension.test.mjs
       - run: node scripts/check-tool-parity.mjs
       - run: node scripts/tool-defs.mjs --check
-      - run: node --check npm/bin/munim-computer-use.js
+      - run: node --check npm/bin/leadhand.js

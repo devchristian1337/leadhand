@@ -53,7 +53,7 @@ enum ScreenText {
 
     /// The first recognition on a Mac compiles Vision's text model for this
     /// program, about a minute once per macOS version (cached in
-    /// ~/Library/Caches/munim-computer-use). Until that is done, reads report it
+    /// ~/Library/Caches/leadhand). Until that is done, reads report it
     /// instead of waiting; afterwards a window reads in a few hundred ms.
     static let preparingMessage =
         "on-screen text recognition is preparing for first use on this Mac (about a minute, once); call get_app_state again then"

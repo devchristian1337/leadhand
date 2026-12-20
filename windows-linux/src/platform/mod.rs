@@ -387,7 +387,7 @@ pub fn backend() -> Result<Box<dyn Desktop>> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(DesktopError::new(
-            "munim-computer-use-native supports Windows and Linux; macOS uses the Swift munim-computer-use server",
+            "leadhand-native supports Windows and Linux; macOS uses the Swift leadhand server",
         ))
     }
 }

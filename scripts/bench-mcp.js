@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Times MCP tool calls against a munim-computer-use binary with no model in
+// Times MCP tool calls against a leadhand binary with no model in
 // the loop, so the numbers are the server's own.
 //
 //   node bench-mcp.js <binary> <scenario.json> [--runs N] [--show]

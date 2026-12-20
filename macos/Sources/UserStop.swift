@@ -114,7 +114,7 @@ final class UserStop: @unchecked Sendable {
         let stopped = state.escapePressed(at: Self.now())
         lock.unlock()
         guard stopped else { return }
-        fputs("munim-computer-use: the user pressed Escape twice; actions are refused until the agent goes quiet\n", stderr)
+        fputs("leadhand: the user pressed Escape twice; actions are refused until the agent goes quiet\n", stderr)
         AgentCursor.shared.hide()
         Speaker.shared.stop()
     }

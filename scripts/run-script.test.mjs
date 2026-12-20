@@ -4,7 +4,7 @@
 // stop), thrown errors, and the tools a script may not call. Uses only wait
 // and clipboard_* calls, which need no permission or open app.
 //
-//   node scripts/run-script.test.mjs <path to munim-computer-use binary>
+//   node scripts/run-script.test.mjs <path to leadhand binary>
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";

@@ -358,7 +358,7 @@ def test_restart(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True,
-                        help="Munim executable to invoke with native-host")
+                        help="Leadhand executable to invoke with native-host")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("these isolated Win32 pipe tests require Windows")

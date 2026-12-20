@@ -129,7 +129,7 @@ final class WindowParking: @unchecked Sendable {
         if let main = bringing ?? window ?? parked.first?.window {
             AXUIElementSetAttributeValue(main, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
-        fputs("munim-computer-use: parked \(parked.count) window(s) of \(name) on the invisible display at "
+        fputs("leadhand: parked \(parked.count) window(s) of \(name) on the invisible display at "
             + "(\(Int(bounds.minX)), \(Int(bounds.minY)))\n", stderr)
         // Let the window draw before it is captured or clicked.
         usleep(150_000)
@@ -230,7 +230,7 @@ final class WindowParking: @unchecked Sendable {
 
     private func makeDisplay(width: Int, height: Int) -> CGRect? {
         releaseDisplay()
-        let id = MCUVirtualDisplayCreate("Munim Computer Use", UInt32(max(width, 1280)), UInt32(max(height, 800)))
+        let id = MCUVirtualDisplayCreate("Leadhand", UInt32(max(width, 1280)), UInt32(max(height, 800)))
         guard id != 0 else { return nil }
         display = id
         guard waitUntil(3, { CGDisplayBounds(id).width > 0 }) else {

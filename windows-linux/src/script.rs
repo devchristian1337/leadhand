@@ -174,7 +174,7 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
     let (reply_tx, reply_rx) = mpsc::channel::<String>();
     let code = program(&request.script);
     let thread_abort = abort.clone();
-    let spawned = std::thread::Builder::new().name("munim-run-script".into()).stack_size(8 * 1024 * 1024).spawn(move || {
+    let spawned = std::thread::Builder::new().name("leadhand-run-script".into()).stack_size(8 * 1024 * 1024).spawn(move || {
         let ending = evaluate(&code, deadline, thread_abort, ask_tx.clone(), reply_rx);
         let _ = ask_tx.send(Ask::Done(ending));
     });

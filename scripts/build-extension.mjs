@@ -8,7 +8,7 @@
 //       [--key <base64 public key>] [--version <x.y.z>]
 //
 // With no options the output is the stock extension (tests and installers
-// left out). An app that runs munim-computer-use under its own identity (see
+// left out). An app that runs leadhand under its own identity (see
 // "Embedding" in the README) passes its own host names so the extension talks
 // to its native host rather than the standalone one, and its own key so Chrome
 // gives the variant its own extension id. The id is printed, because the native

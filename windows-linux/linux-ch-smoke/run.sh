@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=/smoke/root
-BIN=/src/target/release/munim-computer-use
+BIN=/src/target/release/leadhand
 LOG=/smoke/out.txt
 : >"$LOG"
 

@@ -4,7 +4,7 @@
 // shortens the quiet time that ends the stop to 2 s. Needs no permission:
 // a refused action is refused before the Accessibility check.
 //
-//   node scripts/escape-stop.test.mjs <path to munim-computer-use binary>
+//   node scripts/escape-stop.test.mjs <path to leadhand binary>
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
