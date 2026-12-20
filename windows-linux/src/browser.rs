@@ -910,7 +910,11 @@ impl BrowserBridge {
     pub fn call(&mut self, command: &str, args: &Value) -> Result<String, String> {
         let command = if command == "press_key" { "press" } else { command };
         let result = self.call_value(command, args)?;
-        Ok(describe(command, &result, args))
+        let text = describe(command, &result, args);
+        match unmet_wait(&result, args) {
+            Some(status) => Err(wait_stopped(&text, status)),
+            None => Ok(text),
+        }
     }
 
     /// browser_screenshot: the tab as Chrome renders it, without selecting it,
@@ -1528,6 +1532,46 @@ fn is_action(command: &str) -> bool {
     )
 }
 
+/// Set by run_steps on a browser action that carries its own wait: the wait
+/// runs, and the step says how it ended without the page return_state would
+/// append (that is the batch's to give, after its last step).
+pub const WAIT_ONLY: &str = "wait_only";
+
+/// Whether a run_steps step is a browser action that waits for something
+/// (wait_for_selector, wait_for_text, wait_for_text_gone). run_steps takes
+/// return_state off every step, and the wait only runs with it: "press Enter,
+/// wait for the heading, read the page" failed at the key press with
+/// "wait_for_selector requires return_state=true on actions", though the step
+/// had passed it.
+pub fn step_waits(tool: &str, args: &Value) -> bool {
+    let Some(command) = tool.strip_prefix("browser_") else { return false };
+    let command = if command == "press_key" { "press" } else { command };
+    is_action(command) && READINESS_CONDITIONS.iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+fn wait_only(args: &Value) -> bool {
+    args.get(WAIT_ONLY).and_then(Value::as_bool) == Some(true)
+}
+
+/// How a step's own wait ended, when it was not met. The steps after it were
+/// written for the page the wait describes, so the list stops there, as it
+/// does when a wait_for step times out.
+fn unmet_wait<'a>(result: &'a Value, args: &Value) -> Option<&'a str> {
+    if !wait_only(args) {
+        return None;
+    }
+    let status = result.get("readiness")?.get("status")?.as_str()?;
+    (status != "met").then_some(status)
+}
+
+fn wait_stopped(text: &str, status: &str) -> String {
+    // The reason leads: the reply is printed after "error: ", and the action's
+    // own line ("pressed End in tab 4") must not read as what went wrong.
+    format!(
+        "the wait ended as {status}, so the list stops here. The action itself was done, so look with browser_snapshot before repeating it:\n{text}"
+    )
+}
+
 /// Arguments the extension would refuse anyway, checked here so the reply is
 /// immediate and worded the same on every platform: one readiness condition
 /// at most, text waits of 1–500 characters, a condition on an action only with
@@ -1827,6 +1871,8 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
             };
             // return_state: the page as it stands after the action.
             match result.get("snapshot") {
+                // A step's own wait inside run_steps: how it ended, not the page.
+                Some(_) if wait_only(args) => format!("{line}\n{}", describe_readiness(result).trim_end()),
                 Some(snapshot) => format!(
                     "{line}\n\n{}page after the action (earlier indices are no longer valid):\n{}",
                     describe_readiness(result),
@@ -2703,6 +2749,7 @@ pub fn run_native_host() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{CALL_TIMEOUT, MAX_PEER_TIMEOUT, OwnerRecord, VERSION, bridge_diag, peer_timeout, timeout_message};
+    use super::{step_waits, unmet_wait, wait_stopped};
     use super::{BrowserBridge, CallError, Hub, Link, call_timeout, denied_step, check_upload_paths, credential_fields, describe, describe_browser_screenshot, describe_snapshot, describe_tabs, drop_connection, normalise, route};
     use interprocess::local_socket::traits::{Listener as _, Stream as _};
     use std::time::Instant;
@@ -3373,6 +3420,30 @@ mod tests {
         assert!(with_state.starts_with("dragged index 3 onto index 7\n\n"), "{with_state}");
         assert!(with_state.contains("readiness: met (visible_text, 40 ms) text=\"Moved\""), "{with_state}");
         assert!(with_state.contains("page after the action"), "{with_state}");
+        // A step's own wait inside run_steps says how it ended, without the page.
+        let step = json!({ "tab_id": 4, "key": "Enter", "return_state": true, "wait_for_selector": "#firstHeading", "wait_only": true });
+        let met = json!({
+            "readiness": { "status": "met", "condition": "visible_selector", "selector": "#firstHeading", "elapsedMs": 704 },
+            "snapshot": { "url": "https://a.test", "title": "A", "elements": [], "total": 0 }
+        });
+        let waited = describe("press", &met, &step);
+        assert!(waited.contains("\nreadiness: met (visible_selector, 704 ms) selector=#firstHeading"), "{waited}");
+        assert!(!waited.contains("page after the action") && !waited.ends_with('\n'), "{waited}");
+        assert_eq!(unmet_wait(&met, &step), None);
+        // One that was not met stops the list, and says the action was done.
+        let late = json!({ "readiness": { "status": "timeout", "condition": "visible_selector", "selector": "#firstHeading", "elapsedMs": 8000 }, "snapshot": {} });
+        assert_eq!(unmet_wait(&late, &step), Some("timeout"));
+        assert_eq!(unmet_wait(&late, &json!({ "tab_id": 4, "return_state": true, "wait_for_selector": "#x" })), None, "a direct call keeps its page");
+        let stopped = wait_stopped("pressed Enter in tab 4", "timeout");
+        assert!(stopped.starts_with("the wait ended as timeout, so the list stops here. The action itself was done"), "{stopped}");
+        assert!(stopped.ends_with(":\npressed Enter in tab 4"), "{stopped}");
+        // Which steps wait: browser actions with a condition, nothing else.
+        assert!(step_waits("browser_press_key", &json!({ "wait_for_selector": "#a" })));
+        assert!(step_waits("browser_navigate", &json!({ "wait_for_text_gone": "Loading" })));
+        assert!(!step_waits("browser_press_key", &json!({ "key": "Enter" })));
+        assert!(!step_waits("browser_press_key", &json!({ "wait_for_selector": null })));
+        assert!(!step_waits("browser_snapshot", &json!({ "wait_for_text": "Done" })));
+        assert!(!step_waits("click", &json!({ "wait_for_text": "Done" })));
         // Navigation by history prints what the extension says happened.
         let back = describe("navigate", &json!({ "text": "went back in tab 2 to https://a.test/" }), &json!({ "tab_id": 2, "action": "back" }));
         assert_eq!(back, "went back in tab 2 to https://a.test/");

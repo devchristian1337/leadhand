@@ -199,11 +199,23 @@ pub fn check_fresh(id: u32, recorded: &Fingerprint, current: Option<&Fingerprint
 }
 
 /// Coordinate actions cannot reach a minimized window: its controls sit far
-/// off screen, so a click there would land on something else.
+/// off screen, so a click there would land on something else. Names the tool
+/// that restores it: "restore it" alone left the agent to guess which.
 pub fn minimized_error(id: u32) -> DesktopError {
     DesktopError::new(format!(
-        "e{id} is in a minimized window — restore it, or use an action that works through accessibility"
+        "e{id} is in a minimized window — restore it with activate_app (its ids stay valid), or use an action that works through accessibility"
     ))
+}
+
+/// A window's line in the outline. A minimized window says so, as it does on
+/// macOS, and what that costs here: Notepad read back like any other window,
+/// its New Tab button could be pressed, and the first type_text then failed.
+pub fn window_header(index: usize, title: &str, window_id: usize, minimized: bool) -> String {
+    let mut line = format!("── window {index}: \"{title}\"  window_id={window_id}");
+    if minimized {
+        line.push_str(" (minimized: typing and clicks by position need activate_app first)");
+    }
+    line
 }
 
 pub fn system_prompt_error(id: u32) -> DesktopError {
@@ -415,8 +427,38 @@ pub fn truncate(value: &str, limit: usize) -> String {
     cleaned.chars().take(limit).collect::<String>() + "…"
 }
 
+/// `truncate` for an element's value, which can hold several lines: each line
+/// break is shown as ⏎ instead of a space. A document holding "1", "2", "3"
+/// on three lines read `"1 2 3"`, the same as one line with spaces in it.
+pub fn truncate_value(value: &str, limit: usize) -> String {
+    let marked = value.replace("\r\n", "⏎").replace(['\n', '\r'], "⏎");
+    if marked.chars().count() <= limit {
+        return marked;
+    }
+    marked.chars().take(limit).collect::<String>() + "…"
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_minimized_window_says_so_on_its_line() {
+        assert_eq!(window_header(0, "ciao - Notepad", 40371470, false), "── window 0: \"ciao - Notepad\"  window_id=40371470");
+        assert_eq!(
+            window_header(1, "ciao - Notepad", 7, true),
+            "── window 1: \"ciao - Notepad\"  window_id=7 (minimized: typing and clicks by position need activate_app first)"
+        );
+    }
+
+    // Thirty numbers typed one per line read back as "1 2 3 …".
+    #[test]
+    fn a_value_keeps_its_line_breaks() {
+        assert_eq!(truncate_value("1\r\n2\n3\r4", 40), "1⏎2⏎3⏎4");
+        assert_eq!(truncate_value("10\r20\r", 40), "10⏎20⏎");
+        assert_eq!(truncate_value("one line", 40), "one line");
+        assert_eq!(truncate_value("a\nb\nc", 3), "a⏎b…");
+        assert_eq!(truncate("a\nb", 10), "a b", "names stay on one line");
+    }
+
     #[test]
     fn a_covered_click_names_the_window_on_top() {
         let cover = Cover { program: Some("Overlay.exe".into()), class: "OverlayWnd".into(), topmost: true, target_in_front: true };
@@ -715,7 +757,7 @@ mod tests {
         );
         assert_eq!(
             minimized_error(7).0,
-            "e7 is in a minimized window — restore it, or use an action that works through accessibility"
+            "e7 is in a minimized window — restore it with activate_app (its ids stay valid), or use an action that works through accessibility"
         );
     }
 

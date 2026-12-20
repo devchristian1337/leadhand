@@ -1624,7 +1624,7 @@ impl WindowsDesktop {
             row.push_str(&format!(" \"{}\"", truncate(&node.name, 120)));
         }
         if let Some(value) = value {
-            row.push_str(&format!(" = \"{}\"", truncate(value, 120)));
+            row.push_str(&format!(" = \"{}\"", outline::truncate_value(value, 120)));
         }
         if !node.enabled.unwrap_or(true) {
             row.push_str(" (disabled)");
@@ -1843,7 +1843,7 @@ impl WindowsDesktop {
         let mut skipped = 0usize;
         for (window, scope, dialog) in &scopes {
             let found = scope.element.find_all_build_cache(TreeScope::Subtree, &condition, &request).ok()?;
-            let mut header = format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd));
+            let mut header = outline::window_header(window.index, &window.title, window_id(window.hwnd), window.minimized);
             if let Some(dialog) = dialog {
                 header.push_str(&format!(" — dialog \"{dialog}\""));
             }
@@ -3003,7 +3003,7 @@ impl Desktop for WindowsDesktop {
                 ));
             }
             sections.push((
-                format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd)),
+                outline::window_header(window.index, &window.title, window_id(window.hwnd), window.minimized),
                 walk.rows.len(),
             ));
             self.walk_root(&mut walk, &root, &window);
@@ -3037,7 +3037,7 @@ impl Desktop for WindowsDesktop {
                     let Some(root) = roots.get(&(window.hwnd.0 as isize)).cloned() else { continue };
                     let window = WindowInfo { title: root.name.clone(), ..window.clone() };
                     sections.push((
-                        format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd)),
+                        outline::window_header(window.index, &window.title, window_id(window.hwnd), window.minimized),
                         walk.rows.len(),
                     ));
                     self.walk_root(&mut walk, &root, &window);
@@ -3057,10 +3057,8 @@ impl Desktop for WindowsDesktop {
                     ));
                     sections.push((
                         format!(
-                            "── window {}: \"{}\"  window_id={} — dialog \"{}\"",
-                            window.index,
-                            window.title,
-                            window_id(window.hwnd),
+                            "{} — dialog \"{}\"",
+                            outline::window_header(window.index, &window.title, window_id(window.hwnd), window.minimized),
                             truncate(&root.name, 120)
                         ),
                         walk.rows.len(),

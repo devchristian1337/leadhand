@@ -55,7 +55,7 @@ pub fn start(args: &Value) -> Result<String, String> {
             .support_dir()
             .ok_or("no support directory to record into; pass dir")?
             .join("recordings")
-            .join(stamp(now)),
+            .join(stamp(local_secs(now))),
     };
     std::fs::create_dir_all(&dir).map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let screenshots = args.get("screenshots").and_then(Value::as_bool).unwrap_or(true);
@@ -166,12 +166,11 @@ pub fn stop() -> Result<String, String> {
     write_json(&recorder.dir.join("steps.json"), &steps)?;
     write_json(&recorder.dir.join("replay.json"), &json!({ "steps": replay }))?;
     let count = recorder.steps.len();
-    let actions = action_count(&replay);
     let mut line = format!(
-        "stopped recording: {count} step{} ({actions} action{}) in {} — steps.json, replay.json, {} screenshot{}",
+        "stopped recording: {count} call{} in {} — steps.json, replay.json ({}), {} screenshot{}",
         plural(count),
-        plural(actions),
         recorder.dir.display(),
+        replay_summary(replay.len(), action_count(&replay)),
         recorder.shots,
         plural(recorder.shots)
     );
@@ -197,6 +196,21 @@ pub fn stop() -> Result<String, String> {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+/// What replay.json holds, in its own numbers. The line used to give the
+/// calls recorded and the actions among the replay's steps ("2 steps (5
+/// actions)"), neither of which is the 7 steps the file then held: a batch is
+/// unfolded there, and the reads its ids come from are added.
+fn replay_summary(steps: usize, actions: usize) -> String {
+    let others = steps.saturating_sub(actions);
+    let detail = match (actions, others) {
+        (0, 0) => String::new(),
+        (_, 0) => format!(": {actions} action{}", plural(actions)),
+        (0, _) => format!(": {others} read{} or wait{}", plural(others), plural(others)),
+        _ => format!(": {actions} action{}, {others} read{} or wait{}", plural(actions), plural(others), plural(others)),
+    };
+    format!("{steps} step{}{detail}", plural(steps))
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
@@ -368,7 +382,57 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// `20261217-093015`, UTC: the default recording folder's name.
+/// Civil date → days since 1970-01-01, the inverse of `civil`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = (i64::from(month) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// How far this computer's clock is from UTC at `now`, in seconds east.
+#[cfg(windows)]
+fn local_offset(_now: u64) -> i64 {
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let seconds = |time: windows::Win32::Foundation::SYSTEMTIME| {
+        days_from_civil(i64::from(time.wYear), u32::from(time.wMonth), u32::from(time.wDay)) * 86_400
+            + i64::from(time.wHour) * 3600
+            + i64::from(time.wMinute) * 60
+            + i64::from(time.wSecond)
+    };
+    let offset = seconds(unsafe { GetLocalTime() }) - seconds(unsafe { GetSystemTime() });
+    // The two clocks are read one after the other: a second may tick between.
+    (offset + 30).div_euclid(60) * 60
+}
+
+#[cfg(unix)]
+fn local_offset(now: u64) -> i64 {
+    let time = now as libc::time_t;
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut local) }.is_null() {
+        return 0;
+    }
+    local.tm_gmtoff as i64
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_offset(_now: u64) -> i64 {
+    0
+}
+
+/// `now` moved to this computer's local time, for `stamp`. The folder was
+/// named in UTC, an hour (or several) off the clock the person reads, and off
+/// the macOS server, which names it in local time.
+fn local_secs(now: u64) -> u64 {
+    (now as i64 + local_offset(now)).max(0) as u64
+}
+
+/// `20261217-093015`: the default recording folder's name, from seconds the
+/// caller has already moved to local time.
 pub fn stamp(secs: u64) -> String {
     let (y, m, d) = civil((secs / 86_400) as i64);
     let t = secs % 86_400;
@@ -392,6 +456,29 @@ mod tests {
         assert_eq!(iso(1_797_498_015), "2026-12-17T09:00:15Z");
         assert_eq!(stamp(1_797_498_015), "20261217-090015");
         assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    // The recording made at 23:37 was in a folder named 22:37.
+    #[test]
+    fn the_folder_is_named_in_local_time() {
+        for days in [0, 59, 60, 11_016, 11_017, 20_807, 20_808] {
+            let (year, month, day) = civil(days);
+            assert_eq!(days_from_civil(year, month, day), days);
+        }
+        let now = 1_797_806_234;
+        let offset = local_offset(now);
+        assert_eq!(offset % 60, 0, "whole minutes: {offset}");
+        assert!((-12 * 3600..=14 * 3600).contains(&offset), "{offset}");
+        assert_eq!(local_secs(now) as i64, now as i64 + offset);
+    }
+
+    #[test]
+    fn the_summary_counts_what_replay_json_holds() {
+        assert_eq!(replay_summary(7, 5), "7 steps: 5 actions, 2 reads or waits");
+        assert_eq!(replay_summary(2, 1), "2 steps: 1 action, 1 read or wait");
+        assert_eq!(replay_summary(1, 1), "1 step: 1 action");
+        assert_eq!(replay_summary(1, 0), "1 step: 1 read or wait");
+        assert_eq!(replay_summary(0, 0), "0 steps");
     }
 
     #[test]
@@ -487,8 +574,8 @@ mod tests {
         record("click", &json!({ "app": "Calc", "element_id": "e1" }), &ok, 12, Some(Ok((vec![137, 80, 78, 71], "image/png".into()))));
         record("get_app_state", &json!({ "app": "Calc" }), &ok, 5, None);
         let summary = stop().unwrap();
-        assert!(summary.contains("2 steps (1 action)"), "{summary}");
-        assert!(summary.contains("1 screenshot"), "{summary}");
+        assert!(summary.starts_with("stopped recording: 2 calls in "), "{summary}");
+        assert!(summary.contains("replay.json (2 steps: 1 action, 1 read or wait), 1 screenshot"), "{summary}");
         let steps: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("steps.json")).unwrap()).unwrap();
         assert_eq!(steps["steps"][0]["screenshot"], json!("001-click.png"));
         assert!(dir.join("001-click.png").is_file());

@@ -693,10 +693,11 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
         }
         // A packaged app runs behind Application Frame Host: name the app asked for.
         let shown = if info.name.eq_ignore_ascii_case(&app.name) { info.name.clone() } else { format!("{} (as {})", app.name, info.name) };
-        return Ok(format!(
-            "{shown} is already running (pid {}) — nothing was started. Read it with get_app_state app=\"{}\", or bring it forward with activate_app",
-            info.pid, info.pid
-        ));
+        // Said here, before the first action finds out: a minimized window
+        // reads back like any other, and typing into it then fails.
+        let windows = desktop_extra::window_rows().unwrap_or_default();
+        let minimized: Vec<bool> = windows.iter().filter(|row| row.pid == info.pid).map(|row| row.minimized).collect();
+        return Ok(already_running(&shown, info.pid, !minimized.is_empty() && minimized.iter().all(|&minimized| minimized)));
     }
     policy::check_app(&app.name, &app.id)?;
     // A new app's first window usually comes to the front.
@@ -704,6 +705,18 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
     let extra: Vec<String> = extra_args.into_iter().chain(open).collect();
     // A launch that fails may mean the remembered app list is out of date.
     launch::launch_and_wait(app, std::time::Duration::from_secs_f64(wait), &extra).inspect_err(|_| launch::forget())
+}
+
+/// launch_app's reply for an app that was already running.
+fn already_running(shown: &str, pid: u32, minimized: bool) -> String {
+    let state = if minimized {
+        ". Its window is minimized: typing and clicks by position need activate_app first"
+    } else {
+        ""
+    };
+    format!(
+        "{shown} is already running (pid {pid}) — nothing was started{state}. Read it with get_app_state app=\"{pid}\", or bring it forward with activate_app"
+    )
 }
 
 /// The pid a launch_app result names: "… (pid 1234) …".
@@ -822,7 +835,8 @@ const MAX_STEPS: usize = 20;
 /// Check a `run_steps` list before anything runs, so a typo in step 4 cannot
 /// leave steps 1–3 done and the rest not. Returns each step's tool and the
 /// arguments it will get: `return_state` belongs to the batch, so it is taken
-/// off every step and handed to the last one.
+/// off every step and handed to the last one. A browser action that waits
+/// (wait_for_selector and the like) keeps it for the wait, without the page.
 fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
     let Some(steps) = args.get("steps").and_then(Value::as_array) else {
         return Err("steps must be a list of {\"tool\": name, \"args\": {...}}".to_string());
@@ -865,6 +879,16 @@ fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
         if let Some(map) = step_args.as_object_mut() {
             map.remove("return_state");
             map.remove("state_query");
+            map.remove(browser::WAIT_ONLY);
+        }
+        // A browser action's own wait (wait_for_selector and the like) only
+        // runs with return_state, which was just taken off: give it back for
+        // the wait alone, without the page.
+        if browser::step_waits(tool, &step_args)
+            && let Some(map) = step_args.as_object_mut()
+        {
+            map.insert("return_state".to_string(), json!(true));
+            map.insert(browser::WAIT_ONLY.to_string(), json!(true));
         }
         plan.push((tool.to_string(), step_args));
     }
@@ -872,6 +896,8 @@ fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
         && let Some((_, last)) = plan.last_mut()
         && let Some(map) = last.as_object_mut()
     {
+        // The last step gives the batch its state: the page, not the wait alone.
+        map.remove(browser::WAIT_ONLY);
         map.insert("return_state".to_string(), json!(true));
         if let Some(query) = args.get("state_query").filter(|query| query.is_string()) {
             map.insert("state_query".to_string(), query.clone());
@@ -2123,6 +2149,14 @@ mod tests {
     fn a_launch_result_names_the_pid_to_read() {
         assert_eq!(super::launched_pid("launched Calculator — it is running as Application Frame Host (pid 10480) with 1 window."), Some("10480"));
         assert_eq!(super::launched_pid("Notepad is already running (pid 77) — nothing was started."), Some("77"));
+        // Notepad was minimized and nothing said so until type_text failed.
+        let minimized = super::already_running("Notepad", 77, true);
+        assert!(minimized.contains("nothing was started. Its window is minimized: typing and clicks by position need activate_app first. Read it"), "{minimized}");
+        assert_eq!(super::launched_pid(&minimized), Some("77"));
+        assert_eq!(
+            super::already_running("Notepad", 77, false),
+            "Notepad is already running (pid 77) — nothing was started. Read it with get_app_state app=\"77\", or bring it forward with activate_app"
+        );
         assert_eq!(super::launched_pid("asked the system to start Calculator, but no new window appeared within 10 s"), None);
         assert_eq!(super::launched_pid("odd (pid ) text"), None);
         // Without return_state nothing is read or appended.
@@ -2275,6 +2309,46 @@ mod tests {
 
         let plain = super::plan_steps(&json!({ "steps": [{ "tool": "press_key", "args": { "key": "return", "return_state": true } }] })).unwrap();
         assert_eq!(plain[0].1, json!({ "key": "return" }), "a step's own return_state is dropped");
+    }
+
+    // "Fill the search box, press Enter and wait for the heading, read the
+    // page" stopped at the key press: its return_state had been taken off,
+    // and the wait is refused without it.
+    #[test]
+    fn a_browser_step_keeps_its_own_wait() {
+        let steps = json!([
+            { "tool": "browser_fill", "args": { "tab_id": 1, "index": 10, "text": "Alan Turing", "return_state": true } },
+            { "tool": "browser_press_key", "args": { "tab_id": 1, "key": "Enter", "return_state": true, "wait_for_selector": "#firstHeading" } },
+            { "tool": "browser_read", "args": { "tab_id": 1, "query": "born" } }
+        ]);
+        let plan = super::plan_steps(&json!({ "steps": steps })).unwrap();
+        assert_eq!(plan[0].1, json!({ "tab_id": 1, "index": 10, "text": "Alan Turing" }), "no wait, so no state");
+        assert_eq!(
+            plan[1].1,
+            json!({ "tab_id": 1, "key": "Enter", "wait_for_selector": "#firstHeading", "return_state": true, "wait_only": true })
+        );
+        assert_eq!(plan[2].1, json!({ "tab_id": 1, "query": "born" }));
+        // The wait works without return_state on the step, too.
+        let bare = super::plan_steps(&json!({ "steps": [
+            { "tool": "browser_click", "args": { "tab_id": 1, "index": 3, "wait_for_text": "Saved" } },
+            { "tool": "browser_read", "args": { "tab_id": 1 } }
+        ] }))
+        .unwrap();
+        assert_eq!(bare[0].1["wait_only"], json!(true));
+        // As the last step of a batch that asked for the state, it gives the page.
+        let last = super::plan_steps(&json!({ "steps": [
+            { "tool": "browser_click", "args": { "tab_id": 1, "index": 3, "wait_for_text": "Saved", "wait_only": true } }
+        ], "return_state": true }))
+        .unwrap();
+        assert_eq!(last[0].1, json!({ "tab_id": 1, "index": 3, "wait_for_text": "Saved", "return_state": true }));
+        // A read's wait is the read's own, and a desktop step has none.
+        let reads = super::plan_steps(&json!({ "steps": [
+            { "tool": "browser_snapshot", "args": { "tab_id": 1, "wait_for_text": "Saved" } },
+            { "tool": "click", "args": { "element_id": "e1", "wait_for_text": "x" } }
+        ] }))
+        .unwrap();
+        assert_eq!(reads[0].1, json!({ "tab_id": 1, "wait_for_text": "Saved" }));
+        assert_eq!(reads[1].1, json!({ "element_id": "e1", "wait_for_text": "x" }));
     }
 
     #[test]
