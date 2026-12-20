@@ -1,3 +1,7 @@
+<p align="center">
+  <img alt="Leadhand: step-by-step on-screen guidance" src="./.github/resources/banner.jpg" width="100%">
+</p>
+
 <h1 align="center">Leadhand</h1>
 
 <p align="center">
