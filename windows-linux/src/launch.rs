@@ -172,6 +172,15 @@ const BUILT_IN: [(&str, &[&str]); 10] = [
     ("microsoft.windows.photos_", &["photos", "foto", "fotos"]),
 ];
 
+/// Every name the built-in app `query` goes by, in English and other
+/// languages (lower case); empty when `query` is not the whole name of one.
+/// Unlike `built_in_name` it needs no Start menu list, so it also answers
+/// before anything was launched.
+pub fn built_in_names(query: &str) -> &'static [&'static str] {
+    let wanted = query.trim().to_lowercase();
+    BUILT_IN.iter().find(|(_, names)| names.contains(&wanted.as_str())).map_or(&[], |(_, names)| names)
+}
+
 /// What the Start menu calls the built-in app `query` is another language's
 /// name for, from the remembered list (no new read of the Start menu): the
 /// name its running copy goes by, for get_app_state, screenshot and quit_app.

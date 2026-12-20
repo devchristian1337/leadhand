@@ -352,6 +352,36 @@ pub fn window_matches_app(row: &WindowRow, query: &str) -> bool {
     name == wanted || row.app_id == wanted || name.contains(&wanted)
 }
 
+/// Whether a window is a Store app's, titled `name` (lower case). Such an app
+/// shows its window through Application Frame Host, so the window's app is
+/// the host and "Calculator" names none.
+fn hosted_window(row: &WindowRow, name: &str) -> bool {
+    row.app_id == crate::apps::FRAME_HOST_ID && row.title.trim().to_lowercase() == name
+}
+
+/// The windows of the app list_windows was asked about, found the way
+/// get_app_state and quit_app find a running app: by pid, name or id, then a
+/// Store app by its window's title, then one of Windows' own apps by what it
+/// is called in another language. launch_app took "Blocco note" and
+/// list_windows answered "no open windows for 'Blocco note'" for the Notepad
+/// it had just named; "Calculator" found nothing either.
+pub fn windows_of_app(rows: Vec<WindowRow>, query: &str) -> Vec<WindowRow> {
+    let query = query.trim();
+    let (own, rest): (Vec<WindowRow>, Vec<WindowRow>) = rows.into_iter().partition(|row| window_matches_app(row, query));
+    if !own.is_empty() || query.parse::<u32>().is_ok() {
+        return own;
+    }
+    let wanted = query.to_lowercase();
+    let (hosted, rest): (Vec<WindowRow>, Vec<WindowRow>) = rest.into_iter().partition(|row| hosted_window(row, &wanted));
+    if !hosted.is_empty() {
+        return hosted;
+    }
+    let names = crate::launch::built_in_names(query);
+    rest.into_iter()
+        .filter(|row| names.iter().any(|name| row.app.to_lowercase() == *name || hosted_window(row, name)))
+        .collect()
+}
+
 /// The whole list_windows reply: lines in front-to-back order of the
 /// enumeration, then a note for windows the user's rules hid.
 pub fn format_window_list(rows: &[WindowRow], hidden: usize, app: Option<&str>) -> String {
@@ -511,7 +541,7 @@ pub fn list_windows(app: Option<&str>) -> Result<String> {
     let app = app.map(str::trim).filter(|app| !app.is_empty());
     let mut rows = window_rows()?;
     if let Some(app) = app {
-        rows.retain(|row| window_matches_app(row, app));
+        rows = windows_of_app(rows, app);
     }
     let before = rows.len();
     rows.retain(|row| crate::policy::check_app(&row.app, &row.app_id).is_ok());
@@ -975,6 +1005,25 @@ mod tests {
         assert!(listed.ends_with("(1 window of apps the user's rules block is left out)"));
         assert!(format_window_list(&[], 0, Some("Foo")).contains("no open windows for 'Foo'"));
         assert_eq!(window_now(5, (1, 2, 3, 4), false, true), "w5 is now at (1, 2) 3×4, maximized");
+    }
+
+    // launch_app took "Blocco note"; list_windows then knew no such app.
+    #[test]
+    fn one_apps_windows_are_found_by_the_names_a_running_app_goes_by() {
+        let hosted = |id: u64, title: &str| WindowRow { title: title.into(), ..row(id, "Application Frame Host", 19008) };
+        let rows = || vec![row(1, "Notepad", 15780), hosted(2, "Calculator"), hosted(3, "Impostazioni"), row(4, "Google Chrome", 8)];
+        let ids = |query: &str| windows_of_app(rows(), query).iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(ids("Notepad"), [1]);
+        assert_eq!(ids("15780"), [1]);
+        assert_eq!(ids("19008"), [2, 3], "a pid lists every window of the process");
+        assert_eq!(ids("Blocco note"), [1], "Notepad, as Italian calls it");
+        assert_eq!(ids("Calculator"), [2], "a Store app, by its window's title");
+        assert_eq!(ids("Calcolatrice"), [2]);
+        assert_eq!(ids("Impostazioni"), [3]);
+        assert_eq!(ids("Settings"), [3]);
+        assert_eq!(ids("Application Frame Host"), [2, 3]);
+        assert_eq!(ids("chrome"), [4]);
+        assert!(ids("Paint").is_empty() && ids("99").is_empty() && ids("Blocco").is_empty());
     }
 
     #[test]

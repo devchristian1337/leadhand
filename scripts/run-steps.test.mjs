@@ -30,7 +30,11 @@ const request = (method, params) =>
     server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   });
 const runSteps = async (args) => (await request("tools/call", { name: "run_steps", arguments: args })).result;
-const texts = (result) => result.content.filter((item) => item.type === "text").map((item) => item.text);
+// The summary and each step's outcome are lines of one text item (text items
+// that follow one another are joined, so a client that prints the items end
+// to end does not run them together); an image would start a new item.
+const texts = (result) =>
+  result.content.filter((item) => item.type === "text").flatMap((item) => item.text.split("\n"));
 
 await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "run-steps-test", version: "0" } });
 const { tools } = (await request("tools/list", {})).result;
