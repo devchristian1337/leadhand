@@ -381,6 +381,42 @@ fn context_words(integrity: Option<u32>, restricted: bool, app_container: bool) 
     }
 }
 
+/// Mandatory integrity level RID of another process, or `None` when its token
+/// cannot be read. PROCESS_QUERY_LIMITED_INFORMATION is granted on an
+/// elevated process to an ordinary one, so this works across the UIPI line.
+pub fn process_integrity(pid: u32) -> Option<u32> {
+    let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    integrity_rid(&token_of(process.0)?)
+}
+
+/// This process's integrity RID, read once.
+fn own_integrity() -> Option<u32> {
+    Context::probe_cached().integrity
+}
+
+/// Why Windows keeps this process away from an app running at a higher
+/// integrity level (User Interface Privilege Isolation): its UI Automation
+/// tree reads empty and real input sent to it is refused, however often it is
+/// retried. `None` when the target is not above this process, or when either
+/// level cannot be read.
+pub fn uipi_block(target_pid: u32) -> Option<String> {
+    uipi_words(own_integrity()?, process_integrity(target_pid)?)
+}
+
+fn uipi_words(ours: u32, theirs: u32) -> Option<String> {
+    (theirs > ours).then(|| {
+        let what = if theirs >= 0x4000 { "as SYSTEM" } else { "elevated (as administrator)" };
+        format!(
+            "the app runs {what} and this server does not ({} integrity, below its {}), so Windows \
+             (User Interface Privilege Isolation) hides its controls from this server and refuses input sent to \
+             it; retrying will not help. Windows 11 starts some apps elevated on its own, such as Task Manager. \
+             Ask the person to do this step themselves, or use another way that does not need an elevated app",
+            integrity_name(ours),
+            integrity_name(theirs)
+        )
+    })
+}
+
 /// One sentence for a tool result that came back empty or black, when this
 /// process's token or desktop explains it. The token-derived part is read
 /// once; the input desktop is probed afresh each time, since it changes when
@@ -435,6 +471,20 @@ mod tests {
         assert!(context_words(Some(0x1000), false, true).unwrap().contains("AppContainer"));
         // This test process is an ordinary one: its SID reads as a user SID.
         assert!(user_sid_string().is_some_and(|sid| sid.starts_with("S-1-")));
+    }
+
+    #[test]
+    fn a_higher_integrity_target_is_explained() {
+        assert_eq!(uipi_words(MEDIUM_RID, MEDIUM_RID), None);
+        assert_eq!(uipi_words(0x3000, MEDIUM_RID), None);
+        assert_eq!(uipi_words(0x3000, 0x3000), None);
+        let elevated = uipi_words(MEDIUM_RID, 0x3000).unwrap();
+        assert!(elevated.contains("elevated (as administrator)"), "{elevated}");
+        assert!(elevated.contains("medium integrity, below its high"), "{elevated}");
+        assert!(elevated.contains("retrying will not help"), "{elevated}");
+        assert!(uipi_words(0x3000, 0x4000).unwrap().contains("as SYSTEM"));
+        // This test process is not above itself.
+        assert_eq!(uipi_block(std::process::id()), None);
     }
 
     #[test]

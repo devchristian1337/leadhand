@@ -1096,8 +1096,30 @@ impl WindowsDesktop {
         // The last resort after background delivery; the user's policy may
         // keep the agent off their pointer (#55).
         crate::policy::check_foreground("act there with the real pointer, since input sent in the background did not reach it")?;
-        Mouse::set_cursor_pos(&UIPoint::new(x.round() as i32, y.round() as i32))
-            .map_err(|error| DesktopError::new(format!("could not move cursor: {error}")))
+        Mouse::set_cursor_pos(&UIPoint::new(x.round() as i32, y.round() as i32)).map_err(|error| {
+            // SetCursorPos is refused while an elevated window is in front or
+            // under the point, and its last error is then unrelated noise
+            // ("the system cannot find the file specified"): name the cause.
+            match Self::uipi_block_near(x, y) {
+                Some(reason) => DesktopError::new(format!("could not move the pointer there: {reason}")),
+                None => DesktopError::new(format!("could not move cursor: {error}")),
+            }
+        })
+    }
+
+    /// Why Windows refuses input at a screen point: the window under it or
+    /// the foreground window belongs to a higher-integrity (elevated) app.
+    fn uipi_block_near(x: f64, y: f64) -> Option<String> {
+        let owner = |window: HWND| {
+            let mut pid = 0u32;
+            if !window.0.is_null() {
+                unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+            }
+            (pid != 0).then_some(pid)
+        };
+        let under = Self::hwnd_at_screen(x.round() as i32, y.round() as i32).and_then(owner);
+        let front = owner(unsafe { GetForegroundWindow() });
+        under.into_iter().chain(front).find_map(super::session::uipi_block)
     }
 
     /// Where the person's pointer is, before a click that has to use it: an
@@ -3126,7 +3148,9 @@ impl Desktop for WindowsDesktop {
             // A sandboxed or other-desktop process gets this same empty tree
             // for every app; say why instead of suggesting a screenshot that
             // will come back black too.
-            lines.push(match super::desktop_access_warning() {
+            // An elevated app (Task Manager on Windows 11) reads empty the same
+            // way, and a click by coordinates there fails too.
+            lines.push(match super::desktop_access_warning().or_else(|| super::session::uipi_block(pid)) {
                 Some(warning) => format!("no interactive elements found — {warning}"),
                 None => "no interactive elements found — the app may render its own UI, so use screenshot \
                          and click with coordinates"
