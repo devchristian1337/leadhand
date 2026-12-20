@@ -1,4 +1,4 @@
-// MT Code desktop control — Chrome side.
+// Leadhand browser bridge — Chrome side.
 //
 // The agent works in tabs it owns. Ownership is acquired two ways:
 //
@@ -32,7 +32,7 @@
  */
 const NATIVE_HOSTS = ["com.munim.mtcode.desktop", "com.munimtech.computer_use.desktop"];
 /** Title of the agent's tab group. */
-const GROUP_TITLE = "MT Code";
+const GROUP_TITLE = "Leadhand";
 // @embed-config-end
 /**
  * Chrome's tab-group palette. Two MCP clients sharing one window are told apart
@@ -2369,14 +2369,15 @@ const PAINT_CURSOR_JS = `
       el.style.cssText = 'position:fixed;left:0;top:0;width:112px;height:112px;' +
         'pointer-events:none;z-index:2147483647;opacity:0;will-change:transform,opacity;' +
         'transform-origin:' + hotspot + 'px ' + hotspot + 'px;';
-      // Same artwork as desktop BubbleView / MunimAgentCursor (cursor-224.png, 2x).
+      // The hand the Windows desktop pointer uses (cursor-224.png, 2x). Pixel
+      // art: shown upright and never scaled, so it stays crisp.
       const img = document.createElement('img');
       img.src = src;
       img.width = 112;
       img.height = 112;
       img.alt = '';
       img.draggable = false;
-      img.style.cssText = 'display:block;width:112px;height:112px;' +
+      img.style.cssText = 'display:block;width:112px;height:112px;image-rendering:pixelated;' +
         'transform-origin:' + hotspot + 'px ' + hotspot + 'px;will-change:transform;';
       el.appendChild(img);
       (document.documentElement || document.body).appendChild(el);
@@ -2390,28 +2391,14 @@ const PAINT_CURSOR_JS = `
     if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
     clearTimeout(el.__cuhide);
 
-    // Idle breathe matches BubbleView: scale 1 + 0.03*sin(phase) on the artwork.
-    const ensureBreathe = () => {
-      if (st.breatheRaf) return;
-      const tick = () => {
-        const img = el.querySelector('img');
-        if (!img || parseFloat(getComputedStyle(el).opacity) < 0.05) {
-          st.breatheRaf = 0;
-          if (img) img.style.transform = '';
-          return;
-        }
-        st.phase = (st.phase || 0) + 0.045;
-        const breathe = 1 + 0.03 * Math.sin(st.phase);
-        img.style.transform = 'scale(' + breathe + ')';
-        st.breatheRaf = requestAnimationFrame(tick);
-      };
-      st.breatheRaf = requestAnimationFrame(tick);
-    };
+    // The arrow this replaced breathed while idle. A hand does not: scaling
+    // pixel art by a few percent blurs it.
+    const ensureBreathe = () => {};
 
     const place = (px, py, tilt) => {
       st.x = px; st.y = py; st.tilt = tilt;
-      el.style.transform = 'translate(' + (px - hotspot) + 'px,' + (py - hotspot) +
-        'px) rotate(' + tilt + 'rad)';
+      // tilt still shapes the flight path, but a hand is not turned to follow it.
+      el.style.transform = 'translate(' + (px - hotspot) + 'px,' + (py - hotspot) + 'px)';
     };
 
     const fromX = st.x;
@@ -4203,11 +4190,12 @@ async function moveInHistory(clientId, p, action) {
 // at the extension or at the site's server would come out blank.
 
 /**
- * Ink box of the pointer inside icons/cursor-224.png. The art is mostly glow,
- * and Chrome scales the whole canvas into 16px: cropping to the arrow is the
- * difference between a recognisable pointer and four grey pixels.
+ * Ink box of the pointer inside icons/cursor-224.png. The art sits in a small
+ * part of its canvas, and Chrome scales the whole canvas into 16px: cropping
+ * to the hand is the difference between a recognisable pointer and four grey
+ * pixels.
  */
-const CURSOR_CROP = { canvas: 224, x: 105, y: 108, size: 58 };
+const CURSOR_CROP = { canvas: 224, x: 90, y: 107, size: 52 };
 /** Lets us recognise our own badge when Chrome hands it back as favIconUrl. */
 const BADGE_MARK = "agent-favicon-badge";
 /** tabId → { pageUrl, icon }: the site's real icon, kept behind the badge. */

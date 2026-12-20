@@ -277,12 +277,12 @@ test("open_tab still lands in the agent's group", async () => {
 
 test("the group reads as the product and is told apart by a stable colour", async () => {
   const group = groups.get(tabs.get(agentTab.tabId).groupId);
-  assert.equal(group.title, "MT Code");
+  assert.equal(group.title, "Leadhand");
   const again = await call("open_tab", { url: "https://example.net" });
   assert.equal(tabs.get(again.tabId).groupId, tabs.get(agentTab.tabId).groupId);
   const other = await call("open_tab", { url: "https://example.edu", clientId: "agentC" });
   const otherGroup = groups.get(tabs.get(other.tabId).groupId);
-  assert.equal(otherGroup.title, "MT Code");
+  assert.equal(otherGroup.title, "Leadhand");
   // Colour is hashed from the client id, so the same id always gets it back.
   assert.equal(typeof group.color, "string");
   assert.equal(typeof otherGroup.color, "string");
@@ -431,7 +431,7 @@ test("two sessions in one MCP process get separate groups and tabs", async () =>
   const groupTwo = tabs.get(two.tabId).groupId;
   assert.notEqual(groupOne, -1);
   assert.notEqual(groupOne, groupTwo);
-  assert.equal(groups.get(groupOne).title, "MT Code · thread-1");
+  assert.equal(groups.get(groupOne).title, "Leadhand · thread-1");
   const listed = await call("list_tabs", { sessionId: "thread-1" });
   assert.equal(listed.tabs.length, 1);
   assert.equal(listed.tabs[0].tabId, one.tabId);
@@ -494,7 +494,7 @@ test("a restarted server with the same session_id takes its tabs back with use_t
   assert.equal(mine.adopted, false);
   const group = tabs.get(own.tabId).groupId;
   assert.notEqual(group, -1);
-  assert.equal(groups.get(group).title, "MT Code · s106");
+  assert.equal(groups.get(group).title, "Leadhand · s106");
   // The old process's late cleanup no longer touches either tab.
   await call("close_client_tabs", { clientId: old.clientId });
   assert.ok(tabs.has(own.tabId));
