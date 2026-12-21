@@ -71,14 +71,28 @@ let debuggerDetachListener = null;
 /** chrome.debugger.onEvent: tests play DevTools events (dialogs, problems) through it. */
 let debuggerEventListener = null;
 let tabCreatedListener = null;
+let navigationTargetListener = null;
 let tabRemovedListener = null;
 
-/** A tab the page opened (target=_blank, window.open), as Chrome reports it. */
-function openChild(openerTabId, url = "https://shop.example/terms") {
+/**
+ * A tab the page opened (target=_blank, window.open), as Chrome reports it: its
+ * openerTabId is whichever tab is active (none for a popup), and only the
+ * navigation event names the tab that opened it.
+ */
+function openChild(sourceTabId, { url = "https://shop.example/terms", activeTabId = sourceTabId } = {}) {
   const child = makeTab({ url });
-  child.openerTabId = openerTabId;
-  tabCreatedListener(child);
+  if (activeTabId !== undefined) child.openerTabId = activeTabId;
+  tabCreatedListener?.(child);
+  navigationTargetListener?.({ sourceTabId, sourceFrameId: 0, tabId: child.id, url, timeStamp: Date.now() });
   return child.id;
+}
+
+/** A tab the user opened (Ctrl+T): no page did, and Chrome still names the active tab. */
+function openUserTab(activeTabId) {
+  const tab = makeTab({ url: "chrome://newtab/" });
+  tab.openerTabId = activeTabId;
+  tabCreatedListener?.(tab);
+  return tab.id;
 }
 
 // Most tests drive the MT Code host's port; the multi-host tests pick one.
@@ -208,6 +222,9 @@ const chrome = {
     onUpdated: { addListener() {}, removeListener() {} },
     onRemoved: { addListener: (fn) => { tabRemovedListener = fn; } },
     onCreated: { addListener: (fn) => { tabCreatedListener = fn; } },
+  },
+  webNavigation: {
+    onCreatedNavigationTarget: { addListener: (fn) => { navigationTargetListener = fn; } },
   },
   tabGroups: {
     get: async (id) => {
@@ -1474,6 +1491,45 @@ test("a tab opened from an agent tab with no recent agent action stays the user'
   await call("close_all_tabs", { sessionId: "idle" });
   assert.ok(tabs.has(child), "cleanup left the user's tab open");
   tabs.delete(child);
+});
+
+// The agent works in background tabs, and the opener Chrome gives a new tab is
+// the active one: the agent's own tabs were left open, and others' were claimed.
+test("a tab opened from a background agent tab is the task's, whichever tab is active", async () => {
+  const clickIn = async (tabId, sessionId) => {
+    pageEval = () => ({ result: { value: { ok: true, tag: "a", x: 5, y: 5 } } });
+    await callAndWait("click", { tabId, index: 1, sessionId });
+    pageEval = () => ({ result: { value: {} } });
+  };
+  const users = makeTab({ url: "https://mail.example/", active: true });
+  const parent = (await call("open_tab", { url: "https://shop.example/help", sessionId: "behind" })).tabId;
+  const other = (await call("open_tab", { url: "https://other.example/", sessionId: "beside" })).tabId;
+  await clickIn(parent, "behind");
+  await clickIn(other, "beside");
+  const children = [
+    openChild(parent, { activeTabId: users.id }),
+    openChild(parent, { activeTabId: undefined }), // a popup window
+    openChild(parent, { activeTabId: other }),
+  ];
+  const mine = (await call("list_tabs", { sessionId: "behind" })).tabs.map((tab) => tab.tabId);
+  assert.deepEqual([...mine], [parent, ...children]);
+  const theirs = (await call("list_tabs", { sessionId: "beside" })).tabs.map((tab) => tab.tabId);
+  assert.deepEqual([...theirs], [other], "the task whose tab is active did not open it");
+  await call("close_all_tabs", { sessionId: "behind" });
+  assert.ok(children.every((id) => !tabs.has(id)), "cleanup closed them");
+  await call("close_all_tabs", { sessionId: "beside" });
+  tabs.delete(users.id);
+});
+
+test("a tab the user opens beside an agent tab in use stays the user's", async () => {
+  const active = (await call("open_tab", { url: "https://shop.example/help", sessionId: "front" })).tabId;
+  pageEval = () => ({ result: { value: { ok: true, tag: "a", x: 5, y: 5 } } });
+  await callAndWait("click", { tabId: active, index: 1, sessionId: "front" });
+  pageEval = () => ({ result: { value: {} } });
+  const users = openUserTab(active);
+  await call("close_all_tabs", { sessionId: "front" });
+  assert.ok(tabs.has(users), "cleanup left it open");
+  tabs.delete(users);
 });
 
 test("a child of another task's tab is not claimed by this one", async () => {

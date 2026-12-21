@@ -70,6 +70,8 @@ const cards = (html) => `<!doctype html><title>Cards</title><style>body{margin:0
   }
 </script>`;
 const PAGE_DRAFT = `<!doctype html><title>Draft</title><input aria-label="Name"><script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; });</script>`;
+const PAGE_OPENER = `<!doctype html><title>Opener</title><button onclick="window.open('/b?open')">Open</button><a href="/b?blank" target="_blank">Blank</a>
+  <button onclick="window.open('/b?popup', 'p', 'width=300,height=300')">Popup</button>`;
 const PAGE_EXPORTS = `<!doctype html><title>Exports</title><button onclick="location.href='/export'">Now</button>
   <button onclick="setTimeout(() => { location.href = '/export'; }, 3000)">Later</button><button onclick="window.open('/export')">New tab</button>`;
 const server = http.createServer((req, res) => {
@@ -78,7 +80,7 @@ const server = http.createServer((req, res) => {
   if (req.url.startsWith("/file.txt")) { res.setHeader("content-type", "text/plain"); res.setHeader("content-disposition", 'attachment; filename="report.txt"'); return res.end("quarterly report\n"); }
   if (req.url.startsWith("/api/items")) { res.setHeader("content-type", "application/json"); return res.end(JSON.stringify({ items: [1, 2, 3], name: "probe" })); }
   res.setHeader("content-type", "text/html");
-  const page = { "/draft": PAGE_DRAFT, "/cards": cards(false), "/cards-html": cards(true), "/exports": PAGE_EXPORTS }[req.url];
+  const page = { "/draft": PAGE_DRAFT, "/cards": cards(false), "/cards-html": cards(true), "/exports": PAGE_EXPORTS, "/opener": PAGE_OPENER }[req.url];
   res.end(page ?? (req.url.startsWith("/b") ? PAGE_B : PAGE_A));
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -335,6 +337,25 @@ await check("a download by button is this tab's own, and takes the name asked fo
   assert.match(later.text ?? later.error, /^downloaded april\.csv/);
   const user = await sweval(`chrome.downloads.search({ id: ${theirs} }).then(([d]) => d && [d.state, d.filename].join(" "))`);
   assert.match(user ?? "gone", /^complete .*users-own\.zip$/);
+});
+await check("tabs a background tab's clicks open are the task's, and go with it", async () => {
+  const { id, at } = await openPage("/opener");
+  assert.equal(await sweval(`chrome.tabs.get(${id}).then((tab) => tab.active)`), false, "the agent's tab is in the background");
+  const children = [];
+  for (const label of [/^Open/, /^Blank/, /^Popup/]) {
+    const before = await sweval("chrome.tabs.query({}).then((all) => all.map((tab) => tab.id))");
+    const clicked = await call("click", { tabId: id, index: at(label) });
+    assert.ok(!clicked.error, clicked.error);
+    await sleep(500);
+    const opened = (await sweval("chrome.tabs.query({}).then((all) => all.map((tab) => tab.id))")).filter((tab) => !before.includes(tab));
+    assert.equal(opened.length, 1, `${label} opened a tab`);
+    children.push(opened[0]);
+  }
+  const listed = (await call("list_tabs", {})).tabs.map((tab) => tab.tabId);
+  assert.ok(children.every((child) => listed.includes(child)), `${children} in ${listed}`);
+  await call("close_all_tabs", {});
+  const left = await sweval("chrome.tabs.query({}).then((all) => all.map((tab) => tab.id))");
+  assert.ok(!children.some((child) => left.includes(child)), "cleanup closed them");
 });
 await check("click count / button validation", async () => {
   const { id: tabId } = await openPage("/b");

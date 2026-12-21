@@ -11,6 +11,7 @@
     "debugger",
     "nativeMessaging",
     "scripting",
+    "webNavigation",
     "alarms",
     "storage",
     "downloads"

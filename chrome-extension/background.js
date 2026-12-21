@@ -574,10 +574,15 @@ function noteAgentInput(clientId, tabId) {
 
 /// Take ownership of a tab the agent's own action opened. It is agent-created,
 /// not adopted, so the task's cleanup closes it like any tab it opened itself.
-function claimChildTab(tab) {
-  const openerId = tab.openerTabId;
-  if (typeof tab.id !== "number" || typeof openerId !== "number") return;
-  if (tabOwner.has(tab.id)) return;
+///
+/// Which tab opened it is what chrome.webNavigation says. A new tab's
+/// openerTabId is the tab that was active at the time (none for a popup): for an
+/// agent working in a background tab that is the user's tab, so its new tabs
+/// were not claimed, and one the user opened with Ctrl+T beside an active agent
+/// tab was.
+function claimChildTab({ tabId, sourceTabId: openerId }) {
+  if (typeof tabId !== "number" || typeof openerId !== "number") return;
+  if (tabOwner.has(tabId)) return;
   const input = agentInputAt.get(openerId);
   if (!input || Date.now() - input.at > CHILD_TAB_WINDOW_MS) return;
   const clientId = tabOwner.get(openerId);
@@ -586,18 +591,18 @@ function claimChildTab(tab) {
   // Ownership is recorded now, synchronously, so a list_tabs or cleanup that is
   // already queued sees the child; grouping waits its turn in the task's queue.
   const state = clientState(clientId);
-  state.tabs.add(tab.id);
-  tabOwner.set(tab.id, clientId);
+  state.tabs.add(tabId);
+  tabOwner.set(tabId, clientId);
   void persistOwnedState();
-  keepBadged(tab.id);
+  keepBadged(tabId);
   void enqueue(clientId, async () => {
-    if (tabOwner.get(tab.id) !== clientId) return;
+    if (tabOwner.get(tabId) !== clientId) return;
     try {
-      await ensureGroup(clientId, tab.id);
+      await ensureGroup(clientId, tabId);
     } catch {
       // A popup window cannot hold a tab group. The tab is still the task's,
       // and cleanup closes it wherever it is.
-      await markTab(tab.id).catch(() => {});
+      await markTab(tabId).catch(() => {});
     }
   }).catch(() => {});
 }
@@ -6468,7 +6473,7 @@ async function handleCommand(msg, replyPort) {
   }
 }
 
-chrome.tabs.onCreated.addListener(claimChildTab);
+chrome.webNavigation.onCreatedNavigationTarget.addListener(claimChildTab);
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   siteFavicons.delete(tabId);
