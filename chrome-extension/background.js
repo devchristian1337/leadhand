@@ -434,7 +434,12 @@ async function ensureGroup(clientId, tabId) {
       }
     }
     if (state.groupId === null) {
-      state.groupId = await chrome.tabs.group({ tabIds: [tabId] });
+      // Without a windowId Chrome makes the group in the current window, which
+      // is whichever one had focus last: a popup or an installed web app's
+      // window refuses it, and another normal window would take the tab away
+      // from where it is. The group goes in the tab's own window.
+      const { windowId } = await chrome.tabs.get(tabId);
+      state.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
       await chrome.tabGroups.update(state.groupId, {
         title: state.sessionId ? `${GROUP_TITLE} · ${state.sessionId}` : GROUP_TITLE,
         color: groupColorFor(clientId),
@@ -777,12 +782,81 @@ async function releaseTab(clientId, tabId) {
   return { released: tabId, clientId, handedOff };
 }
 
+// chrome.tabs.remove answers when the tab is gone, not when it was asked to
+// close. A page with a beforeunload handler that someone has typed or clicked
+// in answers with "Leave site?" instead, and then the promise waits for as long
+// as the dialog does; when the answer is Stay it never settles at all. So a
+// close is bounded, and stops waiting as soon as the dialog opens.
+const CLOSE_TIMEOUT_MS = 5000;
+/** A close that timed out with no dialog seen may still finish. A tab that goes later than this was closed by something else. */
+const CLOSE_LATE_MS = 60_000;
+/**
+ * tabId → the close the agent asked for and Chrome has not finished, so that a
+ * tab that goes once its dialog is accepted is logged as closed by the agent
+ * and not as closed behind its back.
+ *
+ * @type {Map<number, { clientId: string, reason: string, tab: object|null, at: number, dialog?: object }>}
+ */
+const closing = new Map();
+
+/// Close one agent tab. Null once it is gone; otherwise why it is still open.
+/// The tab stays the task's until it has really gone: forgotten first, a tab
+/// whose page objected was nobody's, and its dialog could not be answered.
+async function closeTab(clientId, tabId, reason) {
+  const open = dialogs.get(tabId);
+  // Asked again while the first "Leave site?" is still up: nothing would come
+  // of another close until that is answered. (Any other dialog goes with the tab.)
+  if (open?.type === "beforeunload") return { tabId, why: closeDialogWhy(tabId, open) };
+  const tab = await withDeadline(chrome.tabs.get(tabId), "tab lookup").catch(() => null);
+  const entry = { clientId, reason, tab, at: Date.now() };
+  closing.set(tabId, entry);
+  const removal = chrome.tabs.remove(tabId);
+  try {
+    await withDeadline(whileNoDialog(tabId, removal).catch((error) => {
+      if (error?.dialog && error.dialog.type !== "beforeunload") return removal;
+      throw error;
+    }), "closing the tab", CLOSE_TIMEOUT_MS);
+  } catch (error) {
+    if (error?.dialog) {
+      entry.dialog = error.dialog;
+      return { tabId, title: tab?.title, url: tab?.url, why: closeDialogWhy(tabId, error.dialog) };
+    }
+    const still = await withDeadline(chrome.tabs.get(tabId), "tab lookup").catch(() => null);
+    if (still) {
+      const late = /timed out$/.test(error?.message ?? "");
+      if (!late) closing.delete(tabId);
+      return {
+        tabId, title: still.title, url: still.url,
+        why: late
+          ? `Chrome did not close it within ${CLOSE_TIMEOUT_MS / 1000} s. It may be showing a "Leave site?" dialog ` +
+            "that opened without the agent attached to the tab, which only the user can answer in Chrome, or its page is not answering"
+          : `Chrome refused to close it (${error?.message || error})`,
+      };
+    }
+    // Gone already: the user closed it in the same moment.
+  }
+  closing.delete(tabId);
+  // tabs.onRemoved usually got here first and did the bookkeeping.
+  if (tabOwner.get(tabId) === clientId) {
+    const noted = noteClosed(clientId, tabId, reason, tab ?? {});
+    forgetTab(clientId, tabId);
+    await noted;
+  }
+  return null;
+}
+
+function closeDialogWhy(tabId, dialog) {
+  return `its page may hold unsaved changes and asks before it closes (JavaScript beforeunload dialog ${dialog.id}). ` +
+    `Answer with browser_handle_dialog, tab_id=${tabId}, dialog_id=${dialog.id}: accept closes the tab and discards ` +
+    "the changes, dismiss keeps it open";
+}
+
 /// Close a captured set of one client's agent tabs. Only mutates that client's
 /// ownership so a peer MCP client's tabs survive.
 async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_all_tabs") {
   const state = clients.get(clientId);
   let released = 0;
-  let closed = 0;
+  const closes = [];
   for (const id of ids) {
     if (tabOwner.get(id) !== clientId) continue;
     // An adopted tab is the user's. Cleanup hands it back; it is never closed,
@@ -795,18 +869,13 @@ async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_al
       released += 1;
       continue;
     }
-    closed += 1;
-    await noteClosed(clientId, id, reason);
-    if (state) state.tabs.delete(id);
-    tabOwner.delete(id);
-    attached.delete(id);
-    forgetPage(id);
-    try {
-      await chrome.tabs.remove(id);
-    } catch {
-      // Already closed by the user; nothing to do.
-    }
+    // Side by side, so one tab that will not close costs its own deadline and
+    // neither holds up the others nor adds to theirs.
+    closes.push(closeTab(clientId, id, reason).catch((error) => ({ tabId: id, why: String(error?.message ?? error) })));
   }
+  const outcomes = await Promise.all(closes);
+  const stayedOpen = outcomes.filter(Boolean);
+  const closed = outcomes.length - stayedOpen.length;
   if (state && expectedGroupId !== null && state.groupId === expectedGroupId) {
     try {
       const remaining = await chrome.tabs.query({ groupId: expectedGroupId });
@@ -830,12 +899,23 @@ async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_al
     clients.delete(clientId);
   }
   await persistOwnedState();
-  return { closed, released, clientId };
+  return { closed, released, clientId, ...(stayedOpen.length ? { stayedOpen } : {}) };
 }
 
 async function closeAllTabs(clientId, reason = "close_all_tabs") {
   const state = clientState(clientId);
   return closeOwnedTabs(clientId, Array.from(state.tabs), state.groupId, reason);
+}
+
+/// browser_close_all_tabs when a tab would not close. An error, because the
+/// servers word a result from its counts alone and would call this cleaned up.
+function stayedOpenError({ closed, released, stayedOpen }) {
+  const done = [closed ? `closed ${closed}` : "", released ? `released ${released} of the user's` : ""].filter(Boolean).join(", ");
+  return new Error(
+    `${done ? `${done}, but ` : ""}${stayedOpen.length === 1 ? "1 agent tab is" : `${stayedOpen.length} agent tabs are`} ` +
+      `still open and still this task's: ${stayedOpen.map((tab) =>
+        `tab ${tab.tabId}${tab.title ? ` "${String(tab.title).slice(0, 80)}"` : ""}${tab.url ? ` [${redactUrl(tab.url)}]` : ""} — ${tab.why}`).join("; ")}`,
+  );
 }
 
 function assertOwned(clientId, tabId) {
@@ -1099,12 +1179,12 @@ async function tabFrames(tabId) {
 
 /// Evaluate in one of the tab's documents. `frame` is undefined (or the main
 /// frame) for the page itself.
-async function evaluateIn(tabId, frame, params) {
-  if (!frame || frame.main) return send(tabId, "Runtime.evaluate", params);
-  if (!frame.world) return send(tabId, "Runtime.evaluate", params, frame.session);
+async function evaluateIn(tabId, frame, params, deadline = undefined) {
+  if (!frame || frame.main) return send(tabId, "Runtime.evaluate", params, undefined, deadline);
+  if (!frame.world) return send(tabId, "Runtime.evaluate", params, frame.session, deadline);
   const world = await send(tabId, "Page.createIsolatedWorld",
     { frameId: frame.id, worldName: FRAME_WORLD, grantUniveralAccess: false }, frame.session);
-  return send(tabId, "Runtime.evaluate", { ...params, contextId: world.executionContextId }, frame.session);
+  return send(tabId, "Runtime.evaluate", { ...params, contextId: world.executionContextId }, frame.session, deadline);
 }
 
 /**
@@ -1540,6 +1620,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
   if (tabId === undefined || !attached.has(tabId)) return;
   if (method.startsWith("Target.")) return onTargetEvent(source, method, params);
+  // Also from a frame's own session, which reports them while a press is watched.
+  if (method === "Page.downloadWillBegin" || method === "Page.windowOpen") return downloadPresses.get(tabId)?.began(params?.url, method === "Page.windowOpen");
   // A frame's own session reports nothing else the extension listens for.
   if (source.sessionId) return;
   if (method === "Page.javascriptDialogOpening") {
@@ -1558,6 +1640,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     // Answered by the agent, by the user in Chrome, or closed by a navigation.
     // What the user typed into a prompt is never kept.
     const dialog = dialogs.get(tabId);
+    // "Stay" on a tab the agent was closing ends that close.
+    if (params?.result !== true && closing.get(tabId)?.dialog) closing.delete(tabId);
     if (dialog) {
       dialogs.delete(tabId);
       closedDialogs.set(tabId, { ...dialog, accepted: params?.result === true, byAgent: false });
@@ -1673,8 +1757,13 @@ function withDeadline(promise, what, ms = DEBUGGER_TIMEOUT_MS) {
 }
 
 /// One DevTools command for a tab, or with `session` for one of its frames
-/// from another site (see "frames").
-async function send(tabId, method, params = {}, session = undefined) {
+/// from another site (see "frames"). `deadline` is for the one command whose
+/// caller sets its own limit (browser_evaluate). An error for running out of
+/// time says how in `late`: the command was not answered, or Chrome stopped
+/// the script.
+async function send(tabId, method, params = {}, session = undefined, deadline = DEBUGGER_TIMEOUT_MS) {
+  let limit;
+  let sentAt;
   try {
     await withDeadline(attach(tabId), "attaching to the tab");
     // A page paused behind a dialog answers nothing; say so at once instead of
@@ -1682,11 +1771,15 @@ async function send(tabId, method, params = {}, session = undefined) {
     const pending = dialogs.get(tabId);
     if (pending) throw dialogPendingError(tabId, pending);
     const bounded = method === "Runtime.evaluate" ? { timeout: EVALUATE_TIMEOUT_MS, ...params } : params;
-    return await withDeadline(whileNoDialog(tabId, chrome.debugger.sendCommand(debuggee(tabId, session), method, bounded)), method);
+    limit = bounded.timeout;
+    sentAt = Date.now();
+    return await withDeadline(whileNoDialog(tabId, chrome.debugger.sendCommand(debuggee(tabId, session), method, bounded)), method, deadline);
   } catch (error) {
     if (error?.dialog) throw error;
     const message = error?.message || "";
-    const stopped = /Execution was terminated/.test(message);
+    // Chrome 159 calls a script it stopped at its limit an "Internal error".
+    const stopped = /Execution was terminated/.test(message) ||
+      (method === "Runtime.evaluate" && /Internal error/.test(message) && Date.now() - sentAt >= limit);
     if (!stopped && !/timed out$/.test(message)) throw error;
     // Chrome's own view of the tab often still answers when its page does not.
     // Read it only: never activate, reload or discard a tab that may hold a draft.
@@ -1695,9 +1788,9 @@ async function send(tabId, method, params = {}, session = undefined) {
       ? ` (Chrome reports the tab ${tab.discarded ? "discarded" : tab.frozen ? "frozen" : tab.status || "open"})`
       : "";
     const what = stopped
-      ? `${method} was stopped: the page was still busy after ${EVALUATE_TIMEOUT_MS / 1000} s`
+      ? `${method} was stopped: the page was still busy after ${limit / 1000} s`
       : `${message}: the page did not answer within ${DEBUGGER_TIMEOUT_MS / 1000} s`;
-    throw new Error(
+    const failure = new Error(
       `${what}${state}. ` +
         "Whether the action took effect is unknown, so it was not retried: look at the page " +
         "before doing it again (browser_screenshot still takes a frame while the page does not answer; " +
@@ -1705,6 +1798,8 @@ async function send(tabId, method, params = {}, session = undefined) {
         "Chrome of memory; close finished ones. A JavaScript dialog that opened before the agent attached " +
         "to the tab also pauses the page without being reported; only the user can answer it in Chrome.",
     );
+    if (method === "Runtime.evaluate" && (stopped || message === `${method} timed out`)) failure.late = stopped ? "stopped" : "unanswered";
+    throw failure;
   }
 }
 
@@ -3085,6 +3180,7 @@ const KEY_ALIASES = {
   up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight",
   arrowup: "ArrowUp", arrowdown: "ArrowDown", arrowleft: "ArrowLeft", arrowright: "ArrowRight",
   space: " ", spacebar: " ",
+  ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${i + 1}`, `F${i + 1}`])),
 };
 /** US-layout punctuation: [windowsVirtualKeyCode, code]. */
 const PUNCTUATION = {
@@ -3097,6 +3193,8 @@ const SHIFTED = {
   "!": "1", "@": "2", "#": "3", $: "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
   _: "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "~": "`",
 };
+/** The same table the other way: what each of those keys types with Shift held. */
+const SHIFTED_BY_KEY = Object.fromEntries(Object.entries(SHIFTED).map(([char, plain]) => [plain, char]));
 /**
  * On macOS a key's editing action comes from the Cocoa key bindings, which
  * events sent through DevTools skip; without these commands Cmd+A selects
@@ -3177,7 +3275,9 @@ function resolveKeyPress(rawKey, rawModifiers, mac) {
     key = named;
     [vk, code, text] = NAMED_KEYS[named];
   } else if ([...keyName].length === 1) {
-    const char = keyName;
+    // Shift+1 is the key press that types "!", and a page listening for "?" is
+    // sent "?" by Shift+/: the character is what Shift makes of the key.
+    const char = (bits & MODIFIER_BITS.Shift && SHIFTED_BY_KEY[keyName]) || keyName;
     const base = SHIFTED[char];
     if (base) bits |= MODIFIER_BITS.Shift;
     const plain = base ?? char;
@@ -4149,8 +4249,66 @@ async function uploadFiles(tabId, index, paths, access) {
 }
 
 async function navigate(tabId, url) {
-  await chrome.tabs.update(tabId, { url });
+  await leavePage(tabId, () => chrome.tabs.update(tabId, { url }), redactUrl(url));
   return { tabId, url };
+}
+
+/// Past this, a page that has not answered is busy, not asking anything.
+const LEAVE_PROBE_MS = 1000;
+/// For Chrome to pass the request to leave on to the page.
+const LEAVE_SETTLE_MS = 50;
+
+/**
+ * Do something that takes a tab off its page (a new address, back, forward,
+ * reload), and fail if the page asked "Leave site?" instead: Chrome accepts the
+ * request either way, and the tab stays where it is until that is answered.
+ *
+ * Nothing says a page has let go before the next one commits, which on a slow
+ * server is seconds, so this does not wait for that. Chrome lets a page ask only
+ * once it has been used (clicked, typed in, or read by the agent, whose scripts
+ * count as use), so any other page costs one short question; on one that has, a
+ * script sent after the request is answered once the page's beforeunload
+ * handlers have run, and not at all while a dialog is open.
+ */
+async function leavePage(tabId, leave, where) {
+  // Only an attached tab reports its dialogs. The user's own tab, taken over a
+  // moment ago with a draft in it, is the one most likely to have one.
+  await withDeadline(attach(tabId), "attaching to the tab", LEAVE_PROBE_MS).catch(() => {});
+  const ask = (expression, session) => withDeadline(
+    chrome.debugger.sendCommand(debuggee(tabId, session), "Runtime.evaluate", { expression, returnByValue: true, timeout: LEAVE_PROBE_MS }),
+    "asking the page", LEAVE_PROBE_MS).then((res) => res?.result?.value);
+  const used = attached.has(tabId) &&
+    await ask("!navigator.userActivation || navigator.userActivation.hasBeenActive").catch(() => true) !== false;
+  let dialog = null;
+  try {
+    // One watch over all of it: the dialog can open before Chrome has answered
+    // the request that led to it, or at any point after.
+    await whileNoDialog(tabId, (async () => {
+      await leave();
+      if (!used) return;
+      const answered = () =>
+        Promise.all([undefined, ...(childSessions.get(tabId)?.keys() ?? [])].map((session) => ask("1", session).catch(() => {})));
+      // Asked twice: the first script can overtake the request to leave, the
+      // second, a moment later, cannot.
+      await answered();
+      await sleep(LEAVE_SETTLE_MS);
+      await answered();
+    })());
+  } catch (error) {
+    if (!error?.dialog) throw error;
+    dialog = error.dialog;
+  }
+  // An alert the next page opened at once is that page's, and is reported as such.
+  if (dialog?.type !== "beforeunload") return;
+  const tab = await withDeadline(chrome.tabs.get(tabId), "tab lookup").catch(() => null);
+  const error = new Error(
+    `tab ${tabId} has not left ${tab?.url ? redactUrl(tab.url) : "its page"}: the page may hold unsaved changes and asked ` +
+      `before leaving (JavaScript beforeunload dialog ${dialog.id}). It is paused until that is answered. ` +
+      `browser_handle_dialog with dialog_id=${dialog.id} answers it: accept goes on to ${where} and discards the changes, ` +
+      "dismiss stays on the page",
+  );
+  error.dialog = dialog;
+  throw error;
 }
 
 /// Back, forward or reload. The page history entry is looked up first so the
@@ -4160,7 +4318,7 @@ async function moveInHistory(clientId, p, action) {
   if (action === "reload") {
     await checkTab(clientId, tabId, p.sites, "open");
     const tab = await chrome.tabs.get(tabId);
-    await chrome.tabs.reload(tabId);
+    await leavePage(tabId, () => chrome.tabs.reload(tabId), "the reloaded page");
     return { tabId, url: tab.url, action, text: `reloaded tab ${tabId} (${redactUrl(tab.url)})` };
   }
   const history = await send(tabId, "Page.getNavigationHistory");
@@ -4170,7 +4328,7 @@ async function moveInHistory(clientId, p, action) {
     throw new Error(`tab ${tabId} has no ${action === "back" ? "earlier" : "later"} page in its history; nothing changed`);
   }
   await checkSite(clientId, entry.url, p.sites, "open");
-  await send(tabId, "Page.navigateToHistoryEntry", { entryId: entry.id });
+  await leavePage(tabId, () => send(tabId, "Page.navigateToHistoryEntry", { entryId: entry.id }), redactUrl(entry.url));
   return { tabId, url: entry.url, action, text: `went ${action} in tab ${tabId} to ${redactUrl(entry.url)}${entry.title ? ` ("${entry.title.slice(0, 80)}")` : ""}` };
 }
 
@@ -5361,6 +5519,99 @@ async function scrollTab(tabId, p) {
   return { text: `${what} in tab ${tabId}${at.label ? ` at ${at.label}` : ""}: ${line}${grew}`, position: state };
 }
 
+/**
+ * Where one end of a drag is now, without scrolling anything: a point in its
+ * own document where the element itself is what the pointer would touch, or why
+ * there is none. Its centre first, then points around it, for an element partly
+ * under a sticky header or cut off by the container that scrolls it.
+ */
+const DRAG_END_JS = (index) => `(() => {
+  const dom = (${pageDomInPage.toString()})();
+  const el = dom.byIndex(${index});
+  if (!el) return { ok: false, reason: 'element ${index} is no longer on the page' };
+  const r = el.getBoundingClientRect();
+  const clean = (text) => String(text || '').replace(/\\s+/g, ' ').trim();
+  const points = [[0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75], [0.2, 0.2], [0.8, 0.8], [0.2, 0.8], [0.8, 0.2]]
+    .map(([fx, fy]) => [r.left + r.width * fx, r.top + r.height * fy])
+    .filter(([x, y]) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight);
+  if (!points.length) return { ok: true, why: 'it is outside the visible page' };
+  // An element that takes no pointer events (an icon in a drag handle) hands
+  // them to what is around it.
+  const passes = getComputedStyle(el).pointerEvents === 'none';
+  const own = (hit) => !!hit && (hit === el || dom.contains(el, hit) || (passes && dom.contains(hit, el)) ||
+    [...(el.labels || [])].some((label) => label === hit || dom.contains(label, hit)));
+  let cover = null;
+  for (const [x, y] of points) {
+    const hit = dom.hit(x, y);
+    if (own(hit)) return { ok: true, x, y };
+    cover = cover || hit;
+  }
+  const text = cover ? clean(cover.getAttribute('aria-label') || cover.innerText).slice(0, 40) : '';
+  return { ok: true, why: cover ? cover.tagName.toLowerCase() + (text ? ' "' + text + '"' : '') + ' is in front of it, or it is scrolled out of sight there'
+    : 'nothing is shown at its position' };
+})()`;
+
+/**
+ * What is at a viewport point, enough to tell whether scrolling put something
+ * else there: the element, its text and its box, and the same box for what it
+ * is in, so that one row of a list is told from the next.
+ */
+const POINT_MARK_JS = (x, y) => `(() => {
+  const dom = (${pageDomInPage.toString()})();
+  const at = dom.hit(${x}, ${y});
+  const boxes = [];
+  for (let el = at; el instanceof Element && boxes.length < 4; el = dom.parent(el)) {
+    const r = el.getBoundingClientRect();
+    boxes.push([el.tagName, Math.round(r.left), Math.round(r.top)].join(' '));
+  }
+  return { mark: JSON.stringify([boxes, String(at?.textContent || '').slice(0, 80)]) };
+})()`;
+
+/**
+ * Both ends of a drag, measured together. Each indexed end is scrolled into
+ * view, and scrolling the second can move the first, so nothing measured
+ * before the last scroll is used: pressed there, another element was dragged
+ * and the reply named the one asked for. When the two cannot be on screen at
+ * once nothing is pressed.
+ */
+async function dragEnds(tabId, p) {
+  const specs = [
+    { index: p.fromIndex, x: p.fromX, y: p.fromY, what: "drag start" },
+    { index: p.toIndex, x: p.toX, y: p.toY, what: "drop target" },
+  ];
+  // A point means what was there when the agent chose it.
+  const mark = (spec) => evaluateValue(tabId, POINT_MARK_JS(spec.x, spec.y), `${spec.what} failed`).then((at) => at.mark);
+  const mixed = (specs[0].index === undefined) !== (specs[1].index === undefined);
+  const point = mixed ? specs.find((spec) => spec.index === undefined) : null;
+  const pair = point && Number.isFinite(point.x) && Number.isFinite(point.y);
+  const before = pair ? await mark(point) : undefined;
+  const ends = [];
+  for (const spec of specs) ends.push(await pointFor(tabId, p, spec, spec.what));
+  const refuse = (label, why) => new Error(
+    `not dragged: ${label} cannot be reached — ${why}. Nothing was pressed. Both ends of a drag have to be on screen ` +
+      "at once: drag in shorter steps, onto something in between, or browser_scroll until both show",
+  );
+  const other = (i) => ends[1 - i].label;
+  for (const [i, spec] of specs.entries()) {
+    if (spec.index === undefined) continue;
+    const { frame, label } = ends[i];
+    const now = await evaluateValue(tabId, DRAG_END_JS(spec.index), `${spec.what} failed`, frame);
+    if (!now.ok) throw new Error(now.reason || `${spec.what} failed`);
+    if (now.why) throw refuse(label, `with ${other(i)} in view, ${now.why}`);
+    const at = await pointInPage(tabId, frame, now.x, now.y);
+    if (at.why) throw refuse(label, `with ${other(i)} in view, ${at.why}`);
+    Object.assign(ends[i], { x: at.x, y: at.y, local: { x: now.x, y: now.y } });
+  }
+  if (pair && (await mark(point)) !== before) {
+    const [at, moved] = point === specs[0] ? [ends[0], ends[1]] : [ends[1], ends[0]];
+    throw new Error(
+      `not dragged: bringing ${moved.label} into view scrolled the page, and ${at.label} is no longer what was at that ` +
+        `point. Nothing was pressed. Give ${at === ends[0] ? "from_index" : "to_index"} instead, or browser_scroll first and read the point again`,
+    );
+  }
+  return ends;
+}
+
 /** tabId → resolver for the next Input.dragIntercepted (see dragInTab). */
 const dragWaiters = new Map();
 
@@ -5373,10 +5624,9 @@ const dragWaiters = new Map();
 async function dragInTab(tabId, p) {
   const steps = p.steps ?? 12;
   if (!Number.isInteger(steps) || steps < 1 || steps > 50) throw new Error("steps must be an integer from 1 to 50");
-  const from = await pointFor(tabId, p, { index: p.fromIndex, x: p.fromX, y: p.fromY }, "drag start");
   if (p.fromIndex === undefined && p.fromX === undefined) throw new Error("give from_index, or from_x and from_y");
   if (p.toIndex === undefined && p.toX === undefined) throw new Error("give to_index, or to_x and to_y");
-  const to = await pointFor(tabId, p, { index: p.toIndex, x: p.toX, y: p.toY }, "drop target");
+  const [from, to] = await dragEnds(tabId, p);
   const mouse = (type, at, extra = {}) => send(tabId, "Input.dispatchMouseEvent", {
     type, x: at.x, y: at.y, button: type === "mouseMoved" && !extra.held ? "none" : "left",
     buttons: extra.held ? 1 : 0, ...(type !== "mouseMoved" ? { clickCount: 1 } : {}), pointerType: "mouse",
@@ -5620,6 +5870,10 @@ async function networkDetail(tabId, cap, p, maxChars) {
   return { text: lines.join("\n") };
 }
 
+const EVALUATE_MAX_MS = 10000;
+/** How much longer than Chrome's own stop the wait for an answer is. */
+const EVALUATE_SLACK_MS = 100;
+
 /** browser_evaluate: an expression in the page, gated by the host's policy check. */
 async function evaluateInTab(tabId, p) {
   if (p.evaluateAllowed !== true) {
@@ -5629,7 +5883,7 @@ async function evaluateInTab(tabId, p) {
     throw new Error("expression must be nonempty JavaScript of at most 20000 characters");
   }
   const timeout = p.timeoutMs ?? 5000;
-  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 10000) throw new Error("timeout_ms must be an integer from 0 to 10000");
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > EVALUATE_MAX_MS) throw new Error("timeout_ms must be an integer from 0 to 10000");
   const maxChars = p.maxChars ?? 10000;
   if (!Number.isInteger(maxChars) || maxChars < 100 || maxChars > 100000) throw new Error("max_chars must be an integer from 100 to 100000");
   let frame;
@@ -5639,13 +5893,28 @@ async function evaluateInTab(tabId, p) {
     frame = await liveFrameForIndex(tabId, p.index, p);
     prefix = `const el = (${pageDomInPage.toString()})().byIndex(${p.index}); if (!el) throw new Error('element ${p.index} is no longer on the page');\n`;
   }
-  // A function body so `el` is in scope and statements are allowed; the last
-  // expression is what the caller wrote, returned and awaited.
+  // A function body so `el` is in scope; what the caller wrote is returned and awaited.
   const expression = `(async () => { ${prefix}return (${p.expression}\n); })()`;
-  const res = await evaluateIn(tabId, frame, {
-    expression, returnByValue: true, awaitPromise: true, userGesture: false,
-    ...(timeout > 0 ? { timeout } : {}),
-  });
+  // Chrome's own `timeout` stops script that keeps running, and nothing else: an
+  // expression that awaits a promise has stopped running, so the wait for it is
+  // bounded here. A moment later than Chrome's, so that script Chrome stopped is
+  // usually reported as stopped (it can take Chrome longer). 0 leaves both to the limits every command has.
+  let res;
+  try {
+    res = await evaluateIn(tabId, frame, {
+      expression, returnByValue: true, awaitPromise: true, userGesture: false,
+      ...(timeout > 0 ? { timeout } : {}),
+    }, ...(timeout > 0 ? [timeout + EVALUATE_SLACK_MS] : []));
+  } catch (error) {
+    if (!error?.late || timeout === 0) throw error;
+    throw new Error(
+      error.late === "stopped"
+        ? `the expression was still running after ${timeout} ms (timeout_ms), so Chrome stopped it. What it had already done stays done`
+        : `the expression gave no result within ${timeout} ms (timeout_ms): a promise it waits for had not settled, or its ` +
+          "script was still running (Chrome stops that at the same limit). Requests and timers it started go on in the page. " +
+          (timeout < EVALUATE_MAX_MS ? `Pass a longer timeout_ms (up to ${EVALUATE_MAX_MS}), or look again later` : "Look again later"),
+    );
+  }
   if (res?.exceptionDetails) {
     const ex = res.exceptionDetails;
     throw new Error(`the expression threw: ${redactText(ex.exception?.description?.split("\n")[0] ?? ex.text ?? "error")}`);
@@ -5693,6 +5962,107 @@ function checkFilename(name) {
   return name.trim();
 }
 
+/**
+ * tabId → the browser_download press now waiting for its download.
+ *
+ * chrome.downloads reports every download in the profile and none of them with
+ * a tab, so "the next one to start" can be a file the user is saving, or another
+ * task's. What says a download is this press's, in the order it is trusted:
+ *
+ *   - Page.downloadWillBegin, which the pressed tab (and each of its frames)
+ *     reports for its own downloads, with the address;
+ *   - Page.windowOpen, for a button that opens the file in a new tab, which the
+ *     download then belongs to;
+ *   - failing both, a new tab the page opened since the press and a download
+ *     whose referrer, or address when it has none, is from a site shown in the
+ *     pressed tab (the address of a blob: names the site that made it).
+ *
+ * Anything else is left entirely alone: not waited for, cancelled or renamed.
+ *
+ * @type {Map<number, { began: (url: string|undefined, inNewTab: boolean) => void }>}
+ */
+const downloadPresses = new Map();
+const DOWNLOAD_START_MS = 10000;
+/** How long a file name decision waits to hear whose download it is. */
+const DOWNLOAD_CLAIM_MS = 500;
+
+/// Press an element and find the download it starts: { item, others }, with a
+/// null item when none came. With `filename`, the download is given that name
+/// as Chrome asks for one. That question goes to every extension that listens,
+/// for every download, and holds the download until it is answered, so the
+/// listener is only there while this press is being watched, and answers "no
+/// opinion" for any download but its own. `done` takes it away again.
+async function pressForDownload(tabId, frames, filename, press) {
+  const urls = new Set();
+  const seen = [];
+  const others = new Set();
+  let opened = false;
+  let own = null;
+  let found;
+  const whenFound = new Promise((resolve) => { found = resolve; });
+  const sites = new Set(frames.map((frame) => originOf(frame.url)).filter((origin) => /^https?:/.test(origin)));
+  // A tab opened blank and then sent to the file gives no referrer.
+  const mine = (item) => urls.has(item.url) || urls.has(item.finalUrl) ||
+    (opened && sites.has(originOf(item.referrer || String(item.url).replace(/^blob:/, ""))));
+  const check = () => {
+    own ??= seen.find(mine) ?? null;
+    if (own) found(own);
+  };
+  const created = (item) => { seen.push(item); others.add(item.id); check(); };
+  const naming = (item, suggest) => {
+    void (async () => {
+      const deadline = Date.now() + DOWNLOAD_CLAIM_MS;
+      while (!own && !mine(item) && Date.now() < deadline) await sleep(25);
+      if (own ? own.id === item.id : mine(item)) suggest({ filename, conflictAction: "uniquify" });
+      else suggest();
+    })();
+    return true; // Answered above, once it is known whose download this is.
+  };
+  const namer = filename !== undefined ? chrome.downloads.onDeterminingFilename : undefined;
+  downloadPresses.set(tabId, {
+    began: (url, inNewTab) => {
+      if (url) urls.add(url);
+      if (inNewTab) opened = true;
+      check();
+    },
+  });
+  chrome.downloads.onCreated.addListener(created);
+  namer?.addListener(naming);
+  // The tab's own session reports the page and its same-site frames. A frame
+  // from another site reports to its own, where the Page domain is off.
+  const sessions = [...(childSessions.get(tabId)?.keys() ?? [])];
+  const page = (session, on) => withDeadline(
+    chrome.debugger.sendCommand({ tabId, sessionId: session }, on ? "Page.enable" : "Page.disable"), "Page domain", WATCH_TIMEOUT_MS).catch(() => {});
+  const stopNaming = () => namer?.removeListener(naming);
+  let timer;
+  try {
+    await Promise.all(sessions.map((session) => page(session, true)));
+    timer = setTimeout(() => found(null), DOWNLOAD_START_MS);
+    await press();
+    const item = await whenFound;
+    if (item) others.delete(item.id);
+    else stopNaming();
+    return { item, others: others.size, done: stopNaming };
+  } catch (error) {
+    stopNaming();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    chrome.downloads.onCreated.removeListener(created);
+    downloadPresses.delete(tabId);
+    void Promise.all(sessions.filter((session) => childSessions.get(tabId)?.has(session)).map((session) => page(session, false)));
+  }
+}
+
+/// Whether a saved file has the name asked for, "report (1).csv" for
+/// "report.csv" included: Chrome numbers a name that is taken.
+function hasName(name, wanted) {
+  if (name === wanted) return true;
+  const dot = wanted.lastIndexOf(".");
+  const [stem, ext] = dot > 0 ? [wanted.slice(0, dot), wanted.slice(dot)] : [wanted, ""];
+  return name.startsWith(`${stem} (`) && name.endsWith(`)${ext}`) && /^\d+$/.test(name.slice(stem.length + 2, name.length - ext.length - 1));
+}
+
 const downloadItem = async (id) => (await chrome.downloads.search({ id }))[0];
 
 function describeDownload(item) {
@@ -5727,6 +6097,7 @@ async function downloadInTab(clientId, p) {
   const start = Date.now();
   let id;
   let source;
+  let stopNaming = null;
   if (p.url !== undefined) {
     if (typeof p.url !== "string" || !/^(https?|data):/i.test(p.url)) throw new Error("url must be an http, https or data address");
     await checkSite(clientId, p.url, p.sites, "download from");
@@ -5741,26 +6112,24 @@ async function downloadInTab(clientId, p) {
       source = found.href;
     } else {
       // A button (or a blob: link) that makes the page start the download:
-      // press it and take the download Chrome creates within a few seconds.
-      const created = new Promise((resolve) => {
-        const timer = setTimeout(() => { chrome.downloads.onCreated.removeListener(seen); resolve(null); }, 10000);
-        function seen(item) {
-          clearTimeout(timer);
-          chrome.downloads.onCreated.removeListener(seen);
-          resolve(item);
-        }
-        chrome.downloads.onCreated.addListener(seen);
-      });
+      // press it and take the download it starts within a few seconds.
+      const frames = await tabFrames(p.tabId).catch(() => []);
       noteAgentInput(clientId, p.tabId);
-      await clickElement(p.tabId, p.index, p);
-      const item = await created;
-      if (!item) throw new Error(`pressing [${p.index}] did not start a download within 10 s; nothing was saved`);
+      const { item, others, done } = await pressForDownload(p.tabId, frames, filename, () => clickElement(p.tabId, p.index, p));
+      if (!item) {
+        throw new Error(
+          `pressing [${p.index}] did not start a download within ${DOWNLOAD_START_MS / 1000} s; nothing was saved` +
+            (others ? `. ${others === 1 ? "Another download" : `${others} other downloads`} began in Chrome meanwhile that did not come from this tab, and ${others === 1 ? "was" : "were"} left alone` : ""),
+        );
+      }
+      stopNaming = done;
       id = item.id;
       const from = item.finalUrl || item.url;
       if (/^https?:/i.test(from)) {
         try {
           await checkSite(clientId, from, p.sites, "download from");
         } catch (error) {
+          stopNaming();
           await chrome.downloads.cancel(id).catch(() => {});
           await chrome.downloads.erase({ id }).catch(() => {});
           throw error;
@@ -5773,7 +6142,7 @@ async function downloadInTab(clientId, p) {
   }
   agentDownloads.set(id, { clientId, tabId: p.tabId, at: Date.now() });
   while (agentDownloads.size > DOWNLOAD_KEEP) agentDownloads.delete(agentDownloads.keys().next().value);
-  const { item, blocked } = await settleDownload(id, start + timeout);
+  const { item, blocked } = await settleDownload(id, start + timeout).finally(() => stopNaming?.());
   const d = describeDownload(item);
   if (blocked) {
     throw new Error(`Chrome flagged the download from ${d.source} as ${blocked}, so it was cancelled and not kept. Nothing was opened`);
@@ -5782,7 +6151,9 @@ async function downloadInTab(clientId, p) {
   if (item.state !== "complete") {
     return { text: `still downloading ${d.name} after ${Math.round(timeout / 1000)} s (${d.state}); browser_list_downloads shows how it ends`, id };
   }
-  return { text: `downloaded ${d.name} (${d.size}${item.mime ? `, ${item.mime}` : ""}) to ${d.path} from ${d.source}`, id, path: d.path };
+  // Another extension can have the last word on a name, and Chrome changes one it calls unsafe.
+  const renamed = filename !== undefined && !hasName(d.name, filename) ? `. Chrome did not use the file name ${JSON.stringify(filename)}` : "";
+  return { text: `downloaded ${d.name} (${d.size}${item.mime ? `, ${item.mime}` : ""}) to ${d.path} from ${d.source}${renamed}`, id, path: d.path };
 }
 
 async function listDownloads(clientId, p) {
@@ -5847,17 +6218,20 @@ const handlers = {
       userTabActive: !(now?.id !== undefined && tabOwner.get(now.id) === clientId),
     };
   },
-  close_all_tabs: async (p) => closeAllTabs(requireClientId(p)),
+  close_all_tabs: async (p) => {
+    const result = await closeAllTabs(requireClientId(p));
+    if (result.stayedOpen) throw stayedOpenError(result);
+    return result;
+  },
   close_tab: async (p) => {
     const clientId = requireClientId(p);
     assertOwned(clientId, p.tabId);
     // Closing a tab the user opened would destroy their work, so an adopted tab
     // is released instead. The reply says which happened.
     if (clientState(clientId).adopted.has(p.tabId)) return releaseTab(clientId, p.tabId);
-    await noteClosed(clientId, p.tabId, "close_tab");
-    forgetTab(clientId, p.tabId);
+    const stayed = await closeTab(clientId, p.tabId, "close_tab");
+    if (stayed) throw new Error(`tab ${p.tabId} is still open and still this task's: ${stayed.why}`);
     await persistOwnedState();
-    await chrome.tabs.remove(p.tabId);
     return { closed: p.tabId };
   },
   navigate: async (p) => {
@@ -6041,8 +6415,9 @@ async function handleCommand(msg, replyPort) {
       const owned = [...keys].filter((key) => key === processId ||
         clients.get(key)?.processId === processId);
       const results = await Promise.all(owned.map((key) => enqueue(key, () => closeAllTabs(key, "server_exit"))));
+      const stayedOpen = results.flatMap((r) => r.stayedOpen ?? []);
       return reply(replyPort, id, { closed: results.reduce((n, r) => n + r.closed, 0),
-        released: results.reduce((n, r) => n + r.released, 0) });
+        released: results.reduce((n, r) => n + r.released, 0), ...(stayedOpen.length ? { stayedOpen } : {}) });
     }
     const handler = handlers[command];
     if (!handler) throw new Error(`unknown command: ${command}`);
@@ -6100,13 +6475,17 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   agentInputAt.delete(tabId);
   forgetPage(tabId);
   forgetFrames(tabId);
+  const asked = closing.get(tabId);
+  closing.delete(tabId);
   if (!tabOwner.has(tabId) && !attached.has(tabId)) return;
   const clientId = tabOwner.get(tabId);
-  // The agent's own closes forget the tab first, so an owned tab that goes
-  // here was closed by the user, the page or Chrome. Its title and address
-  // are gone with it. An adopted tab was the user's to close.
+  // The agent's own close, finishing now or once its dialog was accepted. Any
+  // other owned tab that goes was closed by the user, the page or Chrome, and
+  // its title and address are gone with it. An adopted tab was the user's to close.
+  const ours = asked?.clientId === clientId && (asked.dialog || Date.now() - asked.at < CLOSE_LATE_MS);
   if (clientId && !clients.get(clientId)?.adopted.has(tabId)) {
-    void noteClosed(clientId, tabId, "outside", { title: "", url: "" });
+    if (ours) void noteClosed(clientId, tabId, asked.reason, asked.tab ?? {});
+    else void noteClosed(clientId, tabId, "outside", { title: "", url: "" });
   }
   if (clientId) {
     const state = clients.get(clientId);

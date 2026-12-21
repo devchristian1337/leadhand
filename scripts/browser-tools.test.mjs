@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 
 const at = process.argv.indexOf("--chrome");
 const CHROME = at > 0 ? process.argv[at + 1] : process.env.CHROME;
@@ -20,7 +21,7 @@ if (!CHROME) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const extDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-ext-"));
-fs.cpSync(new URL("../chrome-extension", import.meta.url).pathname, extDir, { recursive: true });
+fs.cpSync(fileURLToPath(new URL("../chrome-extension", import.meta.url)), extDir, { recursive: true });
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "cu-prof-"));
 // Downloads land in a scratch folder, never the user's own Downloads.
 const downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-dl-"));
@@ -57,11 +58,28 @@ const PAGE_A = `<!doctype html><title>Probe A</title><body style="margin:0;font:
   fetch('/api/items?token=SECRET').then(r => r.json()).then(j => window.items = j);
 </script></body>`;
 const PAGE_B = `<!doctype html><title>Probe B</title><body><h1>Page B</h1></body>`;
+// Thirty cards taller together than any window, each saying what is dragged where.
+const cards = (html) => `<!doctype html><title>Cards</title><style>body{margin:0}.c{height:80px;width:300px}</style><div id="l"></div><script>
+  window.log = [];
+  for (let i = 0; i < 30; i++) {
+    const c = document.createElement('div'); c.className = 'c'; c.tabIndex = 0; c.setAttribute('role', 'button'); c.textContent = 'Card ' + i; c.draggable = ${html};
+    c.onmousedown = () => log.push('press ' + i); c.onmouseup = () => log.push('release ' + i);
+    c.ondragstart = (e) => e.dataTransfer.setData('text/plain', String(i)); c.ondragover = (e) => e.preventDefault();
+    c.ondrop = (e) => { e.preventDefault(); log.push('drop ' + e.dataTransfer.getData('text/plain') + ' on ' + i); };
+    l.append(c);
+  }
+</script>`;
+const PAGE_DRAFT = `<!doctype html><title>Draft</title><input aria-label="Name"><script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; });</script>`;
+const PAGE_EXPORTS = `<!doctype html><title>Exports</title><button onclick="location.href='/export'">Now</button>
+  <button onclick="setTimeout(() => { location.href = '/export'; }, 3000)">Later</button><button onclick="window.open('/export')">New tab</button>`;
 const server = http.createServer((req, res) => {
+  if (req.url.startsWith("/export") && !req.url.startsWith("/exports")) { res.setHeader("content-type", "text/csv"); res.setHeader("content-disposition", 'attachment; filename="export-server.csv"'); return res.end("a,b\n"); }
+  if (req.url.startsWith("/users-own")) { res.setHeader("content-type", "application/zip"); res.setHeader("content-disposition", 'attachment; filename="users-own.zip"'); return res.end("zip"); }
   if (req.url.startsWith("/file.txt")) { res.setHeader("content-type", "text/plain"); res.setHeader("content-disposition", 'attachment; filename="report.txt"'); return res.end("quarterly report\n"); }
   if (req.url.startsWith("/api/items")) { res.setHeader("content-type", "application/json"); return res.end(JSON.stringify({ items: [1, 2, 3], name: "probe" })); }
   res.setHeader("content-type", "text/html");
-  res.end(req.url.startsWith("/b") ? PAGE_B : PAGE_A);
+  const page = { "/draft": PAGE_DRAFT, "/cards": cards(false), "/cards-html": cards(true), "/exports": PAGE_EXPORTS }[req.url];
+  res.end(page ?? (req.url.startsWith("/b") ? PAGE_B : PAGE_A));
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${server.address().port}`;
@@ -150,8 +168,15 @@ await check("evaluate gate, value, el, throw, timeout", async () => {
   assert.match(el.text, /Double me/, el.text);
   const thrown = await call("evaluate", { tabId, expression: "(() => { throw new Error('boom') })()", evaluateAllowed: true });
   assert.match(thrown.error, /threw: Error: boom/);
+  // timeout_ms bounds the wait for a promise, below and above what other commands get (6 s).
   const slow = await call("evaluate", { tabId, expression: "new Promise(r => setTimeout(r, 3000))", timeoutMs: 300, evaluateAllowed: true });
-  assert.ok(slow.error || /undefined/.test(slow.text), JSON.stringify(slow));
+  assert.match(slow.error ?? slow.text, /gave no result within 300 ms/);
+  const patient = await call("evaluate", { tabId, expression: "new Promise(r => setTimeout(() => r('late'), 7000))", timeoutMs: 10000, evaluateAllowed: true });
+  assert.match(patient.text ?? patient.error, /^string: "late"/);
+  const loop = await call("evaluate", { tabId, expression: "(() => { for (;;); })()", timeoutMs: 300, evaluateAllowed: true });
+  assert.match(loop.error ?? loop.text, /still running after 300 ms \(timeout_ms\), so Chrome stopped it|gave no result within 300 ms/);
+  const alive = await call("evaluate", { tabId, expression: "1 + 1", evaluateAllowed: true });
+  assert.match(alive.text ?? alive.error, /number: 2/, "the loop was not stopped");
 });
 await check("drag and drop (HTML5)", async () => {
   const dst = JSON.parse((await call("evaluate", { tabId, expression: "(() => { dst.scrollIntoView({block:'center'}); const r = dst.getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()", evaluateAllowed: true })).text.replace(/^object: /, ""));
@@ -252,7 +277,67 @@ await check("downloads: link by index, page-made blob by button, url, list", asy
   assert.match(list.text, /downloads the agent started: 3/, list.text);
   results.push("  downloads:\n    " + list.text.split("\n").join("\n    "));
 });
+const openPage = async (path) => {
+  const id = (await call("open_tab", { url: base + path })).tabId;
+  await sleep(400);
+  const page = await call("snapshot", { tabId: id });
+  return { id, at: (re) => page.elements.find((e) => re.test(e.label))?.i };
+};
+for (const [path, how] of [["/cards", "mouse"], ["/cards-html", "drag and drop"]]) {
+  await check(`drag onto a target out of view presses the element asked for (${how})`, async () => {
+    const { id } = await openPage(path);
+    const height = await sweval(`evaluateValue(${id}, "innerHeight", "no height")`);
+    // The first card that has to be scrolled to, and one too far to share the window with card 3.
+    const near = Math.ceil(height / 80);
+    const r = await call("drag", { tabId: id, fromIndex: 3, toIndex: near });
+    assert.match(r.text ?? r.error, new RegExp(`^dragged \\[3\\].* to \\[${near}\\].*\\(${how}`));
+    const log = await sweval(`evaluateValue(${id}, "log.join()", "no log")`);
+    assert.equal(log, how === "mouse" ? `press 3,release ${near}` : `press 3,drop 3 on ${near},release ${near}`);
+    const far = await call("drag", { tabId: id, fromIndex: 3, toIndex: 29 });
+    assert.match(far.error ?? far.text, /^not dragged: \[3\].*Nothing was pressed/);
+    assert.equal(await sweval(`evaluateValue(${id}, "log.join()", "no log")`), log, "something was pressed");
+    await call("close_tab", { tabId: id });
+  });
+}
+await check("a page that asks before leaving: navigate, close, stay, close all, leave", async () => {
+  const { id } = await openPage("/draft");
+  await call("click", { tabId: id, index: 0 });
+  await call("type", { tabId: id, text: "draft" });
+  for (const params of [{ url: base + "/b" }, { action: "reload" }]) {
+    const left = await call("navigate", { tabId: id, ...params });
+    assert.match(left.error ?? left.text, /^tab \d+ has not left .*\/draft: .*beforeunload dialog d\d+/);
+    const stay = await call("handle_dialog", { tabId: id, action: "dismiss" });
+    assert.ok(!stay.error, stay.error);
+  }
+  const closed = await call("close_tab", { tabId: id });
+  assert.match(closed.error ?? "closed", /is still open and still this task's: .*browser_handle_dialog/);
+  await call("handle_dialog", { tabId: id, action: "dismiss" });
+  const other = (await call("open_tab", { url: base + "/b", clientId: "probe" })).tabId;
+  const all = await call("close_all_tabs", {});
+  assert.match(all.error ?? "closed", new RegExp(`1 agent tab is still open and still this task's: tab ${id} "Draft"`));
+  assert.equal(await sweval(`chrome.tabs.get(${other}).then(() => "open", () => "closed")`), "closed");
+  const leave = await call("handle_dialog", { tabId: id, action: "accept" });
+  assert.ok(!leave.error, leave.error);
+  await sleep(300);
+  assert.equal(await sweval(`chrome.tabs.get(${id}).then(() => "open", () => "closed")`), "closed");
+  assert.match((await call("snapshot", { tabId: id })).error, /closed by browser_close_all_tabs/);
+});
+await check("a download by button is this tab's own, and takes the name asked for", async () => {
+  const { id, at } = await openPage("/exports");
+  const named = await call("download", { tabId: id, index: at(/^Now/), filename: "march.csv" });
+  assert.match(named.text ?? named.error, /^downloaded march\.csv/);
+  const tab = await call("download", { tabId: id, index: at(/^New tab/) });
+  assert.match(tab.text ?? tab.error, /^downloaded export-server.*\.csv/);
+  const pending = call("download", { tabId: id, index: at(/^Later/), filename: "april.csv" });
+  await sleep(1500);
+  const theirs = await sweval(`chrome.downloads.download({ url: ${JSON.stringify(base + "/users-own")} })`);
+  const later = await pending;
+  assert.match(later.text ?? later.error, /^downloaded april\.csv/);
+  const user = await sweval(`chrome.downloads.search({ id: ${theirs} }).then(([d]) => d && [d.state, d.filename].join(" "))`);
+  assert.match(user ?? "gone", /^complete .*users-own\.zip$/);
+});
 await check("click count / button validation", async () => {
+  const { id: tabId } = await openPage("/b");
   const r = await call("click", { tabId, x: 10, y: 10, clickCount: 4 });
   assert.match(r.error, /click_count must be 1, 2 or 3/);
   const b = await call("click", { tabId, x: 10, y: 10, button: "side" });

@@ -46,6 +46,19 @@ let pageEval = () => ({ result: { value: {} } });
 /** Window types by id (normal unless listed), the window new tabs land in, and a grouping failure to play. */
 const windowTypes = new Map();
 let createInWindow = 1;
+/** Where Chrome makes a tab group it is given no window for: the window that had focus last, whatever its type. */
+let currentWindow = 1;
+/**
+ * Pages someone has used that hold unsaved changes: they answer a close or a
+ * navigation with a beforeunload dialog. By tab id, what is waiting on it.
+ */
+const guarded = new Map();
+/** Whether each tab's page has been used (clicked, typed in): Chrome only lets such a page ask before leaving. */
+const usedPages = new Set();
+/** Every download in the profile, and what listens for them. */
+const downloads = new Map();
+const downloadListeners = { created: new Set(), naming: new Set() };
+const downloadLog = { cancelled: [], erased: [] };
 /** #118: Chrome runs the extension with no normal window open (profile chooser only). */
 let noNormalWindow = false;
 const normalWindowsOpened = [];
@@ -76,6 +89,43 @@ function makeTab({ url = "about:blank", title = "t", active = false, favIconUrl 
   const id = nextTabId++;
   tabs.set(id, { id, url, title, active, favIconUrl, windowId: 1, groupId: -1 });
   return tabs.get(id);
+}
+
+/**
+ * What Chrome does with a request that takes a tab off its page: `leave` runs
+ * at once, or when the page's "Leave site?" is accepted. The promise is that of
+ * chrome.tabs.remove, which settles with the tab gone and not before, so never
+ * when the answer is to stay.
+ */
+function leaving(id, leave) {
+  if (!guarded.has(id)) return Promise.resolve(leave());
+  return new Promise((resolve) => {
+    guarded.set(id, () => { guarded.delete(id); resolve(leave()); });
+    setImmediate(() => debuggerEventListener({ tabId: id }, "Page.javascriptDialogOpening",
+      { url: tabs.get(id).url, frameId: "F", message: "", type: "beforeunload", hasBrowserHandler: true, defaultPrompt: "" }));
+  });
+}
+
+/** Page.handleJavaScriptDialog on a page that `leaving` is waiting on. */
+function answerGuard(tabId, accept) {
+  const leave = guarded.get(tabId);
+  debuggerEventListener({ tabId }, "Page.javascriptDialogClosed", { frameId: "F", result: accept, userInput: "" });
+  if (accept) leave();
+}
+
+/** A download starting, as chrome.downloads reports it: no tab, whoever started it. */
+async function startDownload({ url, referrer = "", name }) {
+  const id = downloads.size + 1;
+  const item = { id, url, finalUrl: url, referrer, filename: "", state: "in_progress", danger: "safe", fileSize: 4, totalBytes: 4, bytesReceived: 0, mime: "text/csv" };
+  downloads.set(id, item);
+  for (const listener of [...downloadListeners.created]) listener({ ...item });
+  // Chrome holds the download until every listener has answered.
+  const suggestions = await Promise.all([...downloadListeners.naming].map((listener) => new Promise((resolve) => {
+    if (listener({ ...item, filename: name }, resolve) !== true) resolve();
+  })));
+  Object.assign(item, { filename: `C:\\Downloads\\${suggestions.findLast(Boolean)?.filename ?? name}` });
+  if (item.state === "in_progress") item.state = "complete";
+  return item;
 }
 
 const chrome = {
@@ -127,20 +177,31 @@ const chrome = {
       ),
     remove: async (id) => {
       if (!tabs.has(id)) throw new Error("gone");
-      removed.push(id);
-      tabs.delete(id);
+      return leaving(id, () => {
+        removed.push(id);
+        tabs.delete(id);
+        tabRemovedListener(id);
+      });
     },
-    update: async (id, props) => Object.assign(tabs.get(id), props),
-    group: async ({ tabIds, groupId }) => {
+    // Answers once the request is made, whether or not the page lets go.
+    update: async (id, props) => {
+      if (props.url === undefined) return Object.assign(tabs.get(id), props);
+      void leaving(id, () => Object.assign(tabs.get(id), props));
+      return tabs.get(id);
+    },
+    reload: async (id) => void leaving(id, () => {}),
+    // A new group goes in the window asked for, else in the current one, and
+    // its tabs move there. Only a normal window holds groups, and only tabs of
+    // normal windows can be moved.
+    group: async ({ tabIds, groupId, createProperties }) => {
       if (groupFailure) throw new Error(groupFailure);
-      for (const tabId of tabIds) {
-        if ((windowTypes.get(tabs.get(tabId).windowId) ?? "normal") !== "normal") {
-          throw new Error("Grouping is not supported by tabs in this window.");
-        }
+      const windowId = groupId !== undefined ? groups.get(groupId).windowId : createProperties?.windowId ?? currentWindow;
+      for (const id of [windowId, ...tabIds.map((tabId) => tabs.get(tabId).windowId)]) {
+        if ((windowTypes.get(id) ?? "normal") !== "normal") throw new Error("Grouping is not supported by tabs in this window.");
       }
       const id = groupId ?? nextGroupId++;
-      if (!groups.has(id)) groups.set(id, { windowId: tabs.get(tabIds[0]).windowId });
-      for (const tabId of tabIds) tabs.get(tabId).groupId = id;
+      if (!groups.has(id)) groups.set(id, { windowId });
+      for (const tabId of tabIds) Object.assign(tabs.get(tabId), { groupId: id, windowId });
       return id;
     },
     ungroup: async (ids) => ids.forEach((id) => { tabs.get(id).groupId = -1; }),
@@ -162,7 +223,23 @@ const chrome = {
     detach: async () => {},
     onDetach: { addListener: (fn) => { debuggerDetachListener = fn; } },
     onEvent: { addListener: (fn) => { debuggerEventListener = fn; } },
-    sendCommand: async (target, method, params) => pageEval(method, params ?? {}, target.tabId, target.sessionId),
+    sendCommand: async (target, method, params) => {
+      if (params?.expression?.includes("navigator.userActivation")) return { result: { value: usedPages.has(target.tabId) } };
+      return pageEval(method, params ?? {}, target.tabId, target.sessionId);
+    },
+  },
+  downloads: {
+    onCreated: { addListener: (fn) => downloadListeners.created.add(fn), removeListener: (fn) => downloadListeners.created.delete(fn) },
+    onDeterminingFilename: { addListener: (fn) => downloadListeners.naming.add(fn), removeListener: (fn) => downloadListeners.naming.delete(fn) },
+    search: async ({ id }) => (downloads.has(id) ? [{ ...downloads.get(id) }] : []),
+    cancel: async (id) => {
+      downloadLog.cancelled.push(id);
+      downloads.get(id).state = "interrupted";
+    },
+    erase: async ({ id }) => {
+      downloadLog.erased.push(id);
+      downloads.delete(id);
+    },
   },
   windows: {
     create: async (options) => {
@@ -2980,6 +3057,395 @@ test("a page that does not answer and gives no frame says so without pointing at
   } finally {
     await call("close_all_tabs", { sessionId: "shot5" });
   }
+});
+
+// ── closing, leaving, dragging, downloading, evaluating ─────────────────────
+
+/** An agent tab whose page has been used and holds unsaved changes. */
+async function guardedTab(sessionId, url = "https://crm.example/edit") {
+  const { tabId } = await call("open_tab", { url, sessionId });
+  await call("snapshot", { tabId, sessionId });
+  guarded.set(tabId, null);
+  usedPages.add(tabId);
+  pageEval = (method, params, id) => {
+    if (method === "Page.handleJavaScriptDialog") answerGuard(id, params.accept);
+    return { result: { value: {} } };
+  };
+  return tabId;
+}
+
+test("close_tab on a page that asks before closing says so, frees the task and leaves the dialog answerable", async () => {
+  const sessionId = "guard1";
+  const tabId = await guardedTab(sessionId);
+  try {
+    const message = await callAndWait("close_tab", { tabId, sessionId }).then(() => "closed", (error) => error.message);
+    assert.match(message, new RegExp(`^tab ${tabId} is still open and still this task's: its page may hold unsaved changes .*beforeunload dialog (d\\d+)\\)\\. Answer with browser_handle_dialog`));
+    // The task goes on, and the tab is still its own.
+    const listed = await callAndWait("list_tabs", { sessionId });
+    assert.deepEqual(plain(listed.tabs.map((tab) => tab.tabId)), [tabId]);
+    assert.ok(!listed.recentlyClosed.some((entry) => entry.tabId === tabId), "a tab that is open is not listed as closed");
+    assert.equal((await callAndWait("snapshot", { tabId, sessionId })).jsDialog.type, "beforeunload");
+    // Asked again, it says so at once rather than waiting behind the first.
+    assert.match(await callAndWait("close_tab", { tabId, sessionId }).then(() => "closed", (error) => error.message), /still open/);
+    // Stay, and the tab can be used and closed again.
+    await callAndWait("handle_dialog", { tabId, sessionId, action: "dismiss" });
+    assert.ok(tabs.has(tabId));
+    assert.equal((await callAndWait("snapshot", { tabId, sessionId })).jsDialog, undefined);
+    assert.match(await callAndWait("close_tab", { tabId, sessionId }).then(() => "closed", (error) => error.message), /still open/);
+    // Leave, and it is closed by the agent, not behind its back.
+    await callAndWait("handle_dialog", { tabId, sessionId, action: "accept" });
+    assert.ok(!tabs.has(tabId));
+    assert.match(await refuses("snapshot", { tabId, sessionId }), /it was closed by browser_close_tab/);
+  } finally {
+    guarded.delete(tabId);
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId }).catch(() => {});
+  }
+});
+
+test("close_all_tabs closes the other tabs when one asks before closing, and names it", async () => {
+  const sessionId = "guard2";
+  const tabId = await guardedTab(sessionId);
+  const others = [await call("open_tab", { url: "https://a.example", sessionId }), await call("open_tab", { url: "https://b.example", sessionId })];
+  tabs.get(tabId).title = "Edit customer";
+  try {
+    const message = await callAndWait("close_all_tabs", { sessionId }).then(() => "closed", (error) => error.message);
+    for (const other of others) assert.ok(!tabs.has(other.tabId), "a tab after the one that asked stayed open");
+    assert.match(message, new RegExp(`^closed 2, but 1 agent tab is still open and still this task's: tab ${tabId} "Edit customer" \\[https://crm\\.example/edit\\] — its page may hold unsaved`));
+    assert.notEqual(tabs.get(tabId).groupId, -1, "the tab that stayed is still in the agent's group");
+    await callAndWait("handle_dialog", { tabId, sessionId, action: "accept" });
+    assert.ok(!tabs.has(tabId));
+  } finally {
+    guarded.delete(tabId);
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId }).catch(() => {});
+  }
+});
+
+test("a server's exit cleanup is not held up by a tab that asks before closing, and keeps it owned", async () => {
+  const tabId = await guardedTab("guard3");
+  const other = await call("open_tab", { url: "https://a.example", sessionId: "guard3" });
+  try {
+    const result = await callAndWait("close_client_tabs");
+    assert.ok(!tabs.has(other.tabId));
+    assert.deepEqual(plain(result.stayedOpen.map((tab) => tab.tabId)), [tabId]);
+    assert.deepEqual(plain((await callAndWait("list_tabs", { sessionId: "guard3" })).tabs.map((tab) => tab.tabId)), [tabId]);
+  } finally {
+    guarded.delete(tabId);
+    vm.runInContext(`dialogs.delete(${tabId})`, extensionContext);
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId: "guard3" }).catch(() => {});
+  }
+});
+
+test("a close Chrome never answers, with no dialog to be seen, ends at its deadline", async () => {
+  const sessionId = "guard4";
+  const { tabId } = await call("open_tab", { url: "https://crm.example/edit", sessionId });
+  const realSet = extensionContext.setTimeout;
+  const realRemove = chrome.tabs.remove;
+  chrome.tabs.remove = () => new Promise(() => {});
+  extensionContext.setTimeout = (fn, ms, ...rest) => realSet(fn, ms === 5000 ? 20 : ms, ...rest);
+  try {
+    const message = await callAndWait("close_tab", { tabId, sessionId }).then(() => "closed", (error) => error.message);
+    assert.match(message, /still open and still this task's: Chrome did not close it within 5 s\. It may be showing a "Leave site\?" dialog/);
+    chrome.tabs.remove = async () => { throw new Error("Tabs cannot be edited right now (user may be dragging a tab)."); };
+    assert.match(await callAndWait("close_tab", { tabId, sessionId }).then(() => "closed", (error) => error.message), /Chrome refused to close it \(Tabs cannot be edited right now/);
+    assert.deepEqual(plain((await callAndWait("list_tabs", { sessionId })).tabs.map((tab) => tab.tabId)), [tabId]);
+  } finally {
+    extensionContext.setTimeout = realSet;
+    chrome.tabs.remove = realRemove;
+    await callAndWait("close_all_tabs", { sessionId }).catch(() => {});
+  }
+});
+
+test("navigate, reload, back and forward say the page has not left when it asks first", async () => {
+  const sessionId = "guard5";
+  const tabId = await guardedTab(sessionId);
+  const guard = pageEval;
+  pageEval = (method, params, id) => {
+    if (method === "Page.getNavigationHistory") {
+      return { currentIndex: 1, entries: [{ id: 1, url: "https://crm.example/list" }, { id: 2, url: "https://crm.example/edit" }, { id: 3, url: "https://crm.example/done" }] };
+    }
+    if (method === "Page.navigateToHistoryEntry") {
+      void leaving(id, () => { tabs.get(id).url = params.entryId === 1 ? "https://crm.example/list" : "https://crm.example/done"; });
+      return {};
+    }
+    return guard(method, params, id);
+  };
+  try {
+    for (const [params, where] of [
+      [{ url: "https://crm.example/other?token=S" }, "https://crm.example/other"], [{ action: "reload" }, "the reloaded page"],
+      [{ action: "back" }, "https://crm.example/list"], [{ action: "forward" }, "https://crm.example/done"],
+    ]) {
+      const message = await callAndWait("navigate", { tabId, sessionId, ...params }).then((result) => `reported: ${result.text}`, (error) => error.message);
+      assert.match(message, new RegExp(`^tab ${tabId} has not left https://crm\\.example/edit: .*beforeunload dialog d\\d+.*accept goes on to ${where.replaceAll(".", "\\.")} and discards`), JSON.stringify(params));
+      assert.equal(tabs.get(tabId).url, "https://crm.example/edit");
+      await callAndWait("handle_dialog", { tabId, sessionId, action: "dismiss" });
+    }
+    await callAndWait("navigate", { tabId, sessionId, url: "https://crm.example/other" }).catch(() => {});
+    await callAndWait("handle_dialog", { tabId, sessionId, action: "accept" });
+    assert.equal(tabs.get(tabId).url, "https://crm.example/other", "accepting goes where the agent was going");
+    // A page that lets go is left at once.
+    assert.match((await callAndWait("navigate", { tabId, sessionId, url: "https://crm.example/next" })).text, /^navigated tab/);
+  } finally {
+    guarded.delete(tabId);
+    usedPages.delete(tabId);
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId }).catch(() => {});
+  }
+});
+
+// The user is in an installed web app or a popup when the agent opens its first tab.
+test("the first tab is grouped in its own window, whichever window had focus last", async () => {
+  windowTypes.set(7, "popup");
+  try {
+    for (const focused of [7, 2]) {
+      currentWindow = focused;
+      const opened = await call("open_tab", { url: "https://example.com", sessionId: `front${focused}` });
+      assert.equal(opened.grouped, undefined, opened.note);
+      assert.notEqual(tabs.get(opened.tabId).groupId, -1);
+      assert.equal(tabs.get(opened.tabId).windowId, 1, "grouping moved the tab to another window");
+    }
+  } finally {
+    windowTypes.delete(7);
+    currentWindow = 1;
+    for (const focused of [7, 2]) await call("close_all_tabs", { sessionId: `front${focused}` });
+  }
+});
+
+/**
+ * A page of thirty 80 px cards in a 640 px viewport. It answers the scripts a
+ * drag runs and logs which card each press, release and drop lands on.
+ */
+function playCards({ html = false } = {}) {
+  const page = { scroll: 0, log: [] };
+  const cardAt = (y) => Math.floor((y + page.scroll) / 80);
+  pageEval = (method, params, tabId) => {
+    const expression = params.expression ?? "";
+    const index = Number(/dom\.byIndex\((\d+)\)/.exec(expression)?.[1]);
+    const top = () => index * 80 - page.scroll;
+    if (method === "Input.dispatchMouseEvent" && params.type !== "mouseMoved") page.log.push(`${params.type} ${cardAt(params.y)}`);
+    if (html && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved" && params.buttons === 1) {
+      debuggerEventListener({ tabId }, "Input.dragIntercepted", { data: { items: [{ card: Number(page.log.at(-1).split(" ")[1]) }] } });
+    }
+    if (method === "Input.dispatchDragEvent" && params.type === "drop") page.log.push(`dropped ${params.data.items[0].card} on ${cardAt(params.y)}`);
+    if (expression.includes("scrollIntoView")) {
+      if (top() < 0) page.scroll += top();
+      else if (top() + 80 > 640) page.scroll += top() + 80 - 640;
+      return { result: { value: { ok: true, x: 100, y: top() + 40, tag: "li", label: `Card ${index}`, rect: {} } } };
+    }
+    if (expression.includes("it is outside the visible page'")) {
+      const y = [40, 20, 60, 16, 64].map((dy) => top() + dy).find((at) => at >= 0 && at < 640);
+      return { result: { value: y === undefined ? { ok: true, why: "it is outside the visible page" } : { ok: true, x: 100, y } } };
+    }
+    if (expression.includes("boxes.push")) return { result: { value: { mark: String(cardAt(Number(/dom\.hit\([^,]+, ([\d.]+)\)/.exec(expression)[1]))) } } };
+    return { result: { value: {} } };
+  };
+  return page;
+}
+
+for (const html of [false, true]) {
+  test(`a drag presses the element asked for after its target scrolled the page (${html ? "HTML drag and drop" : "mouse"})`, async () => {
+    const sessionId = "drag";
+    const { tabId } = await call("open_tab", { url: "https://board.example", sessionId });
+    const page = playCards({ html });
+    const drag = (params) => callAndWait("drag", { tabId, sessionId, steps: 2, ...params }).then((result) => result.text, (error) => error.message);
+    try {
+      // Card 9 is below the fold; showing it scrolls card 3 up by 160 px.
+      assert.match(await drag({ fromIndex: 3, toIndex: 9 }), /^dragged \[3\] li "Card 3" to \[9\] li "Card 9"/);
+      assert.equal(page.scroll, 160);
+      assert.deepEqual(page.log, ["mousePressed 3", ...(html ? ["dropped 3 on 9"] : []), "mouseReleased 9"]);
+      // Too far apart to be on screen together: nothing is pressed.
+      page.log.length = 0;
+      const far = await drag({ fromIndex: 3, toIndex: 20 });
+      assert.match(far, /^not dragged: \[3\] li "Card 3" cannot be reached — with \[20\] li "Card 20" in view, it is outside the visible page\. Nothing was pressed\./);
+      assert.deepEqual(page.log, []);
+      // A start given as a point means what was there when it was given.
+      page.scroll = 0;
+      assert.match(await drag({ fromX: 100, fromY: 280, toIndex: 9 }), /^not dragged: bringing \[9\] li "Card 9" into view scrolled the page.*Give from_index instead/);
+      assert.deepEqual(page.log, []);
+      page.scroll = 0;
+      assert.match(await drag({ fromX: 100, fromY: 280, toIndex: 5 }), /^dragged \(100, 280\) to \[5\]/);
+      assert.equal(page.log[0], "mousePressed 3");
+    } finally {
+      pageEval = () => ({ result: { value: {} } });
+      await callAndWait("close_all_tabs", { sessionId });
+    }
+  });
+}
+
+/** A page whose button starts `start()` when pressed, and whatever else happens in Chrome meanwhile. */
+async function playExport(sessionId, onPress) {
+  const { tabId } = await call("open_tab", { url: "https://crm.example/reports", sessionId });
+  const click = playClick({ found: { reachable: true } });
+  const page = pageEval;
+  pageEval = (method, params, id, session) => {
+    const expression = params.expression ?? "";
+    if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F", url: "https://crm.example/reports" } } };
+    if (expression.includes("a[href],area[href]")) return { result: { value: { ok: true, href: null, tag: "button", label: "Export" } } };
+    const answer = page(method, params, id, session);
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") void onPress(id);
+    return answer;
+  };
+  return { tabId, click };
+}
+const begins = (tabId, url, method = "Page.downloadWillBegin") => debuggerEventListener({ tabId }, method, { frameId: "F", url });
+
+test("a download by button is the pressed tab's own, not the one the user started meanwhile", async () => {
+  const sessionId = "dl1";
+  const theirs = "https://bank.example/statement.zip";
+  const { tabId } = await playExport(sessionId, async (id) => {
+    await startDownload({ url: theirs, referrer: "https://bank.example/", name: "statement.zip" });
+    await new Promise((resume) => setTimeout(resume, 50));
+    begins(id, "blob:https://crm.example/1");
+    await startDownload({ url: "blob:https://crm.example/1", name: "report.csv" });
+  });
+  try {
+    // The user's own site is one the agent may not use: that is no reason to touch their file.
+    const result = await callAndWait("download", { tabId, index: 4, sessionId, sites: [{ pattern: "bank.example", rule: "block" }] })
+      .catch((error) => ({ text: error.message }));
+    assert.match(result.text, /^downloaded report\.csv /);
+    const user = [...downloads.values()].find((item) => item.url === theirs);
+    assert.equal(user?.state, "complete");
+    assert.ok(!downloadLog.cancelled.length && !downloadLog.erased.length, "the user's download was cancelled");
+    assert.equal(downloadListeners.created.size, 0);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId });
+  }
+});
+
+test("a download by button opened in a new tab is the press's; one nothing ties to the press is left alone", async () => {
+  const sessionId = "dl2";
+  let press;
+  const { tabId } = await playExport(sessionId, (id) => press(id));
+  const realSet = extensionContext.setTimeout;
+  extensionContext.setTimeout = (fn, ms, ...rest) => realSet(fn, ms === 10000 ? 200 : ms, ...rest);
+  try {
+    // window.open(address): the new tab's download, named by the event.
+    press = async (id) => {
+      begins(id, "https://crm.example/export", "Page.windowOpen");
+      await startDownload({ url: "https://crm.example/export", name: "a.csv" });
+    };
+    assert.match((await callAndWait("download", { tabId, index: 4, sessionId })).text, /^downloaded a\.csv /);
+    // A blank tab sent to the file later: known by where it came from.
+    press = async (id) => {
+      begins(id, "about:blank", "Page.windowOpen");
+      await startDownload({ url: "https://files.example/b", referrer: "https://crm.example/", name: "b.csv" });
+    };
+    assert.match((await callAndWait("download", { tabId, index: 4, sessionId })).text, /^downloaded b\.csv /);
+    // From the same site, but this tab reported none: another tab's.
+    press = () => startDownload({ url: "https://crm.example/other", referrer: "https://crm.example/", name: "c.csv" });
+    const message = await callAndWait("download", { tabId, index: 4, sessionId, sites: [{ pattern: "nowhere.example", rule: "block" }] })
+      .then((result) => result.text, (error) => error.message);
+    assert.match(message, /did not start a download within 10 s; nothing was saved\. Another download began in Chrome meanwhile that did not come from this tab, and was left alone$/);
+    assert.equal(downloadLog.cancelled.length, 0);
+  } finally {
+    extensionContext.setTimeout = realSet;
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId });
+  }
+});
+
+test("a blocked site's download is still cancelled when it is the press's own", async () => {
+  const sessionId = "dl3";
+  downloadLog.cancelled.length = downloadLog.erased.length = 0;
+  const { tabId } = await playExport(sessionId, async (id) => {
+    begins(id, "https://bank.example/mine");
+    await startDownload({ url: "https://bank.example/mine", name: "mine.csv" });
+  });
+  try {
+    const message = await callAndWait("download", { tabId, index: 4, sessionId, sites: [{ pattern: "bank.example", rule: "block" }] })
+      .then((result) => result.text, (error) => error.message);
+    assert.match(message, /https:\/\/bank\.example is blocked by the user's Computer Use policy/);
+    assert.equal(downloadLog.erased.length, 1);
+  } finally {
+    downloadLog.cancelled.length = downloadLog.erased.length = 0;
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId });
+  }
+});
+
+test("a file name is given to a download by button, and to no other download", async () => {
+  const sessionId = "dl4";
+  let theirs;
+  let busy = false;
+  let refuse = false;
+  const { tabId } = await playExport(sessionId, async (id) => {
+    if (busy) {
+      theirs = startDownload({ url: "https://news.example/paper.pdf", name: "paper.pdf" });
+      await new Promise((resume) => setTimeout(resume, 30));
+    }
+    begins(id, "https://crm.example/export");
+    if (refuse) downloadListeners.naming.clear();
+    await startDownload({ url: "https://crm.example/export", name: "server-name.csv" });
+  });
+  try {
+    const named = () => callAndWait("download", { tabId, index: 4, sessionId, filename: "march.csv" });
+    assert.match((await named()).text, /^downloaded march\.csv .* from https:\/\/crm\.example\/export$/);
+    busy = true;
+    assert.match((await named()).text, /^downloaded march\.csv /);
+    assert.match((await theirs).filename, /paper\.pdf$/, "the user's download was renamed");
+    assert.equal(downloadListeners.naming.size, 0, "Chrome goes on asking for the name of every download");
+    // Chrome did not take the name: the reply says so.
+    refuse = true;
+    assert.match((await callAndWait("download", { tabId, index: 4, sessionId, filename: "april.csv" })).text,
+      /^downloaded server-name\.csv .*\. Chrome did not use the file name "april\.csv"$/);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId });
+  }
+});
+
+test("evaluate waits for a promise as long as timeout_ms says, shorter or longer than other commands", async () => {
+  const sessionId = "eval";
+  const { tabId } = await call("open_tab", { url: "https://app.example", sessionId });
+  const realSet = extensionContext.setTimeout;
+  // Twenty times faster, so that seconds of waiting take a moment.
+  extensionContext.setTimeout = (fn, ms, ...rest) => realSet(fn, ms / 20, ...rest);
+  let takes;
+  let asked;
+  pageEval = (method, params) => {
+    if (!params.expression?.startsWith("(async () => {")) return { result: { value: {} } };
+    asked = params.timeout;
+    if (takes === "stopped") {
+      return new Promise((_, reject) => realSet(() => reject(new Error('{"code":-32603,"message":"Internal error"}')), 310));
+    }
+    return new Promise((done) => realSet(() => done({ result: { type: "string", value: "done" } }), takes / 20));
+  };
+  const evaluate = (timeoutMs) => callAndWait("evaluate", { tabId, sessionId, evaluateAllowed: true, expression: "work()", timeoutMs })
+    .then((result) => result.text, (error) => error.message);
+  try {
+    takes = 7000;
+    assert.equal(await evaluate(10000), 'string: "done"');
+    assert.equal(asked, 10000, "Chrome still stops script that runs past the limit");
+    takes = 4000;
+    assert.match(await evaluate(1000), /^the expression gave no result within 1000 ms \(timeout_ms\).*Pass a longer timeout_ms \(up to 10000\)/);
+    // Chrome 159's answer for a script it stopped.
+    extensionContext.setTimeout = realSet;
+    takes = "stopped";
+    assert.match(await evaluate(300), /^the expression was still running after 300 ms \(timeout_ms\), so Chrome stopped it/);
+  } finally {
+    extensionContext.setTimeout = realSet;
+    pageEval = () => ({ result: { value: {} } });
+    await callAndWait("close_all_tabs", { sessionId });
+  }
+});
+
+test("Shift with a digit or punctuation key types what that key types with Shift, and f5 is F5", () => {
+  for (const [key, modifiers, char, code] of [
+    ["1", ["shift"], "!", "Digit1"], ["shift+/", undefined, "?", "Slash"], ["shift+;", undefined, ":", "Semicolon"],
+    ["Shift+-", undefined, "_", "Minus"], ["!", ["shift"], "!", "Digit1"], ["shift+a", undefined, "A", "KeyA"],
+  ]) {
+    const press = resolve(key, modifiers, false);
+    assert.deepEqual([press.key, press.text, press.code, press.modifiers], [char, char, code, 8], key);
+  }
+  const plainKey = resolve("1", [], false);
+  assert.deepEqual([plainKey.key, plainKey.modifiers], ["1", 0]);
+  const shortcut = resolve("ctrl+shift+/", undefined, false);
+  assert.deepEqual([shortcut.key, shortcut.text, shortcut.modifiers], ["?", undefined, 10]);
+  assert.equal(resolve("f5", [], false).code, "F5");
+  assert.equal(resolve("ctrl+f12", undefined, false).vk, 123);
 });
 
 // ── runner ──────────────────────────────────────────────────────────────────
