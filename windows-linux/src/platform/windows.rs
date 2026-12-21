@@ -52,6 +52,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 
 use super::agent_cursor::AgentCursor;
 use super::outline::{self, Bounds, Fingerprint, Listed, OcrMode, OcrText, truncate};
+use super::pointer_tie::{self, ElementNow};
 use super::typed;
 use super::{Button, Desktop, DesktopError, ElementAction, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
 use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
@@ -332,12 +333,17 @@ impl WindowsDesktop {
     /// by, when nothing matches, or when several do: a guess between two
     /// "Delete" buttons would be worse than the stale-id error.
     fn find_again(&self, window: HWND, wanted: &Fingerprint) -> Option<UIElement> {
+        Self::find_like(&self.automation, window, wanted)
+    }
+
+    /// `find_again` with the caller's UI Automation client (the agent
+    /// pointer's watcher has its own, on its own thread).
+    fn find_like(automation: &UIAutomation, window: HWND, wanted: &Fingerprint) -> Option<UIElement> {
         if wanted.name.trim().is_empty() {
             return None;
         }
-        let root = self.automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
-        let named = self
-            .automation
+        let root = automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
+        let named = automation
             .create_property_condition(UIProperty::Name, Variant::from(wanted.name.as_str()), None)
             .ok()?;
         let found = root.find_all(TreeScope::Descendants, &named).ok()?;
@@ -393,11 +399,108 @@ impl WindowsDesktop {
                     Self::check_on_screen(id, *window, x, y)?;
                     self.check_hit(id, element, *window, x, y)?;
                 }
+                self.aim_pointer(id, element, *window, x, y);
                 (x, y, *window)
             }
         };
         Self::check_uncovered(id, window, x, y)?;
         Ok((x, y))
+    }
+
+    /// Tell the agent pointer that (`x`, `y`), where it is about to be put,
+    /// is the centre of this element: the pointer then stays with the element
+    /// rather than with the place on screen (see `pointer_tie`).
+    fn aim_pointer(&self, id: u32, element: &UIElement, window: HWND, x: f64, y: f64) {
+        let listed = match self.registry.get(&id) {
+            Some(Entry::Element { fingerprint, .. }) => Some(fingerprint.clone()),
+            _ => None,
+        };
+        let name = listed.as_ref().map(|listed| listed.name.clone());
+        AgentCursor::shared().aim(x, y, window.0 as isize, Self::whereabouts(element.clone(), name), listed);
+    }
+
+    /// Reads what has become of an element the agent pointer rests on: where
+    /// it is, that it is out of view, or that it is gone. A row that a
+    /// virtualized list reuses for another item is gone too: it has another
+    /// name and sits somewhere else. A control that only changed its name
+    /// where it is (Play to Pause) is still the control.
+    fn whereabouts(element: UIElement, name: Option<String>) -> pointer_tie::Whereabouts {
+        // UI Automation elements are free-threaded proxies in this process's
+        // multithreaded apartment, so the watcher thread may ask this one.
+        struct Followed(UIElement);
+        unsafe impl Send for Followed {}
+        let followed = Followed(element);
+        let mut name = name;
+        let mut last: Option<pointer_tie::Edges> = None;
+        Box::new(move || {
+            let followed = &followed;
+            let Ok(rect) = followed.0.get_bounding_rectangle() else { return ElementNow::Gone };
+            let edges = (
+                f64::from(rect.get_left()),
+                f64::from(rect.get_top()),
+                f64::from(rect.get_right()),
+                f64::from(rect.get_bottom()),
+            );
+            if let Some(listed) = name.as_mut() {
+                match followed.0.get_name() {
+                    Err(_) => return ElementNow::Gone,
+                    Ok(now) if now != *listed => {
+                        if last.is_some_and(|was| pointer_tie::slid(&was, &edges)) {
+                            return ElementNow::Gone;
+                        }
+                        *listed = now;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            last = Some(edges);
+            if edges.2 - edges.0 < 1.0 || edges.3 - edges.1 < 1.0 || followed.0.is_offscreen().unwrap_or(false) {
+                return ElementNow::Away;
+            }
+            ElementNow::At(edges)
+        })
+    }
+
+    /// The agent pointer's watcher asks the app from its own thread, with
+    /// its own UI Automation client.
+    fn with_watcher_automation<T>(ask: impl FnOnce(&UIAutomation) -> Option<T>) -> Option<T> {
+        thread_local! {
+            static AUTOMATION: Option<UIAutomation> = WindowsDesktop::automation().ok();
+        }
+        AUTOMATION.with(|automation| ask(automation.as_ref()?))
+    }
+
+    /// A reader and where its element is, when that is on screen.
+    fn placed(mut read: pointer_tie::Whereabouts) -> Option<(pointer_tie::Whereabouts, pointer_tie::Edges)> {
+        match read() {
+            ElementNow::At(edges) => Some((read, edges)),
+            _ => None,
+        }
+    }
+
+    /// The accessibility element under a point, for the agent pointer's
+    /// watcher: something to see the content scroll by, for a pointer that
+    /// was put at coordinates.
+    pub(crate) fn element_under(x: f64, y: f64) -> Option<(pointer_tie::Whereabouts, pointer_tie::Edges)> {
+        Self::with_watcher_automation(|automation| {
+            let hit = automation.element_from_point(UIPoint::new(x.round() as i32, y.round() as i32)).ok()?;
+            // Never one of this process's own overlays.
+            if hit.get_process_id().ok() == Some(std::process::id()) {
+                return None;
+            }
+            Self::placed(Self::whereabouts(hit, None))
+        })
+    }
+
+    /// The element the agent pointer was on, found again in its window after
+    /// its handle went stale (XAML and web apps rebuild their controls), by
+    /// the rule ids are found again by: the one element there with the role
+    /// and name that were listed.
+    pub(crate) fn element_like(window: isize, listed: &Fingerprint) -> Option<(pointer_tie::Whereabouts, pointer_tie::Edges)> {
+        Self::with_watcher_automation(|automation| {
+            let found = Self::find_like(automation, HWND(window as *mut _), listed)?;
+            Self::placed(Self::whereabouts(found, Some(listed.name.clone())))
+        })
     }
 
     /// After ScrollIntoView: the element's centre once it is on screen and
@@ -723,13 +826,14 @@ impl WindowsDesktop {
     /// is the control's own click handler. A minimized window cannot take a
     /// pointer click at all, so there Toggle and SelectionItem stand in for
     /// the click on checkboxes, list rows and tabs.
-    fn press_through_patterns(id: u32, element: &UIElement, minimized: bool) -> Option<String> {
+    fn press_through_patterns(&self, id: u32, element: &UIElement, window: HWND, minimized: bool) -> Option<String> {
         if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
             // Show the agent pointer heading there. Invoke needs no pointer,
             // so its flight is only a visual and is not waited for, except at
             // `smooth`: that pace is for a person watching, who should see the
             // pointer arrive before the control reacts.
             if !minimized && let Ok((x, y)) = Self::center(element) {
+                self.aim_pointer(id, element, window, x, y);
                 if crate::speed::current() == crate::speed::Speed::Smooth {
                     AgentCursor::shared().press(x, y);
                 } else {
@@ -934,6 +1038,14 @@ impl WindowsDesktop {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
         (!root.0.is_null() && pid != std::process::id()).then_some(root)
+    }
+
+    /// The top-level window the person's pointer is over, where a wheel
+    /// turned "at the pointer" lands.
+    fn window_under_cursor() -> Option<isize> {
+        let mut at = POINT::default();
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }.ok()?;
+        Self::root_at(f64::from(at.x), f64::from(at.y)).map(|root| root.0 as isize)
     }
 
     /// Put `window` in front for a keystroke. Returns the loan when the
@@ -3326,10 +3438,10 @@ impl Desktop for WindowsDesktop {
                 // landing on the right pixel. Remote control skips it: the
                 // viewer is aiming at a pixel they can see, and an Invoke would
                 // fire a different control than the one under them.
-                if let Target::Element { element, minimized, .. } = &resolved
+                if let Target::Element { element, window, minimized } = &resolved
                     && !identity::remote_control()
                     && click_count == 1
-                    && let Some(done) = Self::press_through_patterns(id, element, *minimized)
+                    && let Some(done) = self.press_through_patterns(id, element, *window, *minimized)
                 {
                     return Ok(done);
                 }
@@ -3498,6 +3610,9 @@ impl Desktop for WindowsDesktop {
         AgentCursor::shared().press(to_x, to_y);
         Self::cursor_drag((from_x, from_y), (to_x, to_y))
             .map_err(|error| DesktopError::new(format!("drag failed: {error}")))?;
+        // The pointer was put there before the drag, which may have moved
+        // the window it was put on.
+        AgentCursor::shared().retie();
         Ok(format!(
             "dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) via cursor"
         ))
@@ -3556,6 +3671,7 @@ impl Desktop for WindowsDesktop {
         AgentCursor::shared().press(to_x, to_y);
         Self::with_held_mods(mods, || Self::cursor_drag((from_x, from_y), (to_x, to_y)))
             .map_err(|error| DesktopError::new(format!("drag failed: {error}")))?;
+        AgentCursor::shared().retie();
         Ok(format!("dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) via cursor{extras}"))
     }
 
@@ -3580,13 +3696,16 @@ impl Desktop for WindowsDesktop {
             let (x, y) = self.target_point(id, &resolved)?;
             AgentCursor::shared().show(x, y);
             if !identity::remote_control() && Self::post_wheel_with(x, y, horizontal, vertical, mods) {
+                AgentCursor::shared().scrolled(None, true);
                 return Ok(format!("{label} in background{extras}"));
             }
             Self::jump_cursor(x, y)?;
             Self::with_held_mods(mods, wheel)?;
+            AgentCursor::shared().scrolled(None, true);
             return Ok(format!("{label} via cursor{extras}"));
         }
         Self::with_held_mods(mods, wheel)?;
+        AgentCursor::shared().scrolled(Self::window_under_cursor(), false);
         Ok(format!("{label} at the pointer{extras}"))
     }
 
@@ -3953,11 +4072,17 @@ impl Desktop for WindowsDesktop {
             // wheel messages posted to its window. ScrollPattern needs no
             // point, so it is tried before the hit test that finding one takes.
             if !identity::remote_control()
-                && let Target::Element { element: target, minimized, .. } = &resolved
+                && let Target::Element { element: target, window, minimized } = &resolved
                 && self.uia_scroll(target, horizontal, vertical)
             {
+                // The pointer shows where the scrolling was done, then goes:
+                // what is under it there is no longer what was.
                 if !minimized && let Ok((x, y)) = Self::center(target) {
+                    self.aim_pointer(id, target, *window, x, y);
                     AgentCursor::shared().glide(x, y);
+                    AgentCursor::shared().scrolled(None, true);
+                } else {
+                    AgentCursor::shared().scrolled(Some(window.0 as isize), false);
                 }
                 return Ok(format!("{label} in background (UI Automation)"));
             }
@@ -3969,6 +4094,7 @@ impl Desktop for WindowsDesktop {
                 && let Ok((x, y)) = point
                 && Self::post_wheel(x, y, horizontal, vertical)
             {
+                AgentCursor::shared().scrolled(None, true);
                 return Ok(format!("{label} in background"));
             }
             // Last resort: the wheel goes to whatever is under the real
@@ -3987,6 +4113,7 @@ impl Desktop for WindowsDesktop {
             })();
             let back = Self::return_pointer(borrowed);
             wheeled?;
+            AgentCursor::shared().scrolled(None, true);
             return Ok(format!("{label} via cursor{back}"));
         }
         // No element: scroll whatever is under the pointer where it already is.
@@ -3996,6 +4123,7 @@ impl Desktop for WindowsDesktop {
         if vertical != 0 {
             Self::scroll_wheel(false, vertical)?;
         }
+        AgentCursor::shared().scrolled(Self::window_under_cursor(), false);
         Ok(format!("{label} at the pointer"))
     }
 
