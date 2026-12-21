@@ -220,6 +220,72 @@ pub fn empty_window_layer(hit: &Bounds, childless: bool, client: &Bounds) -> boo
     width > 0.0 && height > 0.0 && width * height >= 0.95 * client.width * client.height
 }
 
+/// What UI Automation's hit test answered with at the point an element is
+/// about to be pressed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// The backend settles the first two cases as it finds them and asks
+// `press_verdict` about the third; the tests spell out all three.
+#[allow(dead_code)]
+pub enum Hit {
+    /// The element itself, something inside it, or a small wrapper round it.
+    Target,
+    /// Another control: a sticky header, a dialog, a pinned button.
+    Other,
+    /// An empty layer over the whole window (`empty_window_layer`), which
+    /// says nothing about what is at the point.
+    EmptyLayer,
+}
+
+/// What becomes of a press aimed at an element's point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Press {
+    /// The element shows there.
+    Go,
+    /// Something else answers there.
+    Covered,
+    /// The point lies outside this ancestor of the element (an index into
+    /// the ancestors given): the element is scrolled out of the container
+    /// it sits in, and something else shows at the point.
+    Clipped(usize),
+}
+
+/// Whether to press an element at `point`, from what the hit test answered
+/// there and the bounds of the element's ancestors, nearest first (None for
+/// one without bounds).
+///
+/// A hit test that names the element is believed, and so is one that names
+/// another control. One that names only an empty layer over the whole
+/// window knows nothing, and was at first taken as "nothing is in the way":
+/// in Zeron a sidebar item scrolled below its list's visible area was then
+/// pressed where it would have been, on the button pinned under the list.
+/// The element's ancestors say what the hit test cannot: a point outside one
+/// of them is clipped away by it. That is asked only here, since content may
+/// rightly overflow an ancestor (a menu that drops out of its toolbar) and a
+/// hit test that works already tells such a case from a clipped one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn press_verdict(hit: Hit, point: (f64, f64), ancestors: &[Option<Bounds>]) -> Press {
+    match hit {
+        Hit::Target => Press::Go,
+        Hit::Other => Press::Covered,
+        Hit::EmptyLayer => ancestors
+            .iter()
+            .position(|bounds| bounds.is_some_and(|bounds| bounds.has_area() && !bounds.contains(point.0, point.1)))
+            .map_or(Press::Go, Press::Clipped),
+    }
+}
+
+/// What an action by element id answers when the element is scrolled out of
+/// the container named by `what`: nothing was pressed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn clipped_error(id: u32, x: f64, y: f64, what: &str) -> DesktopError {
+    DesktopError::new(format!(
+        "not clicked: e{id} is scrolled out of view: its point ({x:.0}, {y:.0}) lies outside {what}, the \
+         container it sits in, and something else shows there, so nothing was pressed. Scroll it into view \
+         (scroll with the element_id of an item of that container that is showing), then call get_app_state again"
+    ))
+}
+
 pub fn minimized_error(id: u32) -> DesktopError {
     DesktopError::new(format!(
         "e{id} is in a minimized window — restore it with activate_app (its ids stay valid), or use an action that works through accessibility"
@@ -479,6 +545,38 @@ mod tests {
         // Another window's element, or a window that cannot be measured.
         assert!(!empty_window_layer(&Bounds::new(2000.0, 0.0, 1920.0, 1032.0), true, &client));
         assert!(!empty_window_layer(&Bounds::new(0.0, 0.0, 1920.0, 1032.0), true, &Bounds::new(0.0, 0.0, 0.0, 0.0)));
+    }
+
+    // Zeron's settings sidebar: TabItem "About & updates" at (14, 987)-(268, 1015),
+    // scrolled below the visible part of its list, which ends at y = 980.
+    // Under it at (141, 1001) shows the button "Local", pinned below the list.
+    #[test]
+    fn an_element_is_pressed_only_where_it_shows() {
+        use super::{Bounds, Hit, Press, press_verdict};
+        let at = (141.0, 1001.0);
+        let tab = Some(Bounds::from_edges(14.0, 119.0, 268.0, 1015.0));
+        let list = Some(Bounds::from_edges(14.0, 119.0, 268.0, 980.0));
+        let window = Some(Bounds::from_edges(0.0, 0.0, 1920.0, 1032.0));
+        let ancestors = [tab, list, window];
+        // An element that is fully in view: the hit test names it, or (in an
+        // app whose hit test names only its empty layer) every ancestor holds the point.
+        assert_eq!(press_verdict(Hit::Target, (141.0, 159.0), &ancestors), Press::Go);
+        assert_eq!(press_verdict(Hit::EmptyLayer, (141.0, 159.0), &ancestors), Press::Go);
+        // One clipped by its list, with another control showing at the
+        // point: a hit test that works names that control...
+        assert_eq!(press_verdict(Hit::Other, at, &ancestors), Press::Covered);
+        // ...and where it names only the empty layer, the list (the second
+        // ancestor) says the point is outside it. Nothing is pressed.
+        assert_eq!(press_verdict(Hit::EmptyLayer, at, &ancestors), Press::Clipped(1));
+        // An ancestor with no bounds, or none at all, has nothing to say.
+        assert_eq!(press_verdict(Hit::EmptyLayer, at, &[None, Some(Bounds::new(0.0, 0.0, 0.0, 0.0)), window]), Press::Go);
+        assert_eq!(press_verdict(Hit::EmptyLayer, at, &[]), Press::Go);
+        // A hit test that works is not second-guessed: a menu that drops out
+        // of its toolbar lies outside it and is still the element named.
+        assert_eq!(press_verdict(Hit::Target, (500.0, 300.0), &[Some(Bounds::from_edges(0.0, 0.0, 1920.0, 40.0))]), Press::Go);
+        let message = super::clipped_error(57, 141.0, 1001.0, "regione").to_string();
+        assert!(message.starts_with("not clicked: e57 is scrolled out of view: its point (141, 1001) lies outside regione"), "{message}");
+        assert!(message.contains("nothing was pressed"), "{message}");
     }
 
     #[test]

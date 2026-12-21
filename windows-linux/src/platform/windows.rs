@@ -597,11 +597,42 @@ impl WindowsDesktop {
             at = parent;
         }
         if Self::hit_is_empty_layer(&walker, &hit, bounds_of(hit.get_cached_bounding_rectangle()), window) {
-            return Ok(());
+            return self.check_unclipped(id, element, x, y);
         }
         let kind = hit.get_cached_localized_control_type().unwrap_or_default();
         let name = hit.get_cached_name().unwrap_or_default();
         Err(Self::covered_error(id, x, y, kind, name))
+    }
+
+    /// Where the hit test names only the app's empty layer, ask the element's
+    /// ancestors instead (`outline::press_verdict`): a point outside one of
+    /// them is scrolled out of that container, and what shows there is
+    /// something else. A few calls into the app, made only for such an app.
+    fn check_unclipped(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
+        let Ok(walker) = self.automation.get_raw_view_walker() else {
+            return Ok(());
+        };
+        let mut ancestors: Vec<UIElement> = Vec::new();
+        let mut at = element.clone();
+        for _ in 0..30 {
+            let Ok(parent) = walker.get_parent(&at) else { break };
+            ancestors.push(parent.clone());
+            at = parent;
+        }
+        let bounds: Vec<Option<Bounds>> = ancestors.iter().map(|ancestor| bounds_of(ancestor.get_bounding_rectangle())).collect();
+        let outline::Press::Clipped(index) = outline::press_verdict(outline::Hit::EmptyLayer, (x, y), &bounds) else {
+            return Ok(());
+        };
+        let container = &ancestors[index];
+        let kind = container.get_localized_control_type().unwrap_or_default();
+        let name = container.get_name().unwrap_or_default();
+        let what = match (kind.trim().is_empty(), name.trim().is_empty()) {
+            (false, false) => format!("{kind} \"{}\"", name.trim().chars().take(50).collect::<String>()),
+            (false, true) => kind,
+            (true, false) => format!("\"{}\"", name.trim().chars().take(50).collect::<String>()),
+            (true, true) => "its container".to_string(),
+        };
+        Err(outline::clipped_error(id, x, y, &what))
     }
 
     /// Whether what the hit test answered with is an empty layer over the
@@ -671,7 +702,7 @@ impl WindowsDesktop {
             at = walker.get_parent(&node).ok();
         }
         if Self::hit_is_empty_layer(&walker, &hit, bounds_of(hit.get_bounding_rectangle()), window) {
-            return Ok(());
+            return self.check_unclipped(id, element, x, y);
         }
         let kind = hit.get_localized_control_type().unwrap_or_default();
         let name = hit.get_name().unwrap_or_default();
@@ -3554,6 +3585,17 @@ impl Desktop for WindowsDesktop {
         let (left, top) = (left.max(f64::from(frame.left)), top.max(f64::from(frame.top)));
         let (right, bottom) = (right.min(f64::from(frame.right)), bottom.min(f64::from(frame.bottom)));
         if right - left < 1.0 || bottom - top < 1.0 {
+            return Err(out_of_view());
+        }
+        // In an app whose hit test names only its empty layer, an element
+        // scrolled out of its container still has bounds inside the window:
+        // drawn there, the annotation would mark whatever shows instead.
+        let (cx, cy) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        if let Ok(walker) = self.automation.get_raw_view_walker()
+            && let Ok(hit) = self.automation.element_from_point(UIPoint::new(cx.round() as i32, cy.round() as i32))
+            && Self::hit_is_empty_layer(&walker, &hit, bounds_of(hit.get_bounding_rectangle()), window)
+            && self.check_unclipped(id, &element, cx, cy).is_err()
+        {
             return Err(out_of_view());
         }
         // UI Automation elements are free-threaded proxies in this process's
