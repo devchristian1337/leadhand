@@ -703,7 +703,7 @@ unsafe fn frame(hwnd: HWND) -> bool {
 
 // ----------------------------------------------------------------- watcher
 
-fn start_watcher() {
+pub(super) fn start_watcher() {
     if WATCHING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
@@ -712,18 +712,20 @@ fn start_watcher() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         loop {
             thread::sleep(WATCH_EVERY);
-            let idle = scene().items.is_empty() && !EXCLUDED.load(Ordering::SeqCst);
+            let idle = scene().items.is_empty() && !EXCLUDED.load(Ordering::SeqCst) && !super::agent_cursor::tied();
             if idle {
                 WATCHING.store(false, Ordering::SeqCst);
                 // An annotate call may have added something just now and
                 // found this thread still marked as watching.
-                if scene().items.is_empty()
+                if (scene().items.is_empty() && !super::agent_cursor::tied())
                     || WATCHING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err()
                 {
                     return;
                 }
             }
             look();
+            // The agent pointer is kept honest from here too.
+            super::agent_cursor::follow();
         }
     });
     if spawned.is_err() {
@@ -819,7 +821,7 @@ fn look() {
 /// Whether another app's window is in front of `window` at `anchor`, or the
 /// window is on another virtual desktop: the annotation would float over
 /// something it does not describe.
-fn is_covered(window: HWND, anchor: (f64, f64)) -> bool {
+pub(super) fn is_covered(window: HWND, anchor: (f64, f64)) -> bool {
     if WindowsDesktop::is_cloaked(window) {
         return true;
     }

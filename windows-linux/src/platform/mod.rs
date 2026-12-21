@@ -23,6 +23,9 @@ mod ocr;
 // OCR exists only on Windows; Linux uses the rest, macOS builds only test it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod outline;
+// Only Windows ties its pointer so far; the rules are tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod pointer_tie;
 #[cfg(windows)]
 pub mod session;
 pub mod typed;

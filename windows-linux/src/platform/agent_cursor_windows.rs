@@ -7,12 +7,18 @@
 //!
 //! Fade is driven by Computer Use `tools/call` activity (see
 //! `note_desktop_tool_*`), not a wall-clock idle after the last move.
+//!
+//! The pointer is tied to what it was put on (`pointer_tie`): its window and,
+//! for an action on an element, the element. The annotation watcher's thread
+//! looks at both every quarter second (`follow`), and the pointer moves with
+//! them, is taken off screen while the spot cannot be seen, and goes once
+//! what it pointed at is gone. point_at's caption goes where the pointer goes.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -25,13 +31,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, KillTimer, MSG,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_TIMER,
     WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+use crate::platform::outline::Fingerprint;
+use crate::platform::pointer_tie::{self, ElementNow, Hold, Tie, Verdict, Whereabouts, WindowNow};
+use crate::platform::windows::WindowsDesktop;
 
 const SIDE: i32 = 112;
 const HOTSPOT: f64 = 56.0;
@@ -40,6 +51,14 @@ const WM_AGENT_PRESS: u32 = WM_USER + 41;
 const WM_AGENT_HIDE: u32 = WM_USER + 42;
 /// Show, replace or remove point_at's caption (text in `PENDING_LABEL`).
 const WM_AGENT_LABEL: u32 = WM_USER + 43;
+/// The watcher's word on the resting pointer: show it at the point in lparam
+/// (wparam 0), or take it off screen until it can be shown again (wparam 1).
+const WM_AGENT_REST: u32 = WM_USER + 44;
+/// How long the pointer is left alone once it has landed, whatever happens to
+/// what it is on: a press that closes its own target is still seen landing.
+const DWELL: Duration = Duration::from_millis(500);
+/// How long the pointer that did a scroll stays where the scrolling was done.
+const SCROLL_DWELL: Duration = Duration::from_millis(1200);
 /// Brief grace after the last desktop tools/call before fading — cancelled if
 /// another tools/call starts. Override with `COMPUTER_USE_AGENT_CURSOR_TASK_FADE_SECS`.
 const DEFAULT_TASK_FADE: Duration = Duration::from_secs(8);
@@ -64,6 +83,45 @@ static PENDING_LABEL: Mutex<Option<String>> = Mutex::new(None);
 static CAPTION_UP: AtomicBool = AtomicBool::new(false);
 /// point_at keeps the pointer up until at least this time (ms since the epoch).
 static HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The element whose centre the pointer is about to be put on (`aim`).
+struct Aim {
+    at: (f64, f64),
+    window: isize,
+    read: Whereabouts,
+    listed: Option<Fingerprint>,
+    made: Instant,
+}
+
+/// What the pointer on screen is tied to, for the watcher.
+struct Resting {
+    /// Which placement this is: a look that took a while must not speak for
+    /// the pointer of a later action.
+    serial: u64,
+    tie: Tie,
+    window: isize,
+    read: Option<Whereabouts>,
+    /// What the element was listed as, to find it again under a new handle.
+    listed: Option<Fingerprint>,
+    /// At coordinates, and what is under them has not been looked for yet.
+    unprobed: bool,
+    /// No look before this (see `DWELL`).
+    settled: Instant,
+    /// Off screen for now.
+    veiled: bool,
+    /// Where the overlay was last told to be.
+    at: (f64, f64),
+}
+
+static AIMS: Mutex<Vec<Aim>> = Mutex::new(Vec::new());
+static RESTING: Mutex<Option<Resting>> = Mutex::new(None);
+static REST_SERIAL: AtomicU64 = AtomicU64::new(0);
+/// The pointer is off screen until its spot shows again.
+static VEILED: AtomicBool = AtomicBool::new(false);
+
+fn resting() -> std::sync::MutexGuard<'static, Option<Resting>> {
+    RESTING.lock().unwrap_or_else(|poison| poison.into_inner())
+}
 
 pub struct AgentCursor;
 
@@ -105,6 +163,50 @@ impl AgentCursor {
         ENABLED.load(Ordering::Relaxed)
     }
 
+    /// (`x`, `y`), where the pointer is about to be put, is the centre of an
+    /// element of `window`: the move that follows ties the pointer to that
+    /// element (`read` says what becomes of it) instead of to the spot.
+    pub fn aim(&self, x: f64, y: f64, window: isize, read: Whereabouts, listed: Option<Fingerprint>) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut aims = AIMS.lock().unwrap_or_else(|poison| poison.into_inner());
+        aims.retain(|aim| aim.made.elapsed() < Duration::from_secs(5));
+        // A drag aims twice before it moves; nothing aims more often.
+        if aims.len() >= 4 {
+            aims.remove(0);
+        }
+        aims.push(Aim { at: (x, y), window, read, listed, made: Instant::now() });
+    }
+
+    /// Leadhand scrolled something. With `own` the pointer was just put on
+    /// what was scrolled: it has shown where, and goes after a moment, since
+    /// the content under it is no longer what was there. Otherwise the wheel
+    /// was turned in `window` without moving the pointer: one resting at
+    /// coordinates in that window goes; one on an element follows its element.
+    pub fn scrolled(&self, window: Option<isize>, own: bool) {
+        let mut resting = resting();
+        let Some(rest) = resting.as_mut() else { return };
+        if own {
+            rest.tie.scrolled = true;
+            rest.settled += SCROLL_DWELL.saturating_sub(DWELL);
+        } else if matches!(rest.tie.hold, Hold::Spot { .. }) && window == Some(rest.window) {
+            rest.tie.scrolled = true;
+        }
+    }
+
+    /// Tie the pointer anew to what is under it now: after a drag, which may
+    /// have moved the very window the pointer was put on.
+    pub fn retie(&self) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let at = LAST_POINT.lock().ok().and_then(|last| *last);
+        if let Some((x, y)) = at {
+            let _ = rest(x, y, None);
+        }
+    }
+
     /// point_at: fly to a spot and stay there for `hold`, with an optional caption.
     pub fn point(&self, x: f64, y: f64, label: Option<&str>, hold: Duration) {
         if !ENABLED.load(Ordering::Relaxed) {
@@ -140,6 +242,8 @@ impl AgentCursor {
         if let Ok(mut last) = LAST_POINT.lock() {
             *last = None;
         }
+        *resting() = None;
+        VEILED.store(false, Ordering::SeqCst);
         let hwnd = HWND(HWND_PTR.load(Ordering::Relaxed) as *mut _);
         if hwnd.0.is_null() {
             return;
@@ -248,12 +352,16 @@ fn move_and_wait(x: f64, y: f64, press: bool) {
 }
 
 fn move_and_wait_keeping_caption(x: f64, y: f64, press: bool) {
-    let wait = {
+    let (wait, from) = {
         let mut last = LAST_POINT.lock().unwrap_or_else(|e| e.into_inner());
-        let micros = travel_wait_micros(*last, x, y);
+        // A pointer that is off screen for now comes up where it is put, as
+        // a new one does: there is no flight to wait for.
+        let from = if VEILED.load(Ordering::SeqCst) { None } else { *last };
+        let micros = travel_wait_micros(from, x, y);
         *last = Some((x, y));
-        micros
+        (micros, from)
     };
+    let unseen = rest(x, y, from);
     post(
         if press {
             WM_AGENT_PRESS
@@ -263,6 +371,9 @@ fn move_and_wait_keeping_caption(x: f64, y: f64, press: bool) {
         x,
         y,
     );
+    if unseen {
+        post_with(WM_AGENT_REST, 1, 0.0, 0.0);
+    }
     if wait > 0 {
         thread::sleep(Duration::from_micros(wait));
     }
@@ -271,10 +382,185 @@ fn move_and_wait_keeping_caption(x: f64, y: f64, press: bool) {
 /// Fire-and-forget move for mid-drag hops — never blocks with the button held.
 fn move_no_wait(x: f64, y: f64) {
     drop_caption();
-    if let Ok(mut last) = LAST_POINT.lock() {
-        *last = Some((x, y));
-    }
+    let from = LAST_POINT.lock().ok().and_then(|mut last| last.replace((x, y)));
+    let unseen = rest(x, y, from.filter(|_| !VEILED.load(Ordering::SeqCst)));
     post(WM_AGENT_MOVE, x, y);
+    if unseen {
+        post_with(WM_AGENT_REST, 1, 0.0, 0.0);
+    }
+}
+
+/// Tie the pointer to what is at (`x`, `y`), where it is being put: the
+/// element just aimed at there, or else the window under the point. `from` is
+/// where the pointer flies in from, when it is on screen.
+///
+/// True when the spot cannot be seen right now: an element pressed through
+/// its own action in a window that another app's window covers there. The
+/// pointer is then kept off screen from the start, rather than shown for a
+/// moment over the window in front, and comes up if the spot shows.
+fn rest(x: f64, y: f64, from: Option<(f64, f64)>) -> bool {
+    let aim = {
+        let mut aims = AIMS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let here = |aim: &Aim| (aim.at.0 - x).abs() < 1.0 && (aim.at.1 - y).abs() < 1.0;
+        // The latest aim at this point; earlier ones at it are spent too.
+        let found = aims.iter().rposition(here).map(|index| aims.remove(index));
+        aims.retain(|aim| !here(aim));
+        found
+    };
+    let (window, read, listed, hold) = match aim {
+        Some(aim) => (Some(aim.window), Some(aim.read), aim.listed, Hold::Element),
+        None => (WindowsDesktop::root_at(x, y).map(|root| root.0 as isize), None, None, Hold::Spot { under: None }),
+    };
+    let frame = window.and_then(|window| frame_of(HWND(window as *mut _)));
+    let unseen = matches!(hold, Hold::Element)
+        && window.is_some_and(|window| crate::platform::annotate_overlay::is_covered(HWND(window as *mut _), (x, y)));
+    let mut resting = resting();
+    VEILED.store(false, Ordering::SeqCst);
+    let (Some(window), Some(frame)) = (window, frame) else {
+        // Over no window at all: nothing to tie it to.
+        *resting = None;
+        return false;
+    };
+    let flight = from.map_or(0.0, |from| crate::speed::current().flight_seconds((x - from.0).hypot(y - from.1)));
+    *resting = Some(Resting {
+        serial: REST_SERIAL.fetch_add(1, Ordering::SeqCst) + 1,
+        tie: Tie { point: (x, y), frame, hold, scrolled: false },
+        window,
+        unprobed: read.is_none(),
+        read,
+        listed,
+        settled: Instant::now() + Duration::from_secs_f64(flight) + DWELL,
+        veiled: unseen,
+        at: (x, y),
+    });
+    VEILED.store(unseen, Ordering::SeqCst);
+    drop(resting);
+    // Its thread looks at the pointer too (`follow`).
+    crate::platform::annotate_overlay::start_watcher();
+    unseen
+}
+
+/// Whether a pointer is tied to something the watcher should keep looking at.
+pub(crate) fn tied() -> bool {
+    resting().is_some()
+}
+
+fn frame_of(hwnd: HWND) -> Option<pointer_tie::Edges> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some((f64::from(rect.left), f64::from(rect.top), f64::from(rect.right), f64::from(rect.bottom)))
+}
+
+/// A window that was hidden without being minimized (a menu put away, an app
+/// gone to the tray) counts as closed: what shows there next is something else.
+fn window_now(hwnd: HWND) -> WindowNow {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return WindowNow::Gone;
+        }
+        if IsIconic(hwnd).as_bool() || WindowsDesktop::is_cloaked(hwnd) {
+            return WindowNow::Hidden;
+        }
+    }
+    frame_of(hwnd).map_or(WindowNow::Gone, WindowNow::At)
+}
+
+/// One look at what the pointer rests on, from the annotation watcher's
+/// thread: move the pointer with it, take it off screen while the spot cannot
+/// be seen, or let it go. Sends no input and moves nobody's real pointer.
+pub(crate) fn follow() {
+    let (serial, mut tie, window, mut read, listed, mut unprobed) = {
+        let mut resting = resting();
+        let Some(rest) = resting.as_mut() else { return };
+        if Instant::now() < rest.settled {
+            return;
+        }
+        (rest.serial, rest.tie.clone(), rest.window, rest.read.take(), rest.listed.clone(), rest.unprobed)
+    };
+    // The app is asked about the element here, with nothing locked: a move of
+    // the pointer never waits for an app that is slow to answer.
+    let hwnd = HWND(window as *mut _);
+    let window_now = window_now(hwnd);
+    let covered = |x: f64, y: f64| crate::platform::annotate_overlay::is_covered(hwnd, (x, y));
+    let mut element = ElementNow::Unread;
+    if let WindowNow::At(frame) = window_now {
+        match tie.hold {
+            Hold::Element => {
+                if let Some(reader) = read.as_mut() {
+                    element = reader();
+                }
+                // XAML and web apps rebuild their controls: the one the
+                // pointer is on may live on under a new handle.
+                if element == ElementNow::Gone
+                    && let Some(listed) = listed.as_ref()
+                    && let Some((again, edges)) = WindowsDesktop::element_like(window, listed)
+                {
+                    read = Some(again);
+                    element = ElementNow::At(edges);
+                }
+            }
+            Hold::Spot { .. } => {
+                if let Some(reader) = read.as_mut() {
+                    element = reader();
+                }
+                let lost = read.is_some() && element == ElementNow::Gone;
+                let same_size = (frame.2 - frame.0 - (tie.frame.2 - tie.frame.0)).abs() < 0.5
+                    && (frame.3 - frame.1 - (tie.frame.3 - tie.frame.1)).abs() < 0.5;
+                let carried = (tie.point.0 + frame.0 - tie.frame.0, tie.point.1 + frame.1 - tie.frame.1);
+                // What is under the point, to see the content scroll by: read
+                // once, and again when it went (the page changed, which is
+                // not a scroll). Something that fills half the window is a
+                // pane, which stays put whatever scrolls inside it.
+                if (unprobed || lost) && same_size && !covered(carried.0, carried.1) {
+                    unprobed = false;
+                    read = None;
+                    element = ElementNow::Unread;
+                    tie.hold = Hold::Spot { under: None };
+                    let half = (frame.2 - frame.0) * (frame.3 - frame.1) * 0.5;
+                    if let Some((reader, edges)) = WindowsDesktop::element_under(carried.0, carried.1)
+                        && (edges.2 - edges.0) * (edges.3 - edges.1) < half
+                    {
+                        tie.hold = Hold::Spot { under: Some(pointer_tie::within(&edges, &frame)) };
+                        read = Some(reader);
+                        element = ElementNow::At(edges);
+                    }
+                }
+            }
+        }
+    }
+    let verdict = pointer_tie::decide(&tie, &window_now, &element, covered);
+    let mut resting = resting();
+    // The pointer was put somewhere else meanwhile: this look is about the old place.
+    let Some(rest) = resting.as_mut().filter(|rest| rest.serial == serial) else { return };
+    rest.read = read;
+    rest.tie.hold = tie.hold;
+    rest.unprobed = unprobed;
+    match verdict {
+        Verdict::Show(x, y) => {
+            if rest.veiled || (rest.at.0 - x).abs() >= 0.5 || (rest.at.1 - y).abs() >= 0.5 {
+                rest.veiled = false;
+                rest.at = (x, y);
+                VEILED.store(false, Ordering::SeqCst);
+                if let Ok(mut last) = LAST_POINT.lock()
+                    && last.is_some()
+                {
+                    *last = Some((x, y));
+                }
+                post_with(WM_AGENT_REST, 0, x, y);
+            }
+        }
+        Verdict::Hide => {
+            if !rest.veiled {
+                rest.veiled = true;
+                VEILED.store(true, Ordering::SeqCst);
+                post_with(WM_AGENT_REST, 1, 0.0, 0.0);
+            }
+        }
+        Verdict::Drop => {
+            drop(resting);
+            AgentCursor::shared().hide();
+        }
+    }
 }
 
 /// How long an action waits for the pointer, by `COMPUTER_USE_SPEED`.
@@ -318,6 +604,10 @@ fn agent_cursor_enabled() -> bool {
 }
 
 fn post(msg: u32, x: f64, y: f64) {
+    post_with(msg, 0, x, y);
+}
+
+fn post_with(msg: u32, wparam: usize, x: f64, y: f64) {
     let hwnd = HWND(HWND_PTR.load(Ordering::Relaxed) as *mut _);
     if hwnd.0.is_null() {
         return;
@@ -325,7 +615,7 @@ fn post(msg: u32, x: f64, y: f64) {
     let xi = x.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16 as u16 as isize;
     let yi = y.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16 as u16 as isize;
     unsafe {
-        let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM((yi << 16) | xi));
+        let _ = PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM((yi << 16) | xi));
     }
 }
 
@@ -346,6 +636,9 @@ struct Anim {
     alpha: f64,
     fading: bool,
     visible: bool,
+    /// Off screen until the watcher says its spot shows again (`WM_AGENT_REST`):
+    /// still the pointer, with its caption, just not drawn.
+    veiled: bool,
 }
 
 impl Anim {
@@ -367,6 +660,7 @@ impl Anim {
             alpha: 0.0,
             fading: false,
             visible: false,
+            veiled: false,
         }
     }
 }
@@ -544,6 +838,21 @@ unsafe fn hide_caption() {
     }
 }
 
+/// Take the caption off screen and keep it, for a pointer that is off screen
+/// for now: it comes back with the pointer.
+unsafe fn stow_caption() {
+    CAPTION.with(|cell| {
+        if let Some(caption) = cell.borrow_mut().as_mut() {
+            caption.shown = false;
+        }
+    });
+    if let Some(hwnd) = caption_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 /// Draw `text` as a rounded black pill with white text. GDI leaves alpha at 0,
 /// so text is drawn over the opaque pill colour and every pixel's alpha (and
 /// premultiplied colour) is set afterwards from the pill's shape.
@@ -701,6 +1010,11 @@ fn caption_origin(at: (f64, f64), size: (i32, i32), display: Option<(i32, i32, i
 unsafe fn present_caption(state: &Anim) {
     let Some(hwnd) = caption_hwnd() else { return };
     let Some((cx, cy)) = state.current else { return };
+    // Off screen with its pointer (a caption still being written out would
+    // otherwise show itself again).
+    if state.veiled && state.alpha <= 0.0 {
+        return;
+    }
     CAPTION.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(caption) = slot.as_mut() else { return };
@@ -855,6 +1169,34 @@ unsafe extern "system" fn wnd_proc(
                 let _ = SetTimer(Some(hwnd), 1, TICK_MS, None);
                 LRESULT(0)
             }
+            WM_AGENT_REST => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f64;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f64;
+                let up = STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    // Faded out meanwhile: it stays gone.
+                    if !state.visible || state.fading || state.current.is_none() {
+                        return false;
+                    }
+                    if wparam.0 == 1 {
+                        state.veiled = true;
+                    } else {
+                        // What it is on moved: it is there at once, with no flight.
+                        state.veiled = false;
+                        state.target = (x, y);
+                        if state.path_active {
+                            state.path_to = (x, y);
+                        } else {
+                            state.current = Some((x, y));
+                        }
+                    }
+                    true
+                });
+                if up {
+                    let _ = SetTimer(Some(hwnd), 1, TICK_MS, None);
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 let keep = STATE.with(|state_cell| {
                     FB.with(|fb_cell| {
@@ -884,6 +1226,7 @@ unsafe extern "system" fn wnd_proc(
 
 fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
     state.target = (x, y);
+    state.veiled = false;
     let fresh = state.current.is_none() || !state.visible || state.alpha < 0.05;
     if fresh {
         state.current = Some((x, y));
@@ -995,6 +1338,7 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
         busy = state.alpha > 0.0;
         if state.alpha <= 0.0 {
             state.visible = false;
+            state.veiled = false;
             state.current = None;
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1002,6 +1346,18 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
             }
             return false;
         }
+    } else if state.veiled {
+        // Off screen until its spot shows again: faded out, then kept as it
+        // is with the timer stopped.
+        state.alpha = (state.alpha - (TICK_MS as f64) / FADE_OUT_MS).max(0.0);
+        if state.alpha <= 0.0 {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                stow_caption();
+            }
+            return false;
+        }
+        busy = true;
     } else if state.visible && state.alpha < 1.0 {
         // Fade in on first appear (and after a prior fade-out).
         state.alpha = (state.alpha + (TICK_MS as f64) / FADE_IN_MS).min(1.0);
