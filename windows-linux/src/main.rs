@@ -20,6 +20,7 @@ mod capture;
 mod clipboard;
 mod cursor;
 mod desktop_extra;
+mod heard;
 mod history;
 mod host_check;
 mod identity;
@@ -42,6 +43,8 @@ mod tools;
 mod user_click;
 mod user_stop;
 mod voice;
+#[cfg(windows)]
+mod voice_live;
 
 use std::io::{self, BufRead, Write};
 
@@ -142,6 +145,17 @@ fn main() {
         described["speed"] = json!(speed::current().name());
         println!("{described:#}");
         return;
+    }
+
+    // The voice assistant: talk with the person, see their screen, act on it.
+    if mode == Some("voice") {
+        #[cfg(windows)]
+        std::process::exit(voice_live::run(&args[2..]));
+        #[cfg(not(windows))]
+        {
+            eprintln!("leadhand: the voice assistant is available on Windows only so far");
+            std::process::exit(2);
+        }
     }
 
     if mode == Some("computer-history") {
@@ -1899,7 +1913,11 @@ fn run_desktop_tool(
                 desktop.hover(Point::Screen(x, y))?;
             }
             let mods = desktop_extra::Mods::parse(args.get("modifiers"))?;
-            desktop.scroll_with(direction, amount, element, mods)?
+            let at = arg_f64(args, "x").zip(arg_f64(args, "y")).filter(|_| element.is_none() && mods.is_empty());
+            match at.and_then(|(x, y)| desktop.scroll_at(x, y, direction, amount)) {
+                Some(scrolled) => scrolled?,
+                None => desktop.scroll_with(direction, amount, element, mods)?,
+            }
         }
         "set_value" => {
             let element = element_id(

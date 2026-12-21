@@ -412,6 +412,12 @@ pub trait Desktop {
         amount: i32,
         element: Option<u32>,
     ) -> Result<String>;
+    /// `scroll` over a point of the screen instead of an element. None where
+    /// the backend only scrolls at the pointer.
+    fn scroll_at(&mut self, x: f64, y: f64, direction: ScrollDirection, amount: i32) -> Option<Result<String>> {
+        let _ = (x, y, direction, amount);
+        None
+    }
     fn set_value(&mut self, element: u32, value: &str) -> Result<String>;
     fn select_text(&mut self, element: u32, start: usize, length: Option<usize>) -> Result<String>;
     /// Resolve an app query to a pid so shared capture can find its windows.

@@ -1860,6 +1860,27 @@ impl WindowsDesktop {
         found
     }
 
+    /// Last resort for a scroll: the wheel goes to whatever is under the real
+    /// pointer, so the pointer has to move there, and goes back. Returns what
+    /// became of the pointer.
+    fn wheel_with_pointer(x: f64, y: f64, horizontal: i32, vertical: i32) -> Result<String> {
+        let borrowed = Self::borrow_pointer();
+        Self::jump_cursor(x, y)?;
+        let wheeled = (|| {
+            if horizontal != 0 {
+                Self::scroll_wheel(true, horizontal)?;
+            }
+            if vertical != 0 {
+                Self::scroll_wheel(false, vertical)?;
+            }
+            Ok(())
+        })();
+        let back = Self::return_pointer(borrowed);
+        wheeled?;
+        AgentCursor::shared().scrolled(None, true);
+        Ok(back.to_string())
+    }
+
     fn scroll_wheel(horizontal: bool, notches: i32) -> Result<()> {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -4355,24 +4376,8 @@ impl Desktop for WindowsDesktop {
                 AgentCursor::shared().scrolled(None, true);
                 return Ok(format!("{label} in background"));
             }
-            // Last resort: the wheel goes to whatever is under the real
-            // pointer, so the pointer has to move there, and goes back.
             let (x, y) = point?;
-            let borrowed = Self::borrow_pointer();
-            Self::jump_cursor(x, y)?;
-            let wheeled = (|| {
-                if horizontal != 0 {
-                    Self::scroll_wheel(true, horizontal)?;
-                }
-                if vertical != 0 {
-                    Self::scroll_wheel(false, vertical)?;
-                }
-                Ok(())
-            })();
-            let back = Self::return_pointer(borrowed);
-            wheeled?;
-            AgentCursor::shared().scrolled(None, true);
-            return Ok(format!("{label} via cursor{back}"));
+            return Self::wheel_with_pointer(x, y, horizontal, vertical).map(|back| format!("{label} via cursor{back}"));
         }
         // No element: scroll whatever is under the pointer where it already is.
         if horizontal != 0 {
@@ -4383,6 +4388,23 @@ impl Desktop for WindowsDesktop {
         }
         AgentCursor::shared().scrolled(Self::window_under_cursor(), false);
         Ok(format!("{label} at the pointer"))
+    }
+
+    fn scroll_at(&mut self, x: f64, y: f64, direction: ScrollDirection, amount: i32) -> Option<Result<String>> {
+        // The remote viewer's own pointer was already put there.
+        if identity::remote_control() {
+            return None;
+        }
+        let (horizontal, vertical) = direction.deltas(amount);
+        let label = format!("scrolled {direction:?} by {amount} at ({x:.0}, {y:.0})").to_lowercase();
+        Some(check_display_point(x, y).and_then(|()| {
+            AgentCursor::shared().show(x, y);
+            if Self::post_wheel(x, y, horizontal, vertical) {
+                AgentCursor::shared().scrolled(None, true);
+                return Ok(format!("{label} in background"));
+            }
+            Self::wheel_with_pointer(x, y, horizontal, vertical).map(|back| format!("{label} via cursor{back}"))
+        }))
     }
 
     fn set_value(&mut self, element: u32, value: &str) -> Result<String> {

@@ -288,6 +288,13 @@ pub fn clear_all() {
     refresh();
 }
 
+/// What is drawn on screen right now: the shapes and the captions.
+pub fn shapes() -> Vec<Rect> {
+    let scene = scene();
+    let shown = scene.live().filter(|item| !item.covered);
+    shown.flat_map(|item| [Some(item.mark()), item.caption.as_ref().map(|caption| caption.rect)]).flatten().collect()
+}
+
 /// How many annotations are up, and how many of those are hidden right now
 /// because another app's window covers what they mark.
 pub fn on_screen() -> (usize, usize) {
@@ -352,7 +359,7 @@ fn composed() {
 
 /// Whether the person turned animations off (Settings › Accessibility ›
 /// Visual effects › Animation effects).
-fn reduce_motion() -> bool {
+pub(crate) fn reduce_motion() -> bool {
     let mut animations = windows::core::BOOL(1);
     let read = unsafe {
         SystemParametersInfoW(
@@ -391,7 +398,7 @@ fn locate(desktop: &mut dyn Desktop, anchor: &Anchor) -> Result<(Place, Option<F
 
 /// The scale (pixels per 96-dpi pixel) and work area of the display a point
 /// is on; None off every display.
-fn display_at(x: f64, y: f64) -> Option<(f64, Rect)> {
+pub(crate) fn display_at(x: f64, y: f64) -> Option<(f64, Rect)> {
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
     if monitor.is_invalid() {
@@ -425,7 +432,7 @@ fn size_factor() -> f64 {
 
 /// Captions and badge numbers in Segoe UI, drawn by GDI: white on black into
 /// a bitmap of its own, whose brightness is the glyphs' coverage.
-struct GdiText;
+pub(crate) struct GdiText;
 
 /// Text is drawn this many times too large and scaled down: GDI's own
 /// antialiasing at caption sizes is coarse and snaps each letter to a whole
@@ -530,8 +537,8 @@ unsafe fn render_text(text: &str, max_width: i32, size: i32, bold: bool) -> Opti
 
 // ------------------------------------------------------------------ window
 
-/// The overlay's pixels: a DIB section the layered window is updated from.
-struct Surface {
+/// A layered window's pixels: the DIB section it is updated from.
+pub(crate) struct Surface {
     hdc: HDC,
     dib: HBITMAP,
     old: HGDIOBJ,
@@ -545,7 +552,7 @@ thread_local! {
 }
 
 impl Surface {
-    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+    pub(crate) unsafe fn new(width: i32, height: i32) -> Option<Self> {
         unsafe {
             let hdc = CreateCompatibleDC(None);
             if hdc.is_invalid() {
@@ -576,7 +583,35 @@ impl Surface {
         }
     }
 
-    unsafe fn free(self) {
+    /// The pixels as `Canvas` draws them: premultiplied BGRA, top row first.
+    pub(crate) fn pixels(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height * 4) as usize) }
+    }
+
+    /// Put the pixels on screen as `hwnd`, with its top left corner at (left, top).
+    pub(crate) unsafe fn present(&self, hwnd: HWND, left: i32, top: i32) {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&POINT { x: left, y: top }),
+                Some(&SIZE { cx: self.width, cy: self.height }),
+                Some(self.hdc),
+                Some(&POINT { x: 0, y: 0 }),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    pub(crate) unsafe fn free(self) {
         unsafe {
             let _ = SelectObject(self.hdc, self.old);
             let _ = DeleteObject(self.dib.into());
@@ -731,33 +766,13 @@ unsafe fn frame(hwnd: HWND) -> bool {
         if slot.is_none() {
             *slot = unsafe { Surface::new(width, height) };
         }
-        let Some(surface) = slot.as_ref() else { return false };
-        let pixels = unsafe { std::slice::from_raw_parts_mut(surface.bits, (width * height * 4) as usize) };
-        let mut canvas = Canvas::new(pixels, width as usize, height as usize, (f64::from(left), f64::from(top)));
+        let Some(surface) = slot.as_mut() else { return false };
+        let mut canvas = Canvas::new(surface.pixels(), width as usize, height as usize, (f64::from(left), f64::from(top)));
         canvas.clear();
         scene.render(&mut canvas, now);
         let animating = scene.animating(now);
-        let position = POINT { x: left, y: top };
-        let size = SIZE { cx: width, cy: height };
-        let source = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
         unsafe {
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&position),
-                Some(&size),
-                Some(surface.hdc),
-                Some(&source),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
+            surface.present(hwnd, left, top);
             if !VISIBLE.swap(true, Ordering::SeqCst) {
                 let _ = SetWindowPos(
                     hwnd,

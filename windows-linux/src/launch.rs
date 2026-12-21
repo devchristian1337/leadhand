@@ -82,7 +82,8 @@ pub fn find(query: &str) -> Result<Installed> {
 
 /// Choose the one installed app `query` names: an exact name or id first
 /// (ignoring case), then a unique name that starts with it, then a unique name
-/// that contains it. Several candidates are an error that lists them, as an
+/// that contains it, then one that differs only in accents, spaces and
+/// punctuation, as a name that was heard does. Several candidates are an error that lists them, as an
 /// ambiguous running app is, rather than a guess.
 pub fn choose<'a>(query: &str, installed: &'a [Installed]) -> Result<&'a Installed> {
     let wanted = query.trim().to_lowercase();
@@ -126,8 +127,15 @@ pub fn choose<'a>(query: &str, installed: &'a [Installed]) -> Result<&'a Install
             }
         }
     }
+    let mut same = installed.iter().filter(|app| crate::heard::same(query, &app.name));
+    if let (Some(app), None) = (same.next(), same.next()) {
+        return Ok(app);
+    }
+    let near = crate::heard::closest(query, installed.iter().map(|app| app.name.as_str()));
+    let near = near.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(", ");
     Err(DesktopError::new(format!(
-        "no installed app is named '{query}' — pass the name its {} lists, or call list_apps if it is already running",
+        "no installed app is named '{query}'{} — pass the name its {} lists, or call list_apps if it is already running",
+        if near.is_empty() { String::new() } else { format!(" (close to it: {near})") },
         if cfg!(windows) { "Start menu" } else { "app launcher" }
     )))
 }
@@ -364,7 +372,10 @@ fn parse_start_apps(json: &str) -> Vec<Installed> {
     items
         .iter()
         .filter_map(|item| {
-            let name = item.get("Name")?.as_str()?.trim().to_string();
+            // With file extensions shown in File Explorer, Windows lists a
+            // shortcut as "Zeron.lnk", which is nobody's name for the app.
+            let name = item.get("Name")?.as_str()?.trim();
+            let name = name.strip_suffix(".lnk").unwrap_or(name).trim_end().to_string();
             let id = item.get("AppID")?.as_str()?.trim().to_string();
             (!name.is_empty() && !id.is_empty()).then_some(Installed { name, id, command: Vec::new() })
         })
@@ -624,6 +635,9 @@ mod tests {
         assert!(several.contains("matches 2 installed apps") && several.contains("\"Visual Studio Installer\""), "{several}");
         assert!(choose("photoshop", &apps).unwrap_err().0.contains("no installed app is named 'photoshop'"));
         assert!(choose("  ", &apps).is_err());
+        assert_eq!(choose("Visual-Stúdio Code", &apps).unwrap().name, "Visual Studio Code", "as it was heard");
+        let near = choose("Kalculator", &apps).unwrap_err().0;
+        assert!(near.contains("close to it: \"Calculator\""), "suggested, not opened: {near}");
     }
 
     // An Italian Windows whose Start menu lists "Calculator" and "Notepad".
@@ -703,6 +717,9 @@ mod tests {
         assert_eq!(apps[1].id, "{6D809377}\\cafe.exe");
         assert_eq!(parse_start_apps(r#"{"Name":"Only","AppID":"only"}"#).len(), 1);
         assert!(parse_start_apps("not json").is_empty());
+        let shown = parse_start_apps(r#"[{"Name":"Zeron.lnk","AppID":"z"},{"Name":"Zeron Beta.lnk","AppID":"b"}]"#);
+        assert_eq!(choose("zeron", &shown).unwrap().name, "Zeron", "with file extensions shown");
+        assert_eq!(choose("Zerón", &shown).unwrap().id, "z");
     }
 
     #[test]

@@ -321,11 +321,11 @@ fn all_tool_defs() -> Value {
                     },
                     "x": {
                         "type": "number",
-                        "description": "Screen x to scroll over. Remote control only: the pointer moves there first. Ignored otherwise."
+                        "description": "Screen x to scroll over, when there is no element_id. On Windows, and with remote control on any platform; ignored otherwise."
                     },
                     "y": {
                         "type": "number",
-                        "description": "Screen y to scroll over. Remote control only: the pointer moves there first. Ignored otherwise."
+                        "description": "Screen y to scroll over, when there is no element_id. On Windows, and with remote control on any platform; ignored otherwise."
                     },
                     "modifiers": {
                         "type": "array",

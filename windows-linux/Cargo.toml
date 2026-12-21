@@ -33,6 +33,9 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 rquickjs = "=0.15.0"
 
 [target.'cfg(windows)'.dependencies]
+# `leadhand voice`: one blocking WebSocket to the realtime model, over the
+# system's own TLS (SChannel), so no async runtime and no bundled certificates.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "native-tls"] }
 # Friendly wrapper over the UI Automation COM API. Raw `windows` bindings would
 # put several hundred lines of COM plumbing between us and every tool call.
 uiautomation = "0.25.1"
@@ -78,6 +81,13 @@ windows = { version = "0.62.2", features = [
   # CUIAutomation8 client (platform/windows.rs).
   "Win32_UI_Accessibility",
   "Win32_System_Com",
+  # leadhand voice: microphone and speaker (WASAPI), the key in Credential
+  # Manager, its hidden prompt, and the language of the indicator (voice_live).
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Security_Credentials",
+  "Win32_System_Console",
+  "Win32_Globalization",
   # On-screen text for apps that expose little to UI Automation (platform/ocr.rs).
   "Foundation",
   "Graphics_Imaging",

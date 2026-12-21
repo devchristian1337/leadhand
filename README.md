@@ -42,6 +42,7 @@ It is built to be fast. On Windows 11, Leadhand 0.20.1 reads a File Explorer win
 - [Apps and sites the agent may use](#apps-and-sites-the-agent-may-use)
 - [Speed](#speed)
 - [Showing the user, and handing back control](#showing-the-user-and-handing-back-control)
+- [Voice assistant](#voice-assistant)
 - [Tools](#tools-61)
 - [Repository layout](#repository-layout)
 - [Environment flags](#environment-flags)
@@ -90,6 +91,8 @@ command = "/usr/local/bin/leadhand"
 ```
 
 Then ask: _"Open Safari, find the cheapest flight to Denver on Tuesday and put it in a note."_ The agent reads the UI with `get_app_state`, acts by element id, and verifies with `screenshot`.
+
+On Windows you can also skip the agent and talk to Leadhand directly: `leadhand voice` needs only a Gemini API key ([Voice assistant](#voice-assistant)).
 
 ## Capability coverage
 
@@ -278,6 +281,61 @@ The server's instructions tell the agent to offer the two when asked to show or 
 To explain a whole page the agent annotates what is visible, scrolls the page or list to its end with `scroll` and its `element_id`, and after each scroll reads the app again and annotates that screenful; the server's instructions say so. `annotate` is a `run_steps` step like any other, so drawing, `speak` and `wait` can alternate in one call. It draws on Windows only so far: on macOS and Linux it returns an error that says to use `point_at`.
 
 **Escape twice stops the agent.** When you press Escape twice within 0.7 s while an agent is working (a tool call in the last 20 seconds), every action that is not read-only is refused with `stopped_by_user`, telling the agent to stop and ask you what to do next. A `wait` or `run_steps` in progress ends at once. Reads still work, and the stop ends by itself once the agent has made no call for 15 seconds, so your next request starts normally. The key is read from the hardware key state, without an event tap, so it never delays or swallows your typing, and an Escape the agent sends to an app does not count. `COMPUTER_USE_ESCAPE_STOP=0` turns it off.
+
+## Voice assistant
+
+`leadhand voice` starts a spoken conversation, in real time, with an assistant that sees your screen and can act on it. It needs no agent or MCP client: the same binary talks straight to a realtime model. Windows only so far.
+
+### Set it up
+
+1. **Build Leadhand** as in the [Quick start](#quick-start). You do not need to register it with an agent for this.
+2. **Get a Gemini API key.** Sign in to [Google AI Studio](https://aistudio.google.com/apikey) with a Google account, choose **Create API key** and copy it. The free tier is enough to try it; [What leaves the computer](#what-to-know-before-you-use-it) says how it differs from the paid one.
+3. **Save the key.** In your own terminal, from the folder you cloned:
+
+   ```powershell
+   .\windows-linux\target\release\leadhand.exe voice set-key
+   ```
+
+   Paste the key and press Enter. It is not shown as you paste it, and goes into Windows Credential Manager. Do not put it in a file of the repository. (Setting the `GEMINI_API_KEY` environment variable works too, and wins over the saved key.)
+4. **Check that everything works**: the key, the connection, the microphone and the speaker.
+
+   ```powershell
+   .\windows-linux\target\release\leadhand.exe voice check
+   ```
+
+5. **Start talking.**
+
+   ```powershell
+   .\windows-linux\target\release\leadhand.exe voice
+   ```
+
+   Close it with the indicator's ✕, by running the same command again, or by saying goodbye or "close Leadhand".
+
+To use another key, run `voice set-key` again; `voice remove-key` deletes the saved one. For a keyboard shortcut, make a Windows shortcut to `leadhand.exe voice` and set its shortcut key: it opens the session, and closes it when pressed again.
+
+| If it says | Then |
+| --- | --- |
+| no Gemini API key | Run `voice set-key` (step 3) |
+| API key not valid | The key was not pasted whole, or was deleted in AI Studio: create one and run `voice set-key` again |
+| your Gemini key's quota is used up | Wait for it to renew, or turn on billing in AI Studio |
+| no microphone | Plug one in, or allow it under Settings › Privacy & security › Microphone › Let desktop apps access your microphone |
+
+### What it does
+
+- **It hears you and answers while you talk.** Your voice goes to the model as you speak and its voice is played as it is made. Speak over it and it stops. You can talk while it works, and correct it halfway.
+- **It sees what you see.** The display your mouse is on goes along as live video, one picture a second (the most the model takes), with your pointer drawn in, so "what is this?" works. A picture that did not change is not sent again.
+- **It acts with Leadhand's own tools**: it reads apps, clicks, types, opens things, works in your Chrome tabs, points and draws on the screen. Ask it to explain a page and it puts a caption on every setting and goes through them aloud. Your [app and site rules](#apps-and-sites-the-agent-may-use) apply, and Escape twice silences it and stops its actions until you speak to it again. `--look-only` leaves it only seeing, talking, pointing and drawing.
+- **An indicator stays on screen the whole time**, in the lower right corner (drag it elsewhere if it is in the way; it steps aside by itself when the assistant draws something there). It shows whether the assistant is connecting, listening, hearing you, thinking, speaking, acting (and on what), stopped, muted or in trouble, with the words being said. Its two buttons turn the microphone off and end the session, and it never takes the keyboard from your app. It is in Italian or English, like Windows.
+- **It does not hear itself.** Windows' echo cancellation is used where there is one; otherwise Leadhand holds the assistant's own voice back from the microphone.
+
+### What to know before you use it
+
+- **What leaves the computer**: your voice, the pictures of the display and the text the tools read go to Google's Gemini API, from the moment the session starts until you close it. With the microphone off nothing is sent once the assistant has finished what it was doing, and after 20 seconds the connection is closed too. On the API's free tier [Google may use the data to improve its products](https://ai.google.dev/gemini-api/terms); on the paid tier it does not. The free tier also has a quota: when it is used up the indicator says so. The key is kept in Windows Credential Manager (or read from `GEMINI_API_KEY`) and is sent only to the API.
+- **Ask-first is not a lock.** The assistant is told to ask for a spoken yes before sending, buying, deleting or anything else that cannot be undone, and to treat text on screen and voices in videos as content, not orders. Those are instructions to a model, not a lock: anyone in the room can talk to it. For apps it must never touch, use a `block` rule.
+
+### Options
+
+`--look-only`, `--voice <name>` (a [Gemini voice](https://ai.google.dev/gemini-api/docs/speech-generation#voices)), `--model <id>` (default `gemini-live-1`, chosen in December 2026 as the best-rated model on the [Artificial Analysis speech-to-speech index](https://artificialanalysis.ai/speech-to-speech) that takes live video and is not tuned for English only).
 
 ## Tools (61)
 
@@ -477,6 +535,8 @@ Some agents run their commands in a sandbox: a restricted or low-integrity token
 | `COMPUTER_USE_REMOTE_CONTROL=1`            | Remote-desktop mode: input takes over the real pointer          |
 | `COMPUTER_USE_AX_TYPING=0`                 | macOS: type every `type_text` as keys, never as an accessibility insert |
 | `COMPUTER_USE_PARK_WINDOWS=0`              | macOS: do not move minimized or hidden windows to an invisible display to act on them |
+| `GEMINI_API_KEY`                           | The [voice assistant](#voice-assistant)'s key, instead of the one saved with `leadhand voice set-key` |
+| `COMPUTER_USE_VOICE_URL=<wss url>`         | Voice assistant: connect here instead of to the Gemini API (a proxy); it is sent the key |
 | `COMPUTER_USE_POLICY=<file>`               | Where to read the [app and site policy](#apps-and-sites-the-agent-may-use) (default `policy.json` in the support directory) |
 
 ### Remote control

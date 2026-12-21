@@ -67,6 +67,19 @@ pub fn frame(request: &LiveRequest) -> Result<LiveFrame, LiveError> {
     }
 }
 
+/// The display as it is now, with `paint` drawn over the full-size image
+/// before it is scaled and encoded: what a voice session shows its model
+/// (voice_live).
+#[cfg(windows)]
+pub fn painted(
+    display: usize,
+    max_width: u32,
+    format: CaptureFormat,
+    paint: impl FnOnce(&mut image::RgbaImage, crate::capture::CaptureFrame),
+) -> Result<Capture, LiveError> {
+    duplication::painted(display, max_width, format, paint)
+}
+
 #[cfg(windows)]
 impl From<DesktopError> for LiveError {
     fn from(error: DesktopError) -> Self {
@@ -152,24 +165,44 @@ mod duplication {
         STATE.with(|state| state.borrow_mut().serve(request))
     }
 
+    pub fn painted(
+        display: usize,
+        max_width: u32,
+        format: CaptureFormat,
+        paint: impl FnOnce(&mut RgbaImage, CaptureFrame),
+    ) -> Result<Capture, LiveError> {
+        crate::capture::before_screen_read(Duration::from_secs(6));
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.ready(display)?;
+            state.acquire(Duration::ZERO)?;
+            let (Some(mut image), Some(session)) = (state.latest.clone(), state.session.as_ref()) else {
+                return Err(LiveError::Failed("the live capture has no image yet".into()));
+            };
+            paint(&mut image, session.frame);
+            Ok(capture::finish(image, session.frame, max_width, format)?)
+        })
+    }
+
     impl State {
-        fn serve(&mut self, request: &LiveRequest) -> Result<LiveFrame, LiveError> {
+        /// Have a duplication of `display` open, with an image.
+        fn ready(&mut self, display: usize) -> Result<(), LiveError> {
             if self
                 .unsupported
-                .is_some_and(|(display, at)| display == request.display && at.elapsed() < UNSUPPORTED_RETRY)
+                .is_some_and(|(unsupported, at)| unsupported == display && at.elapsed() < UNSUPPORTED_RETRY)
             {
                 return Err(LiveError::Unsupported);
             }
             let idle = self.last_request.is_some_and(|at| at.elapsed() > IDLE_RELEASE);
             self.last_request = Some(Instant::now());
-            if idle || self.session.as_ref().is_some_and(|session| session.display != request.display) {
+            if idle || self.session.as_ref().is_some_and(|session| session.display != display) {
                 self.close();
             }
             if self.session.is_none() {
-                match Session::open(request.display) {
+                match Session::open(display) {
                     Ok(session) => self.session = Some(session),
                     Err(LiveError::Unsupported) => {
-                        self.unsupported = Some((request.display, Instant::now()));
+                        self.unsupported = Some((display, Instant::now()));
                         return Err(LiveError::Unsupported);
                     }
                     Err(error) => return Err(error),
@@ -178,7 +211,11 @@ mod duplication {
                     self.seed()?;
                 }
             }
+            Ok(())
+        }
 
+        fn serve(&mut self, request: &LiveRequest) -> Result<LiveFrame, LiveError> {
+            self.ready(request.display)?;
             let deadline = Instant::now() + Duration::from_millis(u64::from(request.wait_ms));
             let wants_newer =
                 |state: &Self| state.latest.is_none() || request.after.is_some_and(|after| state.seq <= after);

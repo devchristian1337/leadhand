@@ -1,0 +1,655 @@
+//! What the voice assistant can do on the computer: a short list of the
+//! server's own tools, described briefly (a voice model is slowed by the full
+//! 61), and the thread that runs them. Every call goes through `call_tool`,
+//! so the user's app and site rules and the Escape stop hold here too.
+
+use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use image::RgbaImage;
+use serde_json::{Map, Value, json};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+
+use super::gemini::Call;
+use super::{eyes, lock};
+use crate::annotate::Rect;
+use crate::platform::windows::WindowsDesktop;
+use crate::capture::CaptureFrame;
+
+/// The longest result handed to the model.
+const MOST_TEXT: usize = 10_000;
+
+/// A tool as the model is told of it.
+struct Hand {
+    name: &'static str,
+    about: &'static str,
+    /// Name, kind and description; a kind that ends in `!` is required.
+    params: &'static [(&'static str, &'static str, &'static str)],
+    /// Whether it changes anything, and so is left out of a look-only session.
+    acts: bool,
+    /// Whether the reply should carry the app's or the page's new state.
+    state: bool,
+}
+
+const ELEMENT: (&str, &str, &str) = ("element_id", "string", "Element id such as e12, from the latest state");
+const X: (&str, &str, &str) =
+    ("x", "number", "Only without an element_id: position in the video image, 0 (left) to 1000 (right)");
+const Y: (&str, &str, &str) = ("y", "number", "0 (top) to 1000 (bottom)");
+const TAB: (&str, &str, &str) = ("tab_id", "integer!", "Tab id");
+
+const HANDS: &[Hand] = &[
+    Hand {
+        name: "get_app_state",
+        about: "Read an app's window: its controls and text, with the element ids the other tools take. Do this before acting. Each read replaces all earlier ids.",
+        params: &[
+            ("app", "string!", "App name, or \"frontmost\" for the app in front of the person"),
+            ("query", "string", "List only elements whose name or value contains this"),
+        ],
+        acts: false,
+        state: false,
+    },
+    Hand { name: "list_apps", about: "List the running apps.", params: &[], acts: false, state: false },
+    Hand { name: "list_windows", about: "List the open windows.", params: &[], acts: false, state: false },
+    Hand {
+        name: "launch_app",
+        about: "Open an app (or files and web addresses with it) and read its window.",
+        params: &[("app", "string!", "App name"), ("open", "strings", "Files or URLs to open in it")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "activate_app",
+        about: "Bring a running app to the front.",
+        params: &[("app", "string!", "App name")],
+        acts: true,
+        state: false,
+    },
+    Hand {
+        name: "click",
+        about: "Click a control.",
+        params: &[ELEMENT, X, Y, ("click_count", "integer", "2 for a double click")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "right_click",
+        about: "Right-click a control, to open its context menu.",
+        params: &[ELEMENT, X, Y],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "type_text",
+        about: "Type text into a field, or where the keyboard focus is.",
+        params: &[("text", "string!", "What to type"), ELEMENT, ("app", "string", "App the keys go to, without an element_id")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "set_value",
+        about: "Replace a field's whole value.",
+        params: &[("element_id", "string!", "Element id"), ("value", "string!", "The new value")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "press_key",
+        about: "Press a key or a shortcut, such as key s with modifiers [ctrl].",
+        params: &[
+            ("key", "string!", "Key name: return, tab, escape, down, a, f5"),
+            ("modifiers", "strings", "ctrl, shift, alt, win"),
+            ("app", "string", "App the key goes to"),
+        ],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "scroll",
+        about: "Scroll. With only a direction it scrolls the page in the middle of the window in front, which is nearly always what is meant. For a side list or another pane give one of the entries in it as element_id. It answers whether anything moved.",
+        params: &[
+            ("direction", "string", "up, down, left or right"),
+            ("amount", "integer", "Notches: 5 is about half a screen, 10 a whole one"),
+            ELEMENT,
+            X,
+            Y,
+        ],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "drag",
+        about: "Drag from one place to another.",
+        params: &[
+            ("from_element_id", "string", "Where to start"),
+            ("to_element_id", "string", "Where to drop"),
+            ("from_x", "number", "0 to 1000 in the video image, without an element"),
+            ("from_y", "number", "0 to 1000"),
+            ("to_x", "number", "0 to 1000"),
+            ("to_y", "number", "0 to 1000"),
+        ],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "perform_action",
+        about: "Run a control's own action.",
+        params: &[
+            ("element_id", "string!", "Element id"),
+            ("action", "string!", "press, expand, collapse, toggle, select, increment, decrement or scroll_into_view"),
+        ],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "invoke_menu",
+        about: "Choose from an app's menu bar.",
+        params: &[("app", "string!", "App name"), ("path", "strings!", "Menu path, such as File, Export")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "wait_for",
+        about: "Wait until an element appears in an app, or is gone.",
+        params: &[
+            ("app", "string!", "App name"),
+            ("query", "string!", "Text of the element"),
+            ("state", "string", "appear or gone"),
+        ],
+        acts: false,
+        state: false,
+    },
+    Hand {
+        name: "point_at",
+        about: "Show the person one thing on screen: your pointer goes there with a short caption. Presses nothing.",
+        params: &[ELEMENT, X, Y, ("label", "string", "Caption of a few words, in the person's language")],
+        acts: false,
+        state: false,
+    },
+    Hand {
+        name: "annotate",
+        about: "Draw on the person's screen, on up to 20 things in one call: outlines, circles and arrows, each with a caption that explains it. The drawings stay until cleared or until their page scrolls.",
+        params: &[
+            ("annotations", "annotations", "What to draw"),
+            ("clear", "strings", "Remove earlier ones first: [\"all\"]"),
+        ],
+        acts: false,
+        state: false,
+    },
+    Hand {
+        name: "browser_list_tabs",
+        about: "List the tabs of the person's Chrome, with their ids.",
+        params: &[("all", "boolean", "true for the person's own tabs too")],
+        acts: false,
+        state: false,
+    },
+    Hand {
+        name: "browser_use_tab",
+        about: "Take over one of the person's Chrome tabs, to read and act in it.",
+        params: &[TAB],
+        acts: true,
+        state: false,
+    },
+    Hand {
+        name: "browser_open_tab",
+        about: "Open a web address in a new Chrome tab of yours.",
+        params: &[("url", "string", "Address")],
+        acts: true,
+        state: false,
+    },
+    Hand {
+        name: "browser_navigate",
+        about: "Go to a web address in a tab.",
+        params: &[TAB, ("url", "string!", "Address")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "browser_snapshot",
+        about: "List the controls of a tab's page, with the indices the other browser tools take.",
+        params: &[TAB, ("query", "string", "List only controls that contain this")],
+        acts: false,
+        state: false,
+    },
+    Hand {
+        name: "browser_read",
+        about: "Read the text of a tab's page.",
+        params: &[TAB, ("query", "string", "Keep only lines that contain this")],
+        acts: false,
+        state: false,
+    },
+    Hand {
+        name: "browser_click",
+        about: "Click a control of a tab's page.",
+        params: &[TAB, ("index", "integer!", "Index from the latest snapshot")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "browser_fill",
+        about: "Replace a field's value in a tab's page.",
+        params: &[TAB, ("index", "integer!", "Index from the latest snapshot"), ("text", "string!", "The new value")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "browser_press_key",
+        about: "Press a key in a tab.",
+        params: &[TAB, ("key", "string!", "Key name"), ("modifiers", "strings", "ctrl, shift, alt")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "browser_scroll",
+        about: "Scroll a tab's page.",
+        params: &[TAB, ("direction", "string", "up or down"), ("to", "string", "top or bottom")],
+        acts: true,
+        state: true,
+    },
+    Hand {
+        name: "browser_release_tab",
+        about: "Give a tab back to the person when you are done with it.",
+        params: &[TAB],
+        acts: true,
+        state: false,
+    },
+];
+
+fn hands(look_only: bool, browser: bool) -> impl Iterator<Item = &'static Hand> {
+    HANDS.iter().filter(move |hand| !(look_only && hand.acts) && (browser || !hand.name.starts_with("browser_")))
+}
+
+/// The tools as the model's function declarations.
+pub fn declarations(look_only: bool) -> Vec<Value> {
+    let mut declared: Vec<Value> = hands(look_only, crate::tools::browser_control_enabled()).map(declaration).collect();
+    declared.push(json!({
+        "name": END_SESSION,
+        "description": "Close yourself: end this voice session and take your indicator off the screen. Use it when the person asks to close, quit or turn off Leadhand (you), or says goodbye to you. It closes no other app.",
+        "behavior": "NON_BLOCKING"
+    }));
+    declared
+}
+
+/// The one tool the session answers itself: it is about the session.
+pub const END_SESSION: &str = "end_session";
+
+fn declaration(hand: &Hand) -> Value {
+    // NON_BLOCKING: the assistant goes on listening and talking meanwhile.
+    let mut declared = json!({ "name": hand.name, "description": hand.about, "behavior": "NON_BLOCKING" });
+    if hand.params.is_empty() {
+        return declared;
+    }
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for (name, kind, about) in hand.params {
+        let plain = kind.trim_end_matches('!');
+        if plain != *kind {
+            required.push(*name);
+        }
+        let mut property = match plain {
+            "strings" => json!({ "type": "ARRAY", "items": { "type": "STRING" } }),
+            "annotations" => json!({ "type": "ARRAY", "items": annotation() }),
+            other => json!({ "type": other.to_ascii_uppercase() }),
+        };
+        property["description"] = json!(about);
+        properties.insert((*name).to_string(), property);
+    }
+    declared["parameters"] = json!({ "type": "OBJECT", "properties": properties });
+    if !required.is_empty() {
+        declared["parameters"]["required"] = json!(required);
+    }
+    declared
+}
+
+fn annotation() -> Value {
+    let field = |kind: &str, about: &str| json!({ "type": kind, "description": about });
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "kind": field("STRING", "highlight (outline), circle (small controls), arrow, badge (a number) or caption"),
+            "element_id": field("STRING", "What it marks, from the latest state"),
+            "to_element_id": field("STRING", "For an arrow: what it points at"),
+            "x": field("NUMBER", "Without an element: 0 to 1000 in the video image"),
+            "y": field("NUMBER", "0 to 1000"),
+            "text": field("STRING", "Caption, in the person's language: what the thing does or changes, in one plain sentence, not just its name"),
+            "color": field("STRING", "Colour name")
+        },
+        "required": ["kind"]
+    })
+}
+
+/// The arguments as the tool takes them: positions in the video image become
+/// screen coordinates, and the new state is asked for where the tool has one.
+fn prepare(call: &Call, frame: Option<CaptureFrame>, last: bool) -> Result<Value, String> {
+    let hand = HANDS.iter().find(|hand| hand.name == call.name).ok_or_else(|| format!("there is no tool '{}'", call.name))?;
+    let mut args = call.args.clone();
+    place(&mut args, frame)?;
+    if hand.state && last {
+        args["return_state"] = json!(true);
+    }
+    Ok(args)
+}
+
+fn place(value: &mut Value, frame: Option<CaptureFrame>) -> Result<(), String> {
+    match value {
+        Value::Array(items) => items.iter_mut().try_for_each(|item| place(item, frame)),
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(name, field)| {
+            let across = matches!(name.as_str(), "x" | "from_x" | "to_x");
+            if !across && !matches!(name.as_str(), "y" | "from_y" | "to_y") {
+                return place(field, frame);
+            }
+            let Some(share) = field.as_f64() else { return Ok(()) };
+            let frame = frame.ok_or("the screen has not been seen yet, so there is no position to act at; use an element_id")?;
+            if !(0.0..=1000.0).contains(&share) {
+                return Err(format!("{name} must be from 0 to 1000"));
+            }
+            // The last pixel, not the one after it.
+            let at = |start: f64, size: f64| (start + (size - 1.0).max(0.0) * share / 1000.0).round();
+            *field = json!(if across { at(frame.x, frame.width) } else { at(frame.y, frame.height) });
+            Ok(())
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a call names a control by its place in a reading.
+fn uses_ids(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(uses_ids),
+        Value::Object(fields) => {
+            fields.iter().any(|(name, field)| name.ends_with("element_id") || name == "index" || uses_ids(field))
+        }
+        _ => false,
+    }
+}
+
+/// Calls the model asked for together.
+#[derive(Debug)]
+pub struct Job {
+    pub calls: Vec<Call>,
+    /// The connection that asked: a later one does not know the calls.
+    pub link: u64,
+    /// The reading (see `Done`) the model had when it asked.
+    pub reading: u64,
+}
+
+/// Their outcomes, those that never ran included.
+#[derive(Debug)]
+pub struct Done {
+    pub outcomes: Vec<(Call, Result<String, String>)>,
+    pub link: u64,
+    /// Every reading of an app or a page gives all controls new ids, and is
+    /// counted: ids from one reading are not used on another.
+    pub reading: u64,
+}
+
+const STALE: &str = "not done: the controls were read again since these ids were given, and they now belong to other \
+controls. Take the ids from the latest state";
+
+/// Run calls in order. Nothing is read between them, so the ids they were
+/// asked with stay good; the last one brings the new state. The first that
+/// fails stops the rest, which were meant for what it should have led to.
+fn run_together(
+    job: Job,
+    reading: &mut u64,
+    mut one: impl FnMut(&Call, bool) -> Option<Result<String, String>>,
+) -> Vec<(Call, Result<String, String>)> {
+    let count = job.calls.len();
+    let mut failed = false;
+    let mut outcomes = Vec::with_capacity(count);
+    for (index, call) in job.calls.into_iter().enumerate() {
+        let last = index + 1 == count;
+        let outcome = if failed {
+            Some(Err("not done: the step before it failed".to_string()))
+        } else if uses_ids(&call.args) && job.reading != *reading {
+            Some(Err(STALE.to_string()))
+        } else {
+            let outcome = one(&call, last);
+            let reads = matches!(call.name.as_str(), "get_app_state" | "wait_for" | "browser_snapshot");
+            if outcome.is_some() && (reads || last && HANDS.iter().any(|hand| hand.name == call.name && hand.state)) {
+                *reading += 1;
+            }
+            outcome
+        };
+        // None was withdrawn: nobody waits for an answer.
+        let Some(outcome) = outcome else { continue };
+        failed |= outcome.is_err();
+        outcomes.push((call, outcome));
+    }
+    outcomes
+}
+
+/// Calls the server took back before they ran.
+pub type Withdrawn = Arc<Mutex<HashSet<String>>>;
+
+/// Start the thread that runs the tools, one after another in the order asked.
+pub fn start(
+    look_only: bool,
+    seen: Arc<Mutex<Option<CaptureFrame>>>,
+    withdrawn: Withdrawn,
+    done: impl Fn(Done) + Send + 'static,
+) -> (Sender<Job>, Option<thread::JoinHandle<()>>) {
+    let (sender, jobs) = channel();
+    let thread = thread::Builder::new()
+        .name("leadhand-voice-hands".into())
+        .spawn(move || work(look_only, &seen, &withdrawn, &jobs, &done));
+    (sender, thread.ok())
+}
+
+fn work(
+    look_only: bool,
+    seen: &Mutex<Option<CaptureFrame>>,
+    withdrawn: &Mutex<HashSet<String>>,
+    jobs: &Receiver<Job>,
+    done: &impl Fn(Done),
+) {
+    let mut desktop = crate::platform::backend().map_err(|error| eprintln!("leadhand: voice: {error}")).ok();
+    let mut browser = if crate::tools::browser_control_enabled() {
+        crate::browser::BrowserBridge::new()
+    } else {
+        crate::browser::BrowserBridge::inert()
+    };
+    crate::launch::warm();
+    let mut reading = 0;
+    while let Ok(job) = jobs.recv() {
+        let link = job.link;
+        let outcomes = run_together(job, &mut reading, |call, last| {
+            if lock(withdrawn).remove(&call.id) {
+                return None;
+            }
+            if !hands(look_only, true).any(|hand| hand.name == call.name) {
+                return Some(Err(format!("there is no tool '{}'", call.name)));
+            }
+            Some(prepare(call, *lock(seen), last).and_then(|mut args| {
+                let _pointer = crate::DesktopToolGuard::enter();
+                let _stop = crate::StopCallGuard::enter();
+                let scrolled = (call.name == "scroll").then(|| scroll_area(&mut args, desktop.as_deref_mut())).flatten();
+                let before = scrolled.and_then(eyes::glance);
+                let params = json!({ "name": call.name, "arguments": args });
+                let result = read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))?;
+                match scrolled.zip(before) {
+                    Some((area, before)) => seen_to_move(area, &before, result),
+                    None => Ok(result),
+                }
+            }))
+        });
+        done(Done { outcomes, link, reading });
+    }
+    if crate::tools::browser_control_enabled() && browser.is_connected() {
+        let _ = browser.call("close_client_tabs", &json!({}));
+    }
+}
+
+/// The window a scroll is about to move something in. With no place given it
+/// is aimed at the middle of the window in front: the wheel would otherwise
+/// turn wherever the person's own pointer happens to be.
+fn scroll_area(args: &mut Value, desktop: Option<&mut (dyn crate::platform::Desktop + '_)>) -> Option<Rect> {
+    let area = |window: HWND| {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+        Some(Rect::new(f64::from(rect.left), f64::from(rect.top), f64::from(rect.right), f64::from(rect.bottom)))
+    };
+    if let Some(id) = args["element_id"].as_str() {
+        let place = desktop?.element_place(crate::element_id(id).ok()?).ok()?;
+        return area(HWND(place.window? as *mut _));
+    }
+    if let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) {
+        return area(WindowsDesktop::root_at(x, y)?);
+    }
+    let front = area(unsafe { GetForegroundWindow() })?;
+    let (x, y) = front.center();
+    (args["x"], args["y"]) = (json!(x), json!(y));
+    Some(front)
+}
+
+const DID_NOT_MOVE: &str = "nothing moved. If you gave an element or a position, it may have been the wrong part: scroll again \
+with only the direction. Without one, the page is already at that end; say so";
+
+/// A wheel turned is not a page scrolled: look whether the view changed.
+fn seen_to_move(area: Rect, before: &RgbaImage, result: String) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        // Without a second look there is nothing to say against it.
+        if eyes::glance(area).is_none_or(|after| eyes::moved(before, &after)) {
+            return Ok(result);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{DID_NOT_MOVE}\n\n{result}"));
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// A tool result's text, cut to what a voice model should have to read.
+fn read_result(result: &Value) -> Result<String, String> {
+    let texts: Vec<&str> =
+        result["content"].as_array().into_iter().flatten().filter_map(|item| item["text"].as_str()).collect();
+    let mut text = texts.join("\n");
+    if let Some((cut, _)) = text.char_indices().nth(MOST_TEXT) {
+        text.truncate(cut);
+        text.push_str("\n… cut here: pass query to read only what you need");
+    }
+    if result["isError"].as_bool() == Some(true) { Err(text) } else { Ok(text) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: CaptureFrame = CaptureFrame { x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0 };
+
+    fn call(name: &str, args: Value) -> Call {
+        Call { id: "1".into(), name: name.into(), args }
+    }
+
+    // The short descriptions are written by hand, so the server's own list
+    // says whether what they promise exists.
+    #[test]
+    fn every_hand_is_a_real_tool_with_those_arguments() {
+        let defs = crate::tools::tool_defs();
+        let defs = defs.as_array().unwrap();
+        for hand in HANDS {
+            let tool = defs.iter().find(|tool| tool["name"] == hand.name).unwrap_or_else(|| panic!("no tool {}", hand.name));
+            let schema = &tool["inputSchema"];
+            for (name, kind, _) in hand.params {
+                assert!(schema["properties"].get(*name).is_some(), "{} has no {name}", hand.name);
+                let plain = match kind.trim_end_matches('!') {
+                    "strings" | "annotations" => "array",
+                    other => other,
+                };
+                assert_eq!(schema["properties"][*name]["type"], plain, "{}.{name}", hand.name);
+            }
+            for required in schema["required"].as_array().into_iter().flatten() {
+                let ours = hand.params.iter().find(|(name, ..)| *name == required);
+                assert!(ours.is_some_and(|(_, kind, _)| kind.ends_with('!')), "{} must require {required}", hand.name);
+            }
+            assert!(!hand.state || schema["properties"].get("return_state").is_some(), "{} has no return_state", hand.name);
+            let looks = crate::tools::is_read_only(hand.name);
+            // Drawing and pointing change nothing in any app.
+            assert!(hand.acts != looks || hand.name == "annotate" || hand.name == "point_at", "{}: acts is wrong", hand.name);
+        }
+    }
+
+    #[test]
+    fn a_look_only_session_is_given_nothing_that_acts() {
+        let names: Vec<&str> = hands(true, true).map(|hand| hand.name).collect();
+        assert!(names.contains(&"get_app_state") && names.contains(&"annotate") && names.contains(&"browser_read"));
+        assert!(!names.iter().any(|name| ["click", "type_text", "launch_app", "browser_click"].contains(name)));
+        assert!(!hands(false, false).any(|hand| hand.name.starts_with("browser_")));
+    }
+
+    #[test]
+    fn declarations_are_in_the_models_schema() {
+        let declared = declaration(HANDS.iter().find(|hand| hand.name == "invoke_menu").unwrap());
+        assert_eq!(declared["behavior"], "NON_BLOCKING");
+        assert_eq!(declared["parameters"]["type"], "OBJECT");
+        assert_eq!(declared["parameters"]["properties"]["path"]["items"]["type"], "STRING");
+        assert_eq!(declared["parameters"]["required"], json!(["app", "path"]));
+        let bare = declaration(HANDS.iter().find(|hand| hand.name == "list_apps").unwrap());
+        assert!(bare.get("parameters").is_none());
+    }
+
+    #[test]
+    fn positions_in_the_image_become_screen_coordinates() {
+        let args = prepare(&call("click", json!({ "x": 0, "y": 1000 })), Some(FRAME), true).unwrap();
+        assert_eq!((args["x"].as_f64(), args["y"].as_f64()), (Some(-1920.0), Some(1079.0)));
+        assert_eq!(args["return_state"], true);
+        let drawn = json!({ "annotations": [{ "kind": "circle", "x": 500, "y": 500, "text": "x" }] });
+        let args = prepare(&call("annotate", drawn), Some(FRAME), true).unwrap();
+        assert_eq!(args["annotations"][0]["x"], -961.0);
+        assert!(args.get("return_state").is_none());
+        assert!(prepare(&call("click", json!({ "x": 1200, "y": 5 })), Some(FRAME), true).unwrap_err().contains("0 to 1000"));
+        assert!(prepare(&call("click", json!({ "x": 1, "y": 5 })), None, true).unwrap_err().contains("element_id"));
+        assert!(prepare(&call("click", json!({ "element_id": "e1" })), None, true).is_ok());
+        assert!(prepare(&call("run_script", json!({})), None, true).is_err());
+    }
+
+    // Asked for 1 2 × 8 = in one go, it pressed 1 2 × 7 +: every click read
+    // the app again, and the ids moved under the ones that followed.
+    #[test]
+    fn calls_asked_for_together_act_on_the_ids_they_were_asked_with() {
+        let press = |id: &str| call("click", json!({ "element_id": id }));
+        let mut reading = 4;
+        let mut ran = Vec::new();
+        let job = Job { calls: vec![press("e1"), press("e2"), press("e3")], link: 1, reading: 4 };
+        let outcomes = run_together(job, &mut reading, |call, last| {
+            ran.push((call.args["element_id"].clone(), last));
+            Some(Ok("pressed".into()))
+        });
+        assert_eq!(ran, [(json!("e1"), false), (json!("e2"), false), (json!("e3"), true)], "only the last reads");
+        assert!(outcomes.iter().all(|(_, outcome)| outcome.is_ok()));
+        assert_eq!(reading, 5);
+        assert!(prepare(&press("e1"), None, false).unwrap().get("return_state").is_none());
+
+        // Asked before that last reading reached the model: its ids are old.
+        let old = Job { calls: vec![press("e9")], link: 1, reading: 4 };
+        let outcomes = run_together(old, &mut reading, |_, _| panic!("pressed something else"));
+        assert!(outcomes[0].1.as_ref().unwrap_err().contains("latest state"));
+        // What names no control is not affected.
+        let typed = Job { calls: vec![call("press_key", json!({ "key": "return" }))], link: 1, reading: 4 };
+        assert!(run_together(typed, &mut reading, |_, _| Some(Ok("sent".into())))[0].1.is_ok());
+    }
+
+    #[test]
+    fn a_failed_step_stops_the_ones_after_it() {
+        let calls = vec![call("launch_app", json!({ "app": "x" })), call("type_text", json!({ "text": "secret" }))];
+        let mut count = 0;
+        let outcomes = run_together(Job { calls, link: 1, reading: 0 }, &mut 0, |_, _| {
+            count += 1;
+            Some(Err("no such app".into()))
+        });
+        assert_eq!((count, outcomes.len()), (1, 2), "every call is answered");
+        assert!(outcomes[1].1.as_ref().unwrap_err().contains("not done"));
+    }
+
+    #[test]
+    fn results_are_text_and_not_too_much_of_it() {
+        assert_eq!(read_result(&crate::text_result("done", false)), Ok("done".into()));
+        assert_eq!(read_result(&crate::text_result("error: no", true)), Err("error: no".into()));
+        let long = read_result(&crate::text_result("è".repeat(MOST_TEXT + 5), false)).unwrap();
+        assert!(long.contains("cut here") && long.chars().count() < MOST_TEXT + 100);
+    }
+}

@@ -129,6 +129,12 @@ impl StopState {
     pub fn is_stopped(&self) -> bool {
         self.stopped
     }
+
+    /// The person told the agent to go on.
+    pub fn resume(&mut self) {
+        self.stopped = false;
+        self.last_press = None;
+    }
 }
 
 static STATE: Mutex<StopState> = Mutex::new(StopState {
@@ -160,6 +166,13 @@ pub fn end_call() {
 
 pub fn stopped() -> bool {
     with_state(|state| state.is_stopped())
+}
+
+/// The person spoke to the voice assistant after stopping it: what they say
+/// next is a new request, with no need to wait for the quiet that lifts a stop.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resume() {
+    with_state(|state| state.resume());
 }
 
 /// Call before and after the agent sends Escape through the OS.

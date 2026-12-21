@@ -251,7 +251,12 @@ fn resolve_by_enumeration(query: &str) -> Result<u32> {
     {
         return Ok(pid);
     }
-    pick_from_matches(query, &[])
+    let near = crate::heard::closest(query, apps.iter().map(|app| app.name.as_str()));
+    if near.is_empty() {
+        return pick_from_matches(query, &[]);
+    }
+    let near = near.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(", ");
+    Err(DesktopError::new(format!("no running app matches '{query}'; close to it: {near} — call list_apps to see what is open")))
 }
 
 /// The running app `query` names: by exact name or id, by a unique part of
@@ -273,7 +278,11 @@ fn find_running(query: &str, apps: &[AppInfo]) -> Result<Option<u32>> {
         .filter(|app| app.name.to_lowercase().contains(&lowered))
         .collect();
     if matches.is_empty() {
-        return Ok(hosted_pid(&lowered, apps));
+        if let Some(pid) = hosted_pid(&lowered, apps) {
+            return Ok(Some(pid));
+        }
+        let heard: Vec<&AppInfo> = apps.iter().filter(|app| crate::heard::same(query, &app.name)).collect();
+        return if heard.is_empty() { Ok(None) } else { pick_from_matches(query, &heard).map(Some) };
     }
     pick_from_matches(query, &matches).map(Some)
 }
