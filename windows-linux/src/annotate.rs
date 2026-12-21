@@ -589,6 +589,12 @@ fn line_rects(path: &[(f64, f64)], scale: f64) -> Vec<Rect> {
     path.windows(2).map(|pair| Rect::new(pair[0].0, pair[0].1, pair[1].0, pair[1].1).inflate(2.0 * scale)).collect()
 }
 
+/// The part of its display a caption may use: all of it but a margin, so
+/// that the screen's edge never cuts into a caption's.
+fn room(ask: &CaptionAsk) -> Rect {
+    ask.area.inflate(-8.0 * ask.scale)
+}
+
 /// A caption's place level with its target on one side, `gap` away.
 fn level_place(ask: &CaptionAsk, side: Side, gap: f64, (width, height): (f64, f64)) -> Rect {
     let (cx, cy) = ask.center;
@@ -607,15 +613,16 @@ fn level_place(ask: &CaptionAsk, side: Side, gap: f64, (width, height): (f64, f6
 fn offset_place(ask: &CaptionAsk, side: Side, gap: f64, size: (f64, f64), shift: i32) -> Rect {
     let level = level_place(ask, side, gap, size);
     let (width, height) = size;
+    let room = room(ask);
     match side {
         Side::Above | Side::Below => {
             let step = (width * 0.25).max(24.0 * ask.scale);
-            let left = (level.left + f64::from(shift) * step).clamp(ask.area.left, (ask.area.right - width).max(ask.area.left));
+            let left = (level.left + f64::from(shift) * step).clamp(room.left, (room.right - width).max(room.left));
             Rect::sized(left.round(), level.top, width, height)
         }
         _ => {
             let step = (height + 8.0 * ask.scale) * 0.5;
-            let top = (level.top + f64::from(shift) * step).clamp(ask.area.top, (ask.area.bottom - height).max(ask.area.top));
+            let top = (level.top + f64::from(shift) * step).clamp(room.top, (room.bottom - height).max(room.top));
             Rect::sized(level.left, top.round(), width, height)
         }
     }
@@ -732,7 +739,7 @@ impl Layout<'_> {
         let breathing = 5.0 * ask.scale;
         let line = self.line(index, rect, side);
         let apart = |other: &Rect| rect.inflate(breathing).overlap(other) == 0.0 && line.iter().all(|part| part.overlap(other) == 0.0);
-        ask.area.holds(rect)
+        room(ask).holds(rect)
             && rect.overlap(&ask.keep_clear) == 0.0
             && self.around.taken.iter().all(apart)
             && self.spots.iter().enumerate().all(|(other, spot)| other == index || apart(&spot.rect))
@@ -753,7 +760,9 @@ impl Layout<'_> {
             if over > 0.0 {
                 cost += 1000.0 + 200.0 * over / area;
             } else if *mark != ask.keep_clear && crossed(mark) {
-                cost += 20.0;
+                // A line across another annotation's shape: any other side,
+                // or an elbow, is better.
+                cost += 250.0;
             }
         }
         let mut over_content = 0.0;
@@ -764,7 +773,9 @@ impl Layout<'_> {
                 any = true;
                 over_content += over / area;
             } else if !ask.keep_clear.inflate(1.0).holds(control) && crossed(control) {
-                cost += 3.0;
+                // A line over a control strikes it through: worth changing
+                // sides for, not worth an elbow.
+                cost += 30.0;
             }
         }
         if any {
@@ -782,7 +793,8 @@ impl Layout<'_> {
         let (pad_x, _) = caption_padding(s);
         let edge = 2.0 * pad_x + GAPS[0] * s + 4.0 * s;
         let mut wraps: Vec<f64> = WRAP_WIDTHS.iter().map(|width| width * s).collect();
-        for free in [ask.area.right - ask.keep_clear.right - edge, ask.keep_clear.left - ask.area.left - edge] {
+        let room = room(ask);
+        for free in [room.right - ask.keep_clear.right - edge, ask.keep_clear.left - room.left - edge] {
             if free > wraps[0] && free < wraps[wraps.len() - 1] && wraps.iter().all(|width| (width - free).abs() > 24.0 * s) {
                 wraps.push(free.floor());
             }
@@ -1016,6 +1028,9 @@ pub struct Item {
     pub scale: f64,
     pub badge: Option<(u32, TextMask)>,
     pub caption: Option<Caption>,
+    /// A highlight's or a circle's shape, fitted among its neighbours
+    /// (`fit_outlines`); None for the other kinds, and before fitting.
+    pub outline: Option<Outline>,
     /// The native window the target is in, for the platform to watch.
     pub window: Option<isize>,
     /// Which annotate call added it.
@@ -1141,13 +1156,18 @@ impl Item {
     pub fn mark(&self) -> Rect {
         let s = self.scale;
         match self.kind {
-            Kind::Highlight | Kind::Circle => match self.circle_radius() {
-                Some(radius) => {
+            Kind::Highlight | Kind::Circle => match self.outline.or_else(|| self.natural_outline()) {
+                Some(Outline::Circle(radius)) => {
                     let (cx, cy) = self.target.center();
                     Rect::at(cx, cy).inflate(radius)
                 }
-                None if self.point => self.target.inflate(18.0 * s),
-                None => self.target.inflate(4.0 * s),
+                Some(Outline::Rounded([left, top, right, bottom])) => Rect {
+                    left: self.target.left - left,
+                    top: self.target.top - top,
+                    right: self.target.right + right,
+                    bottom: self.target.bottom + bottom,
+                },
+                None => self.target,
             },
             Kind::Badge => {
                 let (cx, cy) = self.badge_center();
@@ -1162,24 +1182,54 @@ impl Item {
         }
     }
 
-    /// The radius of the circle a `circle` annotation draws: a true circle,
-    /// centred on its target and enclosing all of it, never an ellipse. None
-    /// when it draws highlight's rounded outline instead (and for every
-    /// other kind): round a target more than `CIRCLE_ASPECT` times as long
-    /// as it is wide, or one whose circle would be more than `CIRCLE_ACROSS`
-    /// pixels across, a circle would lie over the rows around it.
-    pub fn circle_radius(&self) -> Option<f64> {
-        if self.kind != Kind::Circle {
+    /// Whether it draws an outline round its target.
+    fn outlined(&self) -> bool {
+        matches!(self.kind, Kind::Highlight | Kind::Circle)
+    }
+
+    /// A rounded outline's padding with nothing near it.
+    fn even_padding(&self) -> [f64; 4] {
+        [if self.point { 18.0 } else { 4.0 } * self.scale; 4]
+    }
+
+    /// The smallest circle that still encloses the target: through its
+    /// corners, or 10 px round a point.
+    fn least_radius(&self) -> f64 {
+        if self.point { 10.0 * self.scale } else { self.target.width().hypot(self.target.height()) / 2.0 }
+    }
+
+    /// The outline it gets with nothing near it. A `circle` is a true circle,
+    /// centred on its target and enclosing all of it, never an ellipse, but
+    /// only round a compact target: round one more than `CIRCLE_ASPECT`
+    /// times as long as it is wide, or one whose circle would be more than
+    /// `CIRCLE_ACROSS` pixels across, a circle would lie over the rows around
+    /// it, and it gets highlight's rounded outline instead.
+    fn natural_outline(&self) -> Option<Outline> {
+        if !self.outlined() {
             return None;
         }
         let s = self.scale;
-        if self.point {
-            return Some(20.0 * s);
+        if self.kind == Kind::Circle {
+            if self.point {
+                return Some(Outline::Circle(20.0 * s));
+            }
+            let (width, height) = (self.target.width(), self.target.height());
+            let radius = (width.hypot(height) / 2.0 + 4.0 * s).max(14.0 * s);
+            let compact = width.max(height) <= CIRCLE_ASPECT * width.min(height);
+            if compact && 2.0 * radius <= CIRCLE_ACROSS * s {
+                return Some(Outline::Circle(radius));
+            }
         }
-        let (width, height) = (self.target.width(), self.target.height());
-        let radius = (width.hypot(height) / 2.0 + 4.0 * s).max(14.0 * s);
-        let compact = width.max(height) <= CIRCLE_ASPECT * width.min(height);
-        (compact && 2.0 * radius <= CIRCLE_ACROSS * s).then_some(radius)
+        Some(Outline::Rounded(self.even_padding()))
+    }
+
+    /// The radius of the circle it draws; None when it draws a rounded
+    /// outline (and for every kind that draws neither).
+    pub fn circle_radius(&self) -> Option<f64> {
+        match self.outline.or_else(|| self.natural_outline()) {
+            Some(Outline::Circle(radius)) => Some(radius),
+            _ => None,
+        }
     }
 
     /// The middle of what a caption describes: it sits level with this.
@@ -1449,6 +1499,8 @@ pub struct Summary {
     pub on_screen: usize,
     pub draw_in: Duration,
     pub expire: Option<Duration>,
+    /// What else the caller should know: shapes left overlapping, and so on.
+    pub notes: Vec<String>,
 }
 
 impl Scene {
@@ -1576,11 +1628,19 @@ impl Scene {
         let mut summary = Summary { cleared, expire: request.expire, ..Summary::default() };
         let mut next_badge = self.next_badge();
         let mut added: Vec<Item> = Vec::with_capacity(resolved.len());
-        let mut asks: Vec<CaptionAsk> = Vec::new();
-        // Each caption's annotation, words and scale.
-        let mut wording: Vec<(usize, String, f64)> = Vec::new();
+        // Each caption's annotation, words, scale, side and display.
+        let mut wording: Vec<(usize, String, f64, Side, Rect)> = Vec::new();
         for (index, one) in resolved.into_iter().enumerate() {
-            let Resolved { spec, place, head, scale, area } = one;
+            let Resolved { spec, mut place, head, scale, area } = one;
+            // A rectangle drawn by eye round a control, or a run of them, is
+            // fitted to what the app lists there, so its padding is even.
+            let mut fitted = false;
+            if matches!(spec.anchor, Anchor::Rect(_))
+                && let Some(snug) = snapped(&place.rect, content, scale)
+            {
+                place.rect = snug;
+                fitted = true;
+            }
             // An annotation given the id of one that is up replaces it.
             if let Some(id) = &spec.id {
                 self.items.retain(|item| item.id != *id);
@@ -1602,6 +1662,7 @@ impl Scene {
                 scale,
                 badge,
                 caption: None,
+                outline: None,
                 window: place.window,
                 batch,
                 start: now + request.stagger * index as u32,
@@ -1610,42 +1671,81 @@ impl Scene {
                 covered: false,
             };
             if let Some(words) = &spec.text {
-                asks.push(CaptionAsk {
-                    keep_clear: item.mark(),
-                    reach: item.reach(),
-                    center: item.center(),
-                    side: spec.side,
-                    area,
-                    scale,
-                });
-                wording.push((added.len(), words.clone(), scale));
+                wording.push((added.len(), words.clone(), scale, spec.side, area));
             }
             let on = match &head {
                 Some(head) => format!("{} → {}", place.name, head.name),
                 None => place.name.clone(),
             };
-            let outlined = spec.kind == Kind::Circle && item.circle_radius().is_none();
+            let too_wide = spec.kind == Kind::Circle && item.circle_radius().is_none();
             summary.drawn.push((
                 id,
                 format!(
-                    "{} {on}{}",
+                    "{} {on}{}{}",
                     spec.kind.name(),
-                    if outlined { " (drawn as a rounded outline: too wide or too large for a circle)" } else { "" }
+                    if fitted { " (fitted to the elements it encloses)" } else { "" },
+                    if too_wide { " (drawn as a rounded outline: too wide or too large for a circle)" } else { "" }
                 ),
             ));
             added.push(item);
         }
+        // No outline lies over another annotation's or over a control it
+        // does not mark; those already up are fitted again beside the new ones.
+        let staying: Vec<String> = self.live().map(|item| item.id.clone()).collect();
+        let fitting = {
+            let mut all: Vec<&mut Item> =
+                self.items.iter_mut().filter(|item| item.removing.is_none()).chain(added.iter_mut()).collect();
+            fit_outlines(&mut all, content)
+        };
+        let name = |index: usize| match index.checked_sub(staying.len()) {
+            Some(new) => summary.drawn[new].0.clone(),
+            None => staying[index].clone(),
+        };
+        let mut notes: Vec<String> = Vec::new();
+        let earlier: Vec<String> = fitting.squeezed.iter().filter(|index| **index < staying.len()).map(|index| name(*index)).collect();
+        if !earlier.is_empty() {
+            notes.push(format!(
+                "{} {} now drawn as a rounded outline, to stay clear of what was added.",
+                earlier.join(", "),
+                if earlier.len() == 1 { "is" } else { "are" }
+            ));
+        }
+        let crossing: Vec<String> = fitting
+            .overlapping
+            .iter()
+            .filter(|(a, b)| *a >= staying.len() || *b >= staying.len())
+            .map(|(a, b)| format!("{} and {}", name(*a), name(*b)))
+            .collect();
+        if !crossing.is_empty() {
+            let more = crossing.len().saturating_sub(4);
+            notes.push(format!(
+                "Left overlapping, because their targets overlap: {}{}.",
+                crossing[..crossing.len().min(4)].join("; "),
+                if more > 0 { format!("; and {more} more") } else { String::new() }
+            ));
+        }
+        for index in fitting.squeezed.iter().filter_map(|index| index.checked_sub(staying.len())) {
+            summary.drawn[index].1.push_str(" (drawn as a rounded outline: no room for a circle beside its neighbours)");
+        }
+        summary.notes = notes;
+        let asks: Vec<CaptionAsk> = wording
+            .iter()
+            .map(|(index, _, scale, side, area)| {
+                let item = &added[*index];
+                CaptionAsk { keep_clear: item.mark(), reach: item.reach(), center: item.center(), side: *side, area: *area, scale: *scale }
+            })
+            .collect();
         // Captions keep clear of the captions that stay, and prefer not to
         // cover what any annotation marks.
         let taken: Vec<Rect> = self.live().filter_map(|item| item.caption.as_ref().map(|caption| caption.rect)).collect();
         let marks: Vec<Rect> = self.live().chain(added.iter()).map(Item::mark).collect();
         let around = Surroundings { taken: &taken, marks: &marks, content };
         let mut wrap = |caption: usize, width: f64| {
-            let (_, words, scale) = &wording[caption];
+            let (_, words, scale, _, _) = &wording[caption];
             text.render(words, width, 15.0 * scale, false)
         };
         let placed = place_captions(&asks, around, &mut wrap);
-        for ((index, _, _), spot) in wording.iter().zip(placed) {
+        for ((index, ..), spot) in wording.iter().zip(placed) {
             if !spot.clean {
                 summary.crowded.push(added[*index].id.clone());
             }
@@ -1698,6 +1798,10 @@ impl Summary {
                 ),
             }
         }
+        for note in &self.notes {
+            text.push(' ');
+            text.push_str(note);
+        }
         if !self.crowded.is_empty() {
             text.push_str(&format!(
                 " No free place was left for the caption of {}: it overlaps other annotations — clear some, shorten the text, or pass side.",
@@ -1706,6 +1810,202 @@ impl Summary {
         }
         text
     }
+}
+
+// ------------------------------------------------------------ outline fitting
+
+/// How an outline (a highlight, or a circle) is drawn once it has been fitted
+/// among its neighbours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outline {
+    /// A true circle of this radius round the middle of the target.
+    Circle(f64),
+    /// A rounded rectangle this far off the target's left, top, right and
+    /// bottom edges (a little inside an edge when a neighbour is very close).
+    Rounded([f64; 4]),
+}
+
+/// The clear space left between two outlines, in 96-dpi pixels...
+const OUTLINE_GAP: f64 = 4.0;
+/// ...and between an outline and a control it does not mark.
+const CONTROL_GAP: f64 = 2.0;
+/// How far an outline's ink reaches past its line: half the stroke and its dark edge.
+const INK: f64 = 2.75;
+/// How far inside its target's edge an outline may go to leave that gap.
+const INSET: f64 = 2.0;
+
+/// What fitting changed, by index into the annotations it was given.
+#[derive(Debug, Default, PartialEq)]
+pub struct Fitting {
+    /// Circles drawn as a rounded outline because a circle had no room.
+    pub squeezed: Vec<usize>,
+    /// Pairs left overlapping because their targets overlap.
+    pub overlapping: Vec<(usize, usize)>,
+}
+
+/// Which edge of `rect` faces `other` (0 left, 1 top, 2 right, 3 bottom) and
+/// how far apart the two are along that edge's axis; None when they overlap.
+fn facing(rect: &Rect, other: &Rect) -> Option<(usize, f64)> {
+    let gaps = [rect.left - other.right, rect.top - other.bottom, other.left - rect.right, other.top - rect.bottom];
+    gaps.iter().copied().enumerate().filter(|(_, gap)| *gap >= 0.0).max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// How far a point is from a rectangle; 0 inside it.
+fn reach_to(point: (f64, f64), rect: &Rect) -> f64 {
+    let across = (rect.left - point.0).max(point.0 - rect.right).max(0.0);
+    let down = (rect.top - point.1).max(point.1 - rect.bottom).max(0.0);
+    across.hypot(down)
+}
+
+/// Give every outline on screen the shape and padding that keep it off the
+/// other outlines and off the app's controls it does not mark (`content`).
+///
+/// A circle shrinks towards its target first (down to the circle through the
+/// target's corners); one that still has no room is drawn as the rounded
+/// outline instead. A rounded outline loses padding on the edge that faces a
+/// neighbour, two of them sharing what is between their targets, so that
+/// `OUTLINE_GAP` stays clear between outlines and `CONTROL_GAP` between an
+/// outline and a control. Annotations whose targets themselves overlap (one
+/// inside or across another) are left as they are and reported. One that was
+/// already on screen only ever gets tighter: it does not swell back when a
+/// later read lists fewer controls.
+pub fn fit_outlines(items: &mut [&mut Item], content: &[Rect]) -> Fitting {
+    let outlined: Vec<usize> = (0..items.len()).filter(|index| items[*index].outlined()).collect();
+    let was: Vec<Option<Outline>> = items.iter().map(|item| item.outline).collect();
+    let mut fit: Vec<Option<Outline>> = items.iter().map(|item| item.natural_outline()).collect();
+    let mut fitting = Fitting::default();
+    for &i in &outlined {
+        match (was[i], fit[i]) {
+            (Some(Outline::Rounded(_)), Some(Outline::Circle(_))) => fit[i] = Some(Outline::Rounded(items[i].even_padding())),
+            (Some(Outline::Circle(before)), Some(Outline::Circle(now))) => fit[i] = Some(Outline::Circle(before.min(now))),
+            _ => {}
+        }
+    }
+    let apart = |a: &Item, b: &Item| {
+        a.target.overlap(&b.target) == 0.0 && !a.target.holds(&b.target) && !b.target.holds(&a.target)
+    };
+    // A control beside the target: not the target itself, nothing inside it, nothing it is inside.
+    let beside = |item: &Item, control: &Rect| item.target.overlap(control) == 0.0 && !control.holds(&item.target);
+    for (place, &i) in outlined.iter().enumerate() {
+        for &j in &outlined[place + 1..] {
+            if !apart(&items[i], &items[j]) {
+                fitting.overlapping.push((i, j));
+            }
+        }
+    }
+    // A circle as large as its neighbours allow, taking each other outline
+    // at its smallest (its bare target).
+    for &i in &outlined {
+        let Some(Outline::Circle(natural)) = fit[i] else { continue };
+        let item = &*items[i];
+        let (s, center) = (item.scale, item.target.center());
+        let mut most = natural;
+        for control in content.iter().filter(|control| beside(item, control)) {
+            most = most.min(reach_to(center, control) - (CONTROL_GAP + INK) * s);
+        }
+        for &j in &outlined {
+            if j != i && apart(item, &items[j]) {
+                most = most.min(reach_to(center, &items[j].target) - (OUTLINE_GAP + 2.0 * INK) * s);
+            }
+        }
+        fit[i] = Some(if most >= item.least_radius() {
+            Outline::Circle(most)
+        } else {
+            fitting.squeezed.push(i);
+            Outline::Rounded(item.even_padding())
+        });
+    }
+    // Two circles share what is between them; without room for both, the
+    // larger, which spills further, becomes an outline.
+    for (place, &i) in outlined.iter().enumerate() {
+        for &j in &outlined[place + 1..] {
+            let (Some(Outline::Circle(a)), Some(Outline::Circle(b))) = (fit[i], fit[j]) else { continue };
+            if !apart(&items[i], &items[j]) {
+                continue;
+            }
+            let s = items[i].scale.max(items[j].scale);
+            let between = distance(items[i].target.center(), items[j].target.center());
+            let over = a + b + (OUTLINE_GAP + 2.0 * INK) * s - between;
+            if over <= 0.0 {
+                continue;
+            }
+            let (give_a, give_b) = (a - items[i].least_radius(), b - items[j].least_radius());
+            if over <= give_a + give_b {
+                let share = over / (give_a + give_b);
+                fit[i] = Some(Outline::Circle(a - give_a * share));
+                fit[j] = Some(Outline::Circle(b - give_b * share));
+            } else {
+                let larger = if a >= b { i } else { j };
+                fit[larger] = Some(Outline::Rounded(items[larger].even_padding()));
+                fitting.squeezed.push(larger);
+            }
+        }
+    }
+    // A rounded outline gives up padding on the edge that faces a neighbour.
+    for &i in &outlined {
+        let Some(Outline::Rounded(mut pad)) = fit[i] else { continue };
+        let item = &*items[i];
+        let (s, target) = (item.scale, item.target);
+        for control in content.iter().filter(|control| beside(item, control)) {
+            if let Some((side, gap)) = facing(&target, control) {
+                pad[side] = pad[side].min((gap - (CONTROL_GAP + INK) * s).max(0.0));
+            }
+        }
+        for &j in &outlined {
+            if j == i || !apart(item, &items[j]) {
+                continue;
+            }
+            let clear = (OUTLINE_GAP + 2.0 * INK) * s;
+            let (side, room) = match fit[j] {
+                Some(Outline::Circle(radius)) => {
+                    let center = items[j].target.center();
+                    let round = Rect::at(center.0, center.1).inflate(radius);
+                    let side = facing(&target, &round).map(|(side, _)| side).unwrap_or_else(|| {
+                        let (cx, cy) = target.center();
+                        let (dx, dy) = (center.0 - cx, center.1 - cy);
+                        if dx.abs() >= dy.abs() { if dx < 0.0 { 0 } else { 2 } } else if dy < 0.0 { 1 } else { 3 }
+                    });
+                    (side, reach_to(center, &target) - radius - clear)
+                }
+                _ => match facing(&target, &items[j].target) {
+                    Some((side, gap)) => (side, (gap - clear) / 2.0),
+                    None => continue,
+                },
+            };
+            pad[side] = pad[side].min(room.max(-INSET * s));
+        }
+        if let Some(Outline::Rounded(before)) = was[i] {
+            for side in 0..4 {
+                pad[side] = pad[side].min(before[side]);
+            }
+        }
+        fit[i] = Some(Outline::Rounded(pad));
+    }
+    for &i in &outlined {
+        items[i].outline = fit[i];
+    }
+    fitting.squeezed.sort_unstable();
+    fitting.squeezed.dedup();
+    fitting
+}
+
+/// A rectangle given by coordinates that nearly matches what the app lists
+/// there (one control, or a run of them: every side within 8 px of their
+/// union) is drawn round a control by eye, and is rarely even. The union it
+/// should have been; None when it matches nothing that closely.
+fn snapped(rect: &Rect, content: &[Rect], scale: f64) -> Option<Rect> {
+    let near = 8.0 * scale;
+    let within = rect.inflate(near);
+    let union = content
+        .iter()
+        .filter(|control| control.width() > 0.0 && control.height() > 0.0 && within.holds(control))
+        .copied()
+        .reduce(|all, control| all.union(&control))?;
+    let close = (union.left - rect.left).abs() <= near
+        && (union.top - rect.top).abs() <= near
+        && (union.right - rect.right).abs() <= near
+        && (union.bottom - rect.bottom).abs() <= near;
+    (close && union != *rect).then_some(union)
 }
 
 // ------------------------------------------------------------------ canvas
@@ -2240,7 +2540,7 @@ mod tests {
     fn a_caption_with_no_level_place_is_joined_by_an_elbow() {
         // Three long captions for rows 60 px apart, on a display with no room
         // to widen them and none on the left: level, they would overlap.
-        let area = Rect::new(980.0, 0.0, 1374.0, 1040.0);
+        let area = Rect::new(980.0, 0.0, 1390.0, 1040.0);
         let targets = toggles(3, 60.0);
         let long = "x".repeat(150);
         let texts = [long.as_str(), long.as_str(), long.as_str()];
@@ -2795,6 +3095,228 @@ mod tests {
         // the element a plain caption points at.
         let ends: Vec<f64> = scene.items.iter().map(|item| item.leader().unwrap()[1].0).collect();
         assert_eq!(ends, [1022.0 + (44.0_f64.hypot(24.0) / 2.0 + 4.0), 1044.0, 1047.0]);
+    }
+
+    fn add_among(scene: &mut Scene, specs: Vec<(Spec, Rect)>, content: &[Rect], now: Instant) -> Summary {
+        let request = request(json!({ "annotations": [{ "kind": "circle", "x": 1, "y": 1 }] }));
+        let resolved = specs.into_iter().map(|(spec, rect)| resolved(spec, rect)).collect();
+        scene.apply(&request, resolved, &Monospace, content, now).expect("applies")
+    }
+
+    /// The clear space between two shapes' lines.
+    fn apart_by(a: &Item, b: &Item) -> f64 {
+        match (a.circle_radius(), b.circle_radius()) {
+            (Some(ra), Some(rb)) => distance(a.target.center(), b.target.center()) - ra - rb,
+            (Some(radius), None) => reach_to(a.target.center(), &b.mark()) - radius,
+            (None, Some(radius)) => reach_to(b.target.center(), &a.mark()) - radius,
+            (None, None) => a.mark().gap_to(&b.mark()),
+        }
+    }
+
+    /// Between two outlines: the gap, and the ink each line has on its side of it.
+    const BETWEEN_OUTLINES: f64 = 4.0 + 2.0 * 2.75;
+    const NO_ROOM: &str = " (drawn as a rounded outline: no room for a circle beside its neighbours)";
+
+    // Zeron's Providers page: a small settings icon and, 10 px to its right,
+    // a toggle. Both circled, the two circles cut into each other.
+    #[test]
+    fn an_icon_and_the_toggle_beside_it_do_not_get_intersecting_circles() {
+        let now = Instant::now();
+        let icon = Rect::sized(1000.0, 202.0, 20.0, 20.0);
+        let circled = |toggle: Rect| {
+            let mut scene = Scene { instant: true, ..Scene::default() };
+            let both = vec![(spec("circle", json!({})), icon), (spec("circle", json!({})), toggle)];
+            let summary = add_among(&mut scene, both, &[icon, toggle], now);
+            (scene, summary)
+        };
+        // 10 px apart there is no room for two circles, nor for one: both
+        // get the outline, hugging their targets where they face each other.
+        let toggle = Rect::sized(1030.0, 200.0, 44.0, 24.0);
+        let (scene, summary) = circled(toggle);
+        let (a, b) = (&scene.items[0], &scene.items[1]);
+        assert_eq!((a.circle_radius(), b.circle_radius()), (None, None));
+        assert_eq!(a.mark().overlap(&b.mark()), 0.0);
+        assert!(apart_by(a, b) >= BETWEEN_OUTLINES - 1e-9, "{}", apart_by(a, b));
+        assert!(a.mark().holds(&icon) && b.mark().holds(&toggle));
+        // Only the facing edges gave up their padding.
+        assert_eq!((a.mark().left, a.mark().top, a.mark().bottom), (996.0, 198.0, 226.0));
+        assert_eq!((b.mark().right, b.mark().top, b.mark().bottom), (1078.0, 196.0, 228.0));
+        assert!(summary.drawn[0].1.ends_with(NO_ROOM) && summary.drawn[1].1.ends_with(NO_ROOM), "{:?}", summary.drawn);
+        // On screen: clear pixels between the two outlines, ink on each.
+        let bounds = scene.bounds().unwrap();
+        let (pixels, width, _) = painted(&scene, bounds, now);
+        let alpha = |x: f64, y: f64| pixels[((y - bounds.top) as usize * width + (x - bounds.left) as usize) * 4 + 3];
+        assert_eq!(alpha(1025.0, 212.0), 0);
+        assert!(alpha(a.mark().right, 212.0) > 200 && alpha(b.mark().left, 212.0) > 200);
+        // 22 px apart both stay circles, each a little smaller than it would be alone.
+        let (scene, summary) = circled(Rect::sized(1042.0, 200.0, 44.0, 24.0));
+        let (a, b) = (&scene.items[0], &scene.items[1]);
+        let (small, large) = (a.circle_radius().expect("a circle"), b.circle_radius().expect("a circle"));
+        assert!(small < 20.0_f64.hypot(20.0) / 2.0 + 4.0 && small >= 20.0_f64.hypot(20.0) / 2.0, "{small}");
+        assert!(large < 44.0_f64.hypot(24.0) / 2.0 + 4.0 && large >= 44.0_f64.hypot(24.0) / 2.0, "{large}");
+        assert!(apart_by(a, b) >= BETWEEN_OUTLINES - 1e-9, "{}", apart_by(a, b));
+        assert_eq!(summary.drawn[0].1, "circle e1");
+        // Far enough apart, nothing changes.
+        let (scene, _) = circled(Rect::sized(1090.0, 200.0, 44.0, 24.0));
+        assert_eq!(scene.items[0].circle_radius(), Some(20.0_f64.hypot(20.0) / 2.0 + 4.0));
+        assert_eq!(scene.items[1].circle_radius(), Some(44.0_f64.hypot(24.0) / 2.0 + 4.0));
+    }
+
+    // Zeron's Plugins page: a toggle with a settings icon just left of it.
+    // The toggle's circle spilled over the icon, which was not annotated.
+    #[test]
+    fn a_shape_stays_off_the_control_beside_its_target() {
+        let now = Instant::now();
+        let toggle = Rect::sized(1030.0, 200.0, 44.0, 24.0);
+        let beside = |kind: &str, icon: Rect| {
+            let mut scene = Scene { instant: true, ..Scene::default() };
+            let summary = add_among(&mut scene, vec![(spec(kind, json!({})), toggle)], &[icon, toggle], now);
+            (scene.items.remove(0), summary)
+        };
+        // A control 10 px away: the circle shrinks towards the toggle until it is clear of it.
+        let icon = Rect::sized(1000.0, 202.0, 20.0, 20.0);
+        let (item, summary) = beside("circle", icon);
+        let radius = item.circle_radius().expect("still a circle");
+        assert!(radius < 44.0_f64.hypot(24.0) / 2.0 + 4.0 && radius >= 44.0_f64.hypot(24.0) / 2.0, "{radius}");
+        assert!(reach_to(toggle.center(), &icon) - radius >= 2.0 + 2.75 - 1e-9);
+        assert_eq!(summary.drawn[0].1, "circle e1");
+        // 4 px away no circle fits: the outline, with no padding on that side.
+        let close = Rect::sized(1006.0, 202.0, 20.0, 20.0);
+        let (item, summary) = beside("circle", close);
+        assert_eq!(item.circle_radius(), None);
+        assert_eq!(item.mark(), Rect::new(1030.0, 196.0, 1078.0, 228.0));
+        assert_eq!(item.mark().overlap(&close), 0.0);
+        assert!(summary.drawn[0].1.ends_with(NO_ROOM), "{:?}", summary.drawn);
+        // A highlight gives up the same padding.
+        assert_eq!(beside("highlight", close).0.mark(), Rect::new(1030.0, 196.0, 1078.0, 228.0));
+        // What the target sits in, and what sits in it, are not neighbours.
+        let (row, knob) = (Rect::sized(600.0, 190.0, 500.0, 44.0), Rect::sized(1056.0, 204.0, 16.0, 16.0));
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        add_among(&mut scene, vec![(spec("circle", json!({})), toggle)], &[row, knob, toggle], now);
+        assert_eq!(scene.items[0].circle_radius(), Some(44.0_f64.hypot(24.0) / 2.0 + 4.0));
+    }
+
+    // A tall highlight round a column of buttons ended 6 px above the
+    // highlight of the row below: with their padding the two outlines ran
+    // into each other.
+    #[test]
+    fn stacked_highlights_keep_a_gap_between_them() {
+        let now = Instant::now();
+        let (column, below) = (Rect::new(500.0, 100.0, 600.0, 400.0), Rect::sized(480.0, 406.0, 200.0, 30.0));
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let highlights = vec![(spec("highlight", json!({})), column), (spec("highlight", json!({})), below)];
+        let summary = add_among(&mut scene, highlights, &[], now);
+        let (a, b) = (scene.items[0].mark(), scene.items[1].mark());
+        assert_eq!(a.overlap(&b), 0.0);
+        assert!((b.top - a.bottom - BETWEEN_OUTLINES).abs() < 1e-9, "{a:?} {b:?}");
+        // Every other edge keeps its 4 px.
+        assert_eq!((a.left, a.top, a.right), (496.0, 96.0, 604.0));
+        assert_eq!((b.left, b.right, b.bottom), (476.0, 684.0, 440.0));
+        assert!(summary.notes.is_empty(), "{:?}", summary.notes);
+        // 30 px apart neither is touched.
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let far = Rect::sized(480.0, 430.0, 200.0, 30.0);
+        add_among(&mut scene, vec![(spec("highlight", json!({})), column), (spec("highlight", json!({})), far)], &[], now);
+        assert_eq!((scene.items[0].mark(), scene.items[1].mark()), (column.inflate(4.0), far.inflate(4.0)));
+        // One added later trims the one that was up, too.
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        add_among(&mut scene, vec![(spec("highlight", json!({})), column)], &[], now);
+        assert_eq!(scene.items[0].mark(), column.inflate(4.0));
+        add_among(&mut scene, vec![(spec("highlight", json!({})), below)], &[], now);
+        assert!((scene.items[1].mark().top - scene.items[0].mark().bottom - BETWEEN_OUTLINES).abs() < 1e-9);
+        // Targets that overlap themselves are left alone, and the result says so.
+        let inside = Rect::sized(520.0, 150.0, 40.0, 40.0);
+        let summary = add_among(&mut scene, vec![(spec("highlight", json!({})), inside)], &[], now);
+        assert_eq!(scene.items[2].mark(), inside.inflate(4.0));
+        assert_eq!(summary.notes, ["Left overlapping, because their targets overlap: a1 and a3."]);
+        assert!(summary.text().contains("Left overlapping, because their targets overlap: a1 and a3."), "{}", summary.text());
+    }
+
+    // The icon's line ran over the toggle's circle to reach a caption on the right.
+    #[test]
+    fn a_captions_line_does_not_cross_another_shape() {
+        let now = Instant::now();
+        let (icon, toggle) = (Rect::sized(1000.0, 202.0, 20.0, 20.0), Rect::sized(1030.0, 200.0, 44.0, 24.0));
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let both = vec![
+            (spec("circle", json!({ "text": "Apre le impostazioni del provider." })), icon),
+            (spec("circle", json!({ "text": "Accende o spegne il provider." })), toggle),
+        ];
+        add_among(&mut scene, both, &[icon, toggle], now);
+        for (index, item) in scene.items.iter().enumerate() {
+            let other = &scene.items[1 - index];
+            let line = item.leader().expect("a line");
+            for pair in line.windows(2) {
+                let part = Rect::new(pair[0].0, pair[0].1, pair[1].0, pair[1].1).inflate(2.0);
+                assert_eq!(part.overlap(&other.mark()), 0.0, "{}'s line crosses {}'s shape: {line:?}", item.id, other.id);
+                assert!(pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1, "{}'s line slants", item.id);
+            }
+            assert_eq!(item.caption.as_ref().unwrap().rect.overlap(&other.mark()), 0.0);
+        }
+        // The toggle's caption is on its right, the icon's on the icon's free side.
+        assert_eq!(scene.items[1].caption.as_ref().unwrap().side, Side::Right);
+        assert_eq!(scene.items[0].caption.as_ref().unwrap().side, Side::Left);
+    }
+
+    // Zeron's Themes page: a caption asked for above a tab near the top of
+    // the window was cut by the top of the screen.
+    #[test]
+    fn a_caption_above_a_target_near_the_top_stays_on_the_display() {
+        let near_top = Rect::sized(600.0, 30.0, 120.0, 24.0);
+        let asks = [ask(near_top, Side::Above)];
+        let placed = place_sized(&asks, &[(200.0, 40.0)], Surroundings::default());
+        assert_laid_out(&asks, &placed, &[]);
+        // No room above it: another side, level with it, and off the screen's edge.
+        assert_ne!(placed[0].side, Side::Above);
+        assert!(is_level(&asks[0], &placed[0]), "{:?}", placed[0].rect);
+        assert!(DISPLAY.inflate(-8.0).holds(&placed[0].rect), "{:?}", placed[0].rect);
+        // A caption that would only just fit above is not left touching the edge.
+        let tight = [ask(Rect::sized(600.0, 54.0, 120.0, 24.0), Side::Above)];
+        let placed = place_sized(&tight, &[(200.0, 40.0)], Surroundings::default());
+        assert!(placed[0].clean && placed[0].rect.top >= 8.0, "{:?}", placed[0].rect);
+        // With room it goes where it was asked.
+        let lower = [ask(Rect::sized(600.0, 80.0, 120.0, 24.0), Side::Above)];
+        let placed = place_sized(&lower, &[(200.0, 40.0)], Surroundings::default());
+        assert_eq!((placed[0].side, placed[0].rect.top), (Side::Above, 28.0));
+        // And a tall one beside a target at the very top is joined by an elbow, on screen.
+        let top = [ask(Rect::sized(600.0, 4.0, 120.0, 30.0), Side::Auto)];
+        let placed = place_sized(&top, &[(300.0, 90.0)], Surroundings::default());
+        assert_laid_out(&top, &placed, &[]);
+        assert!(DISPLAY.inflate(-8.0).holds(&placed[0].rect), "{:?}", placed[0].rect);
+    }
+
+    #[test]
+    fn a_rectangle_drawn_by_eye_is_fitted_to_what_it_encloses() {
+        let now = Instant::now();
+        // Seven "Install" buttons in a column, and a rectangle round them
+        // that is tighter on the left than on the right.
+        let buttons: Vec<Rect> = (0..7).map(|row| Rect::sized(900.0, 200.0 + 40.0 * f64::from(row), 80.0, 28.0)).collect();
+        let column = Rect::new(900.0, 200.0, 980.0, 468.0);
+        let by_eye = |edges: [f64; 4]| {
+            let item = json!({ "kind": "highlight", "x0": edges[0], "y0": edges[1], "x1": edges[2], "y1": edges[3] });
+            (Spec::parse(&item, 1).expect("spec"), Rect::new(edges[0], edges[1], edges[2], edges[3]))
+        };
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let summary = add_among(&mut scene, vec![by_eye([897.0, 194.0, 986.0, 470.0])], &buttons, now);
+        assert_eq!(scene.items[0].target, column);
+        assert_eq!(scene.items[0].mark(), column.inflate(4.0));
+        assert_eq!(summary.drawn[0].1, "highlight e1 (fitted to the elements it encloses)");
+        // One that is not close to them on every side is drawn as given.
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let loose = by_eye([880.0, 180.0, 1000.0, 490.0]);
+        let summary = add_among(&mut scene, vec![loose.clone()], &buttons, now);
+        assert_eq!(scene.items[0].target, loose.1);
+        assert_eq!(summary.drawn[0].1, "highlight e1");
+        // So is one that takes in only part of the column...
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let part = by_eye([897.0, 194.0, 986.0, 300.0]);
+        add_among(&mut scene, vec![part.clone()], &buttons, now);
+        assert_eq!(scene.items[0].target, Rect::new(900.0, 200.0, 980.0, 308.0), "the three buttons it reaches");
+        // ...and a target given as an element is never moved.
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let element = Rect::new(897.0, 194.0, 986.0, 470.0);
+        add_among(&mut scene, vec![(spec("highlight", json!({})), element)], &buttons, now);
+        assert_eq!(scene.items[0].target, element);
     }
 
     #[test]

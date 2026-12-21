@@ -126,10 +126,13 @@ pub fn run(request: &Request, desktop: &mut dyn Desktop) -> Result<String> {
         resolved.push(Resolved { spec: spec.clone(), place, head, scale, area });
         follows.push(follow);
     }
-    // The app's other controls, which captions try not to cover. A pane that
-    // fills a good part of its display is a container, not something to
-    // keep clear of.
-    let content: Vec<Rect> = if resolved.iter().any(|one| one.spec.text.is_some()) {
+    // The app's other controls, as the last read listed them: captions and
+    // outlines keep off them, and a rectangle drawn by eye is fitted to
+    // them. A pane that fills a good part of its display is a container,
+    // not something to keep clear of.
+    let content: Vec<Rect> = if resolved.is_empty() {
+        Vec::new()
+    } else {
         let largest = resolved.iter().map(|one| one.area.width() * one.area.height()).fold(0.0, f64::max) * 0.12;
         desktop
             .element_rects()
@@ -138,8 +141,6 @@ pub fn run(request: &Request, desktop: &mut dyn Desktop) -> Result<String> {
             .filter(|rect| rect.width() * rect.height() <= largest)
             .take(600)
             .collect()
-    } else {
-        Vec::new()
     };
     if !resolved.is_empty() {
         start_overlay()?;
