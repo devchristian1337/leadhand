@@ -65,6 +65,11 @@ windows = { version = "0.62.2", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_UI_Shell",
+  # Which Store app a frame window shows, for the user's app rules.
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_RemoteDesktop",
   "Win32_System_StationsAndDesktops",

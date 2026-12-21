@@ -15,6 +15,7 @@
 //! turns it off.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The refusal every acting tool returns while stopped.
@@ -28,6 +29,9 @@ const ARMED_FOR: Duration = Duration::from_secs(20);
 const DOUBLE_PRESS: Duration = Duration::from_millis(700);
 /// Presses this soon after the agent sent Escape itself are its own.
 const AGENT_ECHO: Duration = Duration::from_millis(400);
+/// How long the poller may still see an Escape that was held back and then
+/// replayed: it was counted when it was pressed.
+const REPLAY_ECHO: Duration = Duration::from_millis(150);
 /// The stop lifts once no call has arrived for this long.
 const QUIET_CLEARS: Duration = Duration::from_secs(15);
 /// How often the poller reads the key.
@@ -39,6 +43,8 @@ pub struct StopState {
     last_call: Option<Instant>,
     last_press: Option<Instant>,
     last_agent_escape: Option<Instant>,
+    last_replay: Option<Instant>,
+    held_down: bool,
     stopped: bool,
 }
 
@@ -96,6 +102,30 @@ impl StopState {
         }
     }
 
+    /// Escape as the keyboard hook sees it while it holds the user's keys
+    /// back. Windows does not show such a key in the keyboard state the poller
+    /// reads, so for as long as the agent had the foreground (a whole
+    /// run_steps list) pressing it twice stopped nothing. Holding the key down
+    /// repeats it; only its first event is a press.
+    pub fn held_escape(&mut self, down: bool, now: Instant) -> bool {
+        let pressed = down && !self.held_down;
+        self.held_down = down;
+        pressed && self.press(now)
+    }
+
+    pub fn replayed_escape(&mut self, now: Instant) {
+        self.last_replay = Some(now);
+        self.held_down = false;
+    }
+
+    /// `press` for the poller, which sees a replayed Escape again.
+    pub fn polled_press(&mut self, now: Instant) -> bool {
+        if self.last_replay.is_some_and(|replayed| now.duration_since(replayed) <= REPLAY_ECHO) {
+            return false;
+        }
+        self.press(now)
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.stopped
     }
@@ -106,8 +136,15 @@ static STATE: Mutex<StopState> = Mutex::new(StopState {
     last_call: None,
     last_press: None,
     last_agent_escape: None,
+    last_replay: None,
+    held_down: false,
     stopped: false,
 });
+
+/// Whether the poller runs: with the stop turned off, a held Escape is only a key.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// A held Escape stopped the agent; the poller has the rest of it to do.
+static HELD_STOP: AtomicBool = AtomicBool::new(false);
 
 fn with_state<T>(work: impl FnOnce(&mut StopState) -> T) -> T {
     work(&mut STATE.lock().unwrap_or_else(|poison| poison.into_inner()))
@@ -128,6 +165,21 @@ pub fn stopped() -> bool {
 /// Call before and after the agent sends Escape through the OS.
 pub fn agent_sent_escape() {
     with_state(|state| state.agent_sent_escape(Instant::now()));
+}
+
+/// The keyboard hook kept an Escape of the user's back (see `held_escape`).
+/// Called from the hook, so it only takes note: the poller clears the screen.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn held_escape(down: bool) {
+    if WATCHING.load(Ordering::SeqCst) && with_state(|state| state.held_escape(down, Instant::now())) {
+        HELD_STOP.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Call before replaying an Escape that `held_escape` was told of.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn replayed_escape() {
+    with_state(|state| state.replayed_escape(Instant::now()));
 }
 
 /// Whether a key name means Escape.
@@ -154,6 +206,7 @@ pub fn start() {
     let Some(mut key) = keyboard::EscapeKey::open() else {
         return;
     };
+    WATCHING.store(true, Ordering::SeqCst);
     let _ = std::thread::Builder::new().name("leadhand-escape-stop".into()).spawn(move || {
         let mut was_down = false;
         loop {
@@ -161,7 +214,8 @@ pub fn start() {
             let Some(down) = key.is_down() else {
                 return;
             };
-            if down && !was_down && with_state(|state| state.press(Instant::now())) {
+            let pressed = down && !was_down && with_state(|state| state.polled_press(Instant::now()));
+            if HELD_STOP.swap(false, Ordering::SeqCst) || pressed {
                 eprintln!(
                     "leadhand: the user pressed Escape twice; actions are refused until the agent goes quiet"
                 );
@@ -257,6 +311,35 @@ mod keyboard {
 
 #[cfg(test)]
 mod tests {
+    // The keyboard hook swallowed both presses while run_steps held the
+    // foreground, and the list ran on to its end.
+    #[test]
+    fn escape_twice_stops_while_the_users_keys_are_held() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut state = StopState::default();
+        state.begin_call(at(0));
+        assert!(!state.held_escape(true, at(100)));
+        assert!(!state.held_escape(true, at(140)), "the key repeating is not a second press");
+        assert!(!state.held_escape(false, at(180)));
+        assert!(state.held_escape(true, at(300)));
+        assert!(state.is_stopped());
+    }
+
+    #[test]
+    fn a_held_escape_does_not_count_again_when_it_is_replayed() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut state = StopState::default();
+        state.begin_call(at(0));
+        assert!(!state.held_escape(true, at(100)));
+        state.held_escape(false, at(150));
+        state.replayed_escape(at(200));
+        assert!(!state.polled_press(at(220)), "the same press, seen by the poller");
+        assert!(!state.is_stopped());
+        assert!(state.polled_press(at(500)), "a real second press still counts");
+    }
+
     use super::StopState;
     use std::time::{Duration, Instant};
 

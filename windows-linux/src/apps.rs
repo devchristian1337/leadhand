@@ -210,6 +210,25 @@ fn still_has_windows(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// Whether the app `query` resolved to (`pid`) still has a window open. Taken
+/// as open when the windows cannot be listed: "gone" is a claim, so it needs
+/// to have been seen.
+pub fn has_open_window(query: &str, pid: u32) -> bool {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        // A Store app's own window, not the frame host's, which outlives it.
+        if let Some(windows) = crate::desktop_extra::scoped_windows(query, pid) {
+            return !windows.is_empty();
+        }
+        still_has_windows(pid) && list_apps().map_or(true, |apps| apps.iter().any(|app| app.pid == pid))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (query, pid);
+        true
+    }
+}
+
 /// `resolve_pid` the slow way: enumerate every window and match the name.
 fn resolve_by_enumeration(query: &str) -> Result<u32> {
 

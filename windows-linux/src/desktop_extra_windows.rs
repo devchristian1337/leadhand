@@ -7,7 +7,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
 };
@@ -42,10 +42,15 @@ fn top_level_windows(pid: u32) -> Vec<HWND> {
     search.found
 }
 
-fn title(window: HWND) -> String {
-    let mut buffer = [0u16; 512];
-    let len = unsafe { GetWindowTextW(window, &mut buffer) };
-    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+/// The AppID (AppUserModelID) a window gives the taskbar, which tells whose
+/// Store app a frame shows whatever its title says.
+pub fn app_user_model_id(id: u64) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd(id)) }.ok()?;
+    let value = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.ok()?;
+    let text = value.to_string();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Ask every top-level window of the process to close, as its close button
@@ -94,9 +99,10 @@ pub fn close_hosted(pid: u32, label: &str, title_hint: Option<&str>, force: bool
              (such as \"Calculator\") instead of the pid, or close one window with list_windows and set_window"
         )));
     };
-    let wanted = hint.to_lowercase();
-    let windows: Vec<HWND> =
-        top_level_windows(pid).into_iter().filter(|window| title(*window).to_lowercase().contains(&wanted)).collect();
+    // The windows the name means everywhere else: its own title first, so
+    // "Foto" does not close "Fotocamera", and its name in other languages.
+    let rows: Vec<WindowRow> = super::window_rows()?.into_iter().filter(|row| row.pid == pid).collect();
+    let windows: Vec<HWND> = super::windows_of_app(rows, hint).iter().map(|row| hwnd(row.id)).collect();
     if windows.is_empty() {
         return Err(DesktopError::new(format!("no window titled like \"{hint}\" is open — call list_windows")));
     }
@@ -113,10 +119,44 @@ pub fn close_hosted(pid: u32, label: &str, title_hint: Option<&str>, force: bool
     Ok(still_running(label))
 }
 
-fn frame(window: HWND) -> (i32, i32, i32, i32) {
+/// The window's rectangle as Win32 moves it, invisible resize borders included.
+fn outer(window: HWND) -> RECT {
     let mut rect = RECT::default();
     let _ = unsafe { GetWindowRect(window, &mut rect) };
+    rect
+}
+
+/// The window's rectangle as it shows on screen, which is what list_windows
+/// and screenshots give. A minimized window shows none.
+fn visible(window: HWND) -> RECT {
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    let mut rect = RECT::default();
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if read.is_err() || rect.right <= rect.left || unsafe { IsIconic(window) }.as_bool() {
+        return outer(window);
+    }
+    rect
+}
+
+fn frame(window: HWND) -> (i32, i32, i32, i32) {
+    let rect = visible(window);
     (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// The rectangle to give Win32 (x, y, width, height) for the window to show
+/// at `wanted`, from the borders it has now: `outer` and `visible` are the
+/// same moment's. Without them 500×400 at x 900 showed as 486×393 at 907.
+fn with_borders(wanted: (i32, i32, i32, i32), outer: &RECT, visible: &RECT) -> (i32, i32, i32, i32) {
+    let (left, top) = (visible.left - outer.left, visible.top - outer.top);
+    let (right, bottom) = (outer.right - visible.right, outer.bottom - visible.bottom);
+    (wanted.0 - left, wanted.1 - top, wanted.2 + left + right, wanted.3 + top + bottom)
 }
 
 /// set_window on Windows. Moves and restores use SWP_NOACTIVATE and
@@ -163,7 +203,17 @@ pub fn set_window(id: u64, row: &WindowRow, change: &WindowChange) -> Result<Str
         if unsafe { IsZoomed(window) }.as_bool() || unsafe { IsIconic(window) }.as_bool() {
             let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
         }
-        let (x, y, width, height) = frame(window);
+        let now = frame(window);
+        let (x, y, width, height) = with_borders(
+            (
+                change.x.map_or(now.0, |value| value.round() as i32),
+                change.y.map_or(now.1, |value| value.round() as i32),
+                change.width.map_or(now.2, |value| value.round() as i32),
+                change.height.map_or(now.3, |value| value.round() as i32),
+            ),
+            &outer(window),
+            &visible(window),
+        );
         let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
         if change.x.is_none() {
             flags |= SWP_NOMOVE;
@@ -175,10 +225,10 @@ pub fn set_window(id: u64, row: &WindowRow, change: &WindowChange) -> Result<Str
             SetWindowPos(
                 window,
                 None,
-                change.x.map_or(x, |value| value.round() as i32),
-                change.y.map_or(y, |value| value.round() as i32),
-                change.width.map_or(width, |value| value.round() as i32),
-                change.height.map_or(height, |value| value.round() as i32),
+                x,
+                y,
+                width,
+                height,
                 flags,
             )
         }
@@ -191,4 +241,20 @@ pub fn set_window(id: u64, row: &WindowRow, change: &WindowChange) -> Result<Str
         unsafe { IsIconic(window) }.as_bool(),
         unsafe { IsZoomed(window) }.as_bool(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RECT, with_borders};
+
+    #[test]
+    fn a_window_is_moved_by_the_frame_it_shows() {
+        // As Windows 11 has it: 7 px of invisible border left, right and below.
+        let outer = RECT { left: 893, top: 300, right: 1407, bottom: 707 };
+        let visible = RECT { left: 900, top: 300, right: 1400, bottom: 700 };
+        assert_eq!(with_borders((100, 50, 640, 480), &outer, &visible), (93, 50, 654, 487));
+        assert_eq!(with_borders((900, 300, 500, 400), &outer, &visible), (893, 300, 514, 407), "in place, nothing changes");
+        // A window without such borders is taken as it is.
+        assert_eq!(with_borders((0, 0, 640, 480), &visible, &visible), (0, 0, 640, 480));
+    }
 }

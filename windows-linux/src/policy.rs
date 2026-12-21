@@ -128,6 +128,29 @@ impl Policy {
             .map_or(Rule::Allow, |(_, rule)| *rule)
     }
 
+    /// The rule for an app known by several names: a Store app's window title,
+    /// what other languages call it, its AppID and the host that frames it.
+    /// Any of them can be what the user wrote, and when several rules match
+    /// the strictest holds.
+    pub fn rule_for_names(&self, names: &[String]) -> Rule {
+        if self.error.is_some() {
+            return Rule::Block;
+        }
+        let names: Vec<String> = names.iter().map(|name| name.trim().to_lowercase()).collect();
+        let strictness = |rule: Rule| match rule {
+            Rule::Allow => 0,
+            Rule::Ask => 1,
+            Rule::Block => 2,
+        };
+        self.apps
+            .iter()
+            .filter(|(pattern, _)| pattern != "*" && names.contains(pattern))
+            .map(|(_, rule)| *rule)
+            .max_by_key(|rule| strictness(*rule))
+            .or_else(|| self.apps.iter().find(|(pattern, _)| pattern == "*").map(|(_, rule)| *rule))
+            .unwrap_or(Rule::Allow)
+    }
+
     /// Whether anything about apps needs checking: rules, or a broken file.
     pub fn has_app_rules(&self) -> bool {
         !self.apps.is_empty() || self.error.is_some()
@@ -238,7 +261,22 @@ pub fn check_app(name: &str, id: &str) -> Result<()> {
     if let Some(error) = policy.error() {
         return Err(DesktopError::new(format!("{error} — fix it before using apps")));
     }
-    match policy.app_rule(name, id) {
+    enforce(policy.app_rule(name, id), name, id)
+}
+
+/// `check_app` for an app that goes by several names (see `rule_for_names`).
+/// `name` is what the user is shown, `id` what an approval is remembered by.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_names(name: &str, id: &str, names: &[String]) -> Result<()> {
+    let policy = current();
+    if let Some(error) = policy.error() {
+        return Err(DesktopError::new(format!("{error} — fix it before using apps")));
+    }
+    enforce(policy.rule_for_names(names), name, id)
+}
+
+fn enforce(rule: Rule, name: &str, id: &str) -> Result<()> {
+    match rule {
         Rule::Allow => Ok(()),
         Rule::Block => Err(DesktopError::new(format!(
             "{name} is blocked by the user's Computer Use policy — do not try to reach it another way"
@@ -376,6 +414,21 @@ mod tests {
         let policy = Policy::parse(r#"{"apps": {"*": "block", "Notes": "allow"}}"#).unwrap();
         assert_eq!(policy.app_rule("Notes", "notes"), Rule::Allow);
         assert_eq!(policy.app_rule("Terminal", "terminal"), Rule::Block);
+    }
+
+    // "Calculator": "block" did nothing: a Store app's window belongs to
+    // Application Frame Host, and only that name was looked up.
+    #[test]
+    fn a_store_app_is_ruled_by_any_of_its_names_and_the_strictest_rule() {
+        let names: Vec<String> = ["Calculator", "calcolatrice", "Application Frame Host"].map(String::from).to_vec();
+        let rule = |text: &str| Policy::parse(text).unwrap().rule_for_names(&names);
+        assert_eq!(rule(r#"{"apps": {"Calculator": "block"}}"#), Rule::Block);
+        assert_eq!(rule(r#"{"apps": {"Calcolatrice": "ask"}}"#), Rule::Ask, "its name in another language");
+        assert_eq!(rule(r#"{"apps": {"*": "block", "Calculator": "allow"}}"#), Rule::Allow, "an allow-list");
+        assert_eq!(rule(r#"{"apps": {"Application Frame Host": "allow", "Calculator": "block"}}"#), Rule::Block);
+        assert_eq!(rule(r#"{"apps": {"Settings": "block"}}"#), Rule::Allow, "another Store app's rule");
+        let broken = Policy { error: Some("bad".into()), ..Policy::default() };
+        assert_eq!(broken.rule_for_names(&names), Rule::Block);
     }
 
     #[test]

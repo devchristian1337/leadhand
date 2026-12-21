@@ -119,6 +119,10 @@ enum RemoteControl {
     }
 
     static func pressKey(_ key: String, modifiers: [String]) -> String? {
-        synthesizeKeyPress(key, modifiers: modifiers, deliver: post)
+        // Not marked as the agent's: a person presses these keys, so another
+        // server's key hold must keep them out of the agent's window like any
+        // key typed at this machine (see UserKeyHold).
+        synthesizeKeyPress(
+            key, modifiers: modifiers, source: CGEventSource(stateID: .privateState), deliver: post)
     }
 }

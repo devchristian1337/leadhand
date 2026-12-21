@@ -22,6 +22,14 @@ let package = Package(
       dependencies: ["VirtualDisplay"],
       path: "Sources",
     ),
+    // `swift test`. The tests import the executable itself, which never runs
+    // there: main.swift's top-level code, its globals included, is not
+    // executed, so they call only functions that read none of those globals.
+    .testTarget(
+      name: "leadhandTests",
+      dependencies: ["leadhand"],
+      path: "Tests",
+    ),
   ],
   // Swift 6 language mode would turn this server's main-thread hops and
   // shared registries into strict-concurrency errors; the code is written for

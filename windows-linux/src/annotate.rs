@@ -1182,6 +1182,8 @@ pub struct Item {
     pub outline: Option<Outline>,
     /// The native window the target is in, for the platform to watch.
     pub window: Option<isize>,
+    /// The display the target is on, taskbar included when the target is there.
+    pub display: Rect,
     /// Which annotate call added it.
     pub batch: u64,
     pub start: Instant,
@@ -1409,9 +1411,15 @@ impl Item {
         12.0 * self.scale
     }
 
-    /// A badge sits on its point, or on the top-left corner of its element.
+    /// A badge sits on its point, or on the top-left corner of its element,
+    /// moved in from the edge of the display so its number can be read: on a
+    /// sidebar at the screen's edge half the disc was cut off.
     fn badge_center(&self) -> (f64, f64) {
-        (self.target.left, self.target.top)
+        let (x, y) = (self.target.left, self.target.top);
+        let display = &self.display;
+        let keep = self.badge_radius() + 1.5 * self.scale;
+        let within = |at: f64, low: f64, high: f64| if high - low < 2.0 * keep { at } else { at.clamp(low + keep, high - keep) };
+        (within(x, display.left, display.right), within(y, display.top, display.bottom))
     }
 
     /// An arrow's tail and tip: on the edge of an element (a little off it),
@@ -1673,6 +1681,16 @@ impl Scene {
         cleared
     }
 
+    /// Start removing the annotations with these ids. Returns how many.
+    pub fn remove_ids(&mut self, ids: &[String], now: Instant) -> usize {
+        let mut removed = 0;
+        for item in self.items.iter_mut().filter(|item| item.removing.is_none() && ids.contains(&item.id)) {
+            item.removing = Some(now);
+            removed += 1;
+        }
+        removed
+    }
+
     /// Start removing the annotations in `window` that an annotate call up to
     /// `batch` added: its content moved under them. Returns how many.
     pub fn remove_window(&mut self, window: isize, batch: u64, now: Instant) -> usize {
@@ -1706,7 +1724,9 @@ impl Scene {
 
     /// Whether a frame drawn at `now` differs from the next one.
     pub fn animating(&self, now: Instant) -> bool {
-        self.items.iter().any(|item| !item.covered && !item.settled(now, self.instant))
+        // A covered annotation is not drawn, but its removal still has to end:
+        // left out, it was never pruned and the overlay stayed up for good.
+        self.items.iter().any(|item| (!item.covered || item.removing.is_some()) && !item.settled(now, self.instant))
     }
 
     /// When everything now drawing in will be drawn.
@@ -1735,11 +1755,13 @@ impl Scene {
         self.live().filter_map(|item| item.badge.as_ref().map(|(number, _)| *number)).max().map_or(1, |top| top + 1)
     }
 
-    fn fresh_id(&mut self) -> String {
+    /// The next automatic id that no annotation up has, nor any the same call
+    /// names (`taken`).
+    fn fresh_id(&mut self, taken: &[String]) -> String {
         loop {
             self.next_id += 1;
             let id = format!("a{}", self.next_id);
-            if !self.live().any(|item| item.id == id) {
+            if !taken.contains(&id) && !self.live().any(|item| item.id == id) {
                 return id;
             }
         }
@@ -1782,6 +1804,7 @@ impl Scene {
         let mut added: Vec<Item> = Vec::with_capacity(resolved.len());
         // Each caption's annotation, words, scale, side and display.
         let mut wording: Vec<(usize, String, f64, Side, Rect)> = Vec::new();
+        let named: Vec<String> = resolved.iter().filter_map(|one| one.spec.id.clone()).collect();
         for (index, one) in resolved.into_iter().enumerate() {
             let Resolved { spec, mut place, head, scale, area } = one;
             // A rectangle drawn by eye round a control, or a run of them, is
@@ -1797,7 +1820,7 @@ impl Scene {
             if let Some(id) = &spec.id {
                 self.items.retain(|item| item.id != *id);
             }
-            let id = spec.id.clone().unwrap_or_else(|| self.fresh_id());
+            let id = spec.id.clone().unwrap_or_else(|| self.fresh_id(&named));
             let badge = (spec.kind == Kind::Badge).then(|| {
                 let number = spec.number.unwrap_or(next_badge);
                 next_badge = next_badge.max(number + 1);
@@ -1816,6 +1839,11 @@ impl Scene {
                 caption: None,
                 outline: None,
                 window: place.window,
+                display: {
+                    // `area` leaves out the taskbar, which the target may be on.
+                    let (x, y) = place.rect.center();
+                    area.union(&Rect::at(x, y))
+                },
                 batch,
                 start: now + request.stagger * index as u32,
                 expires: request.expire.map(|after| now + after),
@@ -3022,6 +3050,64 @@ mod tests {
         assert!(scene.items.iter().all(|item| item.stage(start, true).is_none()));
         scene.prune(start);
         assert!(scene.items.is_empty());
+    }
+
+    // It was never pruned, and the invisible overlay stayed up with it.
+    #[test]
+    fn a_covered_annotation_still_finishes_going_away() {
+        let now = Instant::now();
+        let mut scene = Scene::default();
+        add(&mut scene, json!({}), vec![(spec("circle", json!({})), row(0))], now);
+        let later = now + Duration::from_secs(5);
+        scene.items[0].covered = true;
+        assert!(!scene.animating(later));
+        scene.clear(&Clear::All, later);
+        assert!(scene.animating(later), "a frame is still due, to forget it");
+        scene.prune(later + FADE_OUT);
+        assert!(scene.items.is_empty());
+    }
+
+    // [{"id": "a1"}, {}] named both a1: clearing one took both.
+    #[test]
+    fn an_automatic_id_is_never_one_the_same_call_gives() {
+        let now = Instant::now();
+        for named_first in [true, false] {
+            let mut scene = Scene::default();
+            let mut specs =
+                vec![(spec("circle", json!({ "id": "a1" })), row(0)), (spec("circle", json!({})), row(1))];
+            if !named_first {
+                specs.reverse();
+            }
+            add(&mut scene, json!({}), specs, now);
+            let mut ids: Vec<&str> = scene.items.iter().map(|item| item.id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["a1", "a2"], "named first: {named_first}");
+        }
+    }
+
+    #[test]
+    fn a_badge_at_the_edge_of_the_display_is_drawn_whole() {
+        let now = Instant::now();
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        // A maximized window's frame starts off the display.
+        let corner = Rect::new(DISPLAY.left - 8.0, DISPLAY.top - 8.0, DISPLAY.left + 200.0, DISPLAY.top + 40.0);
+        let inside = Rect::new(DISPLAY.left + 300.0, DISPLAY.top + 200.0, DISPLAY.left + 400.0, DISPLAY.top + 240.0);
+        add(&mut scene, json!({}), vec![(spec("badge", json!({})), corner), (spec("badge", json!({})), inside)], now);
+        let (x, y) = scene.items[0].badge_center();
+        let radius = scene.items[0].badge_radius();
+        assert!(x - radius >= DISPLAY.left && y - radius >= DISPLAY.top, "({x}, {y})");
+        assert_eq!(scene.items[1].badge_center(), (inside.left, inside.top), "elsewhere it sits on the corner");
+    }
+
+    #[test]
+    fn an_arrow_is_removed_alone_when_what_it_points_at_goes() {
+        let now = Instant::now();
+        let mut scene = Scene::default();
+        add(&mut scene, json!({}), vec![(spec("circle", json!({})), row(0)), (spec("circle", json!({})), row(1))], now);
+        let first = scene.items[0].id.clone();
+        assert_eq!(scene.remove_ids(std::slice::from_ref(&first), now), 1);
+        assert_eq!(scene.remove_ids(&[first], now), 0, "already going");
+        assert_eq!(scene.live().count(), 1);
     }
 
     #[test]

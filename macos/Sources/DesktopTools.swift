@@ -14,6 +14,24 @@ func filteredMatchCount(_ out: String) -> Int? {
     return Int(digits)
 }
 
+/// How get_app_state begins to say that an app is running without a window.
+let noWindowsNote = "(this process has no accessibility windows"
+
+/// What wait_for with state gone answers after one read, or nil to keep
+/// waiting. Closing the window or quitting the app takes what was waited for
+/// with it, so that counts as gone, though the read then finds no app to look
+/// in. Only after an earlier read did find it: an app that was not running to
+/// begin with is a mistake in the call, and stays an error.
+func goneAnswer(
+    _ out: String, app: String, query: String, elapsed: Int, firstRead: Bool, running: Bool
+) -> String? {
+    let closed = "gone after \(elapsed) ms\n\(app) has no window open any more"
+    if out.hasPrefix("error:") { return firstRead || running ? out : closed }
+    if !firstRead, out.contains(noWindowsNote) { return closed }
+    if (filteredMatchCount(out) ?? 0) > 0 { return nil }
+    return "gone after \(elapsed) ms — nothing in \(app) matches \"\(query)\" any more"
+}
+
 func toolWaitFor(_ args: [String: Any]) -> String {
     guard let app = args["app"] as? String else { return "error: missing required argument 'app'" }
     guard let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
@@ -28,20 +46,30 @@ func toolWaitFor(_ args: [String: Any]) -> String {
         }
         timeout = value
     }
-    let name = resolveApp(app)?.app.localizedName ?? app
+    let resolved = resolveApp(app)?.app
+    let name = resolved?.localizedName ?? app
+    // Waiting for something to go stays with the process it was in: once that
+    // quits, part of its name could match another app.
+    let target = state == "gone" ? resolved.map { String($0.processIdentifier) } ?? app : app
     let started = Date()
+    var firstRead = true
     while true {
         if UserStop.shared.isStopped { return UserStop.refusal }
-        let out = toolGetAppState(["app": app, "query": query])
-        if out.hasPrefix("error:") { return out }
-        let count = filteredMatchCount(out) ?? 0
+        let out = toolGetAppState(["app": target, "query": query])
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
-        if state == "appear", count > 0 {
-            return "appeared after \(elapsed) ms (\(count) matching) — these ids replace every earlier id\n" + out
+        if state == "gone" {
+            if let answer = goneAnswer(out, app: name, query: query, elapsed: elapsed,
+                                       firstRead: firstRead, running: resolveApp(target) != nil) {
+                return answer
+            }
+        } else {
+            if out.hasPrefix("error:") { return out }
+            let count = filteredMatchCount(out) ?? 0
+            if count > 0 {
+                return "appeared after \(elapsed) ms (\(count) matching) — these ids replace every earlier id\n" + out
+            }
         }
-        if state == "gone", count == 0 {
-            return "gone after \(elapsed) ms — nothing in \(name) matches \"\(query)\" any more"
-        }
+        firstRead = false
         if elapsed >= timeout {
             if state == "appear" {
                 return "error: timed out after \(elapsed) ms waiting for \"\(query)\" to appear in \(name) — nothing matched"

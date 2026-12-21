@@ -164,11 +164,13 @@ pub fn run(root: PathBuf) -> Result<(), String> {
             Ok(sample) => {
                 let haystack = website_haystack(&sample);
                 let session_key = private_session_key(&sample);
-                if is_private_browsing_context(
-                    haystack.as_deref(),
-                    sample.window_title.as_deref(),
-                    &sample.app_name,
-                ) {
+                if sample.private
+                    || is_private_browsing_context(
+                        haystack.as_deref(),
+                        sample.window_title.as_deref(),
+                        &sample.app_name,
+                    )
+                {
                     sticky_private_windows.insert(session_key.clone());
                 } else if clears_private_sticky(
                     haystack.as_deref(),
@@ -250,6 +252,9 @@ pub fn run(root: PathBuf) -> Result<(), String> {
 }
 
 struct Sample {
+    /// A window of a browser is a private one, by its whole title: the event
+    /// keeps only the start of the outline, and a page's URL instead of it.
+    private: bool,
     app_id: String,
     app_name: String,
     pid: u32,
@@ -284,6 +289,7 @@ fn sample_frontmost(desktop: &mut dyn Desktop) -> Result<Sample, DesktopError> {
     // get_app_state prefixes the outline with the application name; that is not
     // a window title and would make website filters never see URL-like text.
     let window_title = window_title_from_outline(&outline, &app_name);
+    let private = shows_private_window(&outline, &app_name);
     let ax = if outline.is_empty() {
         None
     } else {
@@ -300,6 +306,7 @@ fn sample_frontmost(desktop: &mut dyn Desktop) -> Result<Sample, DesktopError> {
         outline
     );
     Ok(Sample {
+        private,
         app_id,
         app_name,
         pid,
@@ -365,6 +372,39 @@ fn clears_private_sticky(
         return false;
     }
     !is_private_browsing_context(Some(&combined), window_title, app_name)
+}
+
+/// The title of each window a Windows outline lists (`window_header`).
+fn window_header_title(line: &str) -> Option<&str> {
+    let (_, rest) = line.trim().strip_prefix("── window ")?.split_once(": \"")?;
+    Some(rest.rsplit_once("\"  window_id=").map_or(rest, |(title, _)| title))
+}
+
+/// What browsers add to the title of a private window, in the languages they
+/// say it in. Looked for in what follows the page's own title only.
+const PRIVATE_WINDOW: [&str; 14] = [
+    "incognito", "inprivate", "inkognito", "incógnito", "anónim", "anônim", "anonim", "private browsing", "(private)",
+    "navigation privée", "navegación privada", "navegação privada", "privater modus", "privénavigatie",
+];
+
+/// Whether any window the outline of a browser shows is a private one. On
+/// Windows the outline starts with the app and its pid, which was taken for
+/// the title, so Chrome's Incognito and Edge's InPrivate windows were
+/// recorded. Every window counts: they are all in the outline.
+fn shows_private_window(outline: &str, app_name: &str) -> bool {
+    is_browser_app(app_name)
+        && outline.lines().filter_map(window_header_title).any(|title| {
+            // "Page - Google Chrome (Incognito)", "Page - [InPrivate] - Microsoft Edge",
+            // "Page — Mozilla Firefox (Navigazione anonima)".
+            let title = title.to_lowercase().replace('—', "-");
+            let parts: Vec<&str> = title.split(" - ").collect();
+            let marked = |part: &str| PRIVATE_WINDOW.iter().any(|mark| part.contains(mark));
+            match parts.as_slice() {
+                [.., before, last] => marked(last) || (before.starts_with('[') && marked(before)),
+                [only] => marked(only),
+                [] => false,
+            }
+        })
 }
 
 fn is_private_browsing_context(
@@ -444,7 +484,12 @@ fn window_title_from_outline(outline: &str, app_name: &str) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    let body: Vec<&str> = if lines[0].eq_ignore_ascii_case(app_name.trim()) {
+    let header = |line: &str| {
+        line.eq_ignore_ascii_case(app_name.trim())
+            // Windows: `Google Chrome (pid 1234), 1 window(s)`.
+            || line.strip_prefix(app_name.trim()).is_some_and(|rest| rest.starts_with(" (pid ") && rest.ends_with("window(s)"))
+    };
+    let body: Vec<&str> = if header(lines[0]) {
         lines[1..].to_vec()
     } else {
         lines
@@ -489,6 +534,9 @@ fn window_title_from_outline(outline: &str, app_name: &str) -> Option<String> {
 }
 
 fn outline_row_label(line: &str) -> String {
+    if let Some(title) = window_header_title(line) {
+        return title.to_string();
+    }
     // Outline rows are often "  [e12] role  Name" — strip the leading id marker.
     let trimmed = line.trim();
     let after_marker = if let Some(rest) = trimmed.strip_prefix('[') {
@@ -999,7 +1047,38 @@ fn uuid_like() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_matches, parse_app_line, window_title_from_outline};
+    use super::{host_matches, parse_app_line, shows_private_window, window_title_from_outline};
+
+    fn windows_outline(app: &str, titles: &[&str]) -> String {
+        let headers: Vec<String> = titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| crate::platform::outline::window_header(index, title, 7 + index, false))
+            .collect();
+        format!("{app} (pid 1234), {} window(s)\n\n{}\n  [e1] Button \"Back\"", titles.len(), headers.join("\n"))
+    }
+
+    // On Windows the title read as "google chrome (pid 1234), 1 window(s)",
+    // so nothing said the window was private and it was recorded.
+    #[test]
+    fn private_windows_are_recognised_in_a_windows_outline() {
+        let private = |app: &str, title: &str| shows_private_window(&windows_outline(app, &[title]), app);
+        assert!(private("Google Chrome", "New Tab - Google Chrome (Incognito)"));
+        assert!(private("Google Chrome", "Nuova scheda - Google Chrome (in incognito)"));
+        assert!(private("Microsoft Edge", "Example - [InPrivate] - Microsoft Edge"));
+        assert!(private("Firefox", "Example — Mozilla Firefox (Navigazione anonima)"));
+        assert!(!private("Google Chrome", "How to go Incognito - Google Chrome"), "a page about it");
+        assert!(!private("Google Chrome", "Example - Google Chrome"));
+        assert!(!private("Notepad", "incognito.txt - Notepad"), "not a browser");
+        let two = windows_outline("Google Chrome", &["Example - Google Chrome", "Mail - Google Chrome (Incognito)"]);
+        assert!(shows_private_window(&two, "Google Chrome"), "the outline holds both windows");
+    }
+
+    #[test]
+    fn a_windows_outline_gives_the_windows_own_title() {
+        let outline = windows_outline("Google Chrome", &["Example - Google Chrome"]);
+        assert_eq!(window_title_from_outline(&outline, "Google Chrome").as_deref(), Some("Example - Google Chrome"));
+    }
 
     #[test]
     fn parses_frontmost_app_line() {

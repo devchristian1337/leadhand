@@ -377,9 +377,94 @@ pub fn windows_of_app(rows: Vec<WindowRow>, query: &str) -> Vec<WindowRow> {
         return hosted;
     }
     let names = crate::launch::built_in_names(query);
+    let (named, rest): (Vec<WindowRow>, Vec<WindowRow>) = rest
+        .into_iter()
+        .partition(|row| names.iter().any(|name| row.app.to_lowercase() == *name || hosted_window(row, name)));
+    if !named.is_empty() || wanted.is_empty() {
+        return named;
+    }
+    // Part of a Store app's title, which resolves to the frame host too.
     rest.into_iter()
-        .filter(|row| names.iter().any(|name| row.app.to_lowercase() == *name || hosted_window(row, name)))
+        .filter(|row| row.app_id == crate::apps::FRAME_HOST_ID && row.title.to_lowercase().contains(&wanted))
         .collect()
+}
+
+/// The windows an app query means among those of `pid`, when that is fewer
+/// than all of them: a Store app asked for by name is one window of
+/// Application Frame Host, which frames every other Store app's too. Without
+/// this, "Calculator" with Settings open captured and activated Settings.
+/// None when the query means the whole process.
+#[cfg(windows)]
+pub fn scoped_windows(app: &str, pid: u32) -> Option<Vec<u64>> {
+    if app.trim().parse::<u32>().is_ok() {
+        return None;
+    }
+    let rows: Vec<WindowRow> = window_rows().ok()?.into_iter().filter(|row| row.pid == pid).collect();
+    if !rows.iter().any(|row| row.app_id == crate::apps::FRAME_HOST_ID) {
+        return None;
+    }
+    Some(windows_of_app(rows, app).into_iter().map(|row| row.id).collect())
+}
+
+#[cfg(not(windows))]
+pub fn scoped_windows(_: &str, _: u32) -> Option<Vec<u64>> {
+    None
+}
+
+/// Every name a Store app's window can be ruled by: its title, that name in
+/// other languages, its AppID with the names that go with it, and the host.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hosted_names(row: &WindowRow, app_id: Option<&str>) -> Vec<String> {
+    let title = row.title.trim().to_lowercase();
+    let mut names = vec![row.app.clone(), row.app_id.clone()];
+    names.extend(crate::launch::built_in_names(&title).iter().map(|name| name.to_string()));
+    // "photo.jpg - Photos": the app's name comes last.
+    if let Some((_, last)) = title.rsplit_once(" - ") {
+        names.push(last.trim_matches(|c: char| c.is_whitespace() || c == '\u{200e}').to_string());
+    }
+    names.push(title);
+    if let Some(id) = app_id {
+        names.extend(crate::launch::names_of_id(id));
+    }
+    names
+}
+
+/// The user's app rules for one window. A Store app's window belongs to
+/// Application Frame Host, so the rule is looked up by the app it shows.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn check_window(row: &WindowRow) -> Result<()> {
+    #[cfg(windows)]
+    if row.app_id == crate::apps::FRAME_HOST_ID {
+        let id = sys::app_user_model_id(row.id);
+        let names = hosted_names(row, id.as_deref());
+        return crate::policy::check_names(&row.title, id.as_deref().unwrap_or(&row.title), &names);
+    }
+    crate::policy::check_app(&row.app, &row.app_id)
+}
+
+/// The user's app rules for what `query`, resolved to the running app `info`,
+/// reaches. The frame host's pid reaches every Store app on screen, so each
+/// one has to be allowed.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn check_running(query: &str, info: &crate::platform::AppInfo) -> Result<()> {
+    if info.id == crate::apps::FRAME_HOST_ID {
+        let rows: Vec<WindowRow> = window_rows()?.into_iter().filter(|row| row.pid == info.pid).collect();
+        let several = rows.len() > 1;
+        let reached = windows_of_app(rows, query);
+        if !reached.is_empty() {
+            for row in &reached {
+                check_window(row).map_err(|error| match several && query.trim().parse::<u32>().is_ok() {
+                    true => DesktopError::new(format!(
+                        "{error}. pid {} frames every Store app that is open: pass the name of the one you mean",
+                        info.pid
+                    )),
+                    false => error,
+                })?;
+            }
+            return Ok(());
+        }
+    }
+    crate::policy::check_app(&info.name, &info.id)
 }
 
 /// The whole list_windows reply: lines in front-to-back order of the
@@ -544,7 +629,7 @@ pub fn list_windows(app: Option<&str>) -> Result<String> {
         rows = windows_of_app(rows, app);
     }
     let before = rows.len();
-    rows.retain(|row| crate::policy::check_app(&row.app, &row.app_id).is_ok());
+    rows.retain(|row| check_window(row).is_ok());
     let hidden = before - rows.len();
     Ok(format_window_list(&rows, hidden, app))
 }
@@ -562,7 +647,7 @@ pub fn window_row(id: u64) -> Result<WindowRow> {
 #[cfg(any(windows, target_os = "linux"))]
 pub fn set_window(id: u64, change: &WindowChange) -> Result<String> {
     let row = window_row(id)?;
-    crate::policy::check_app(&row.app, &row.app_id)?;
+    check_window(&row)?;
     sys::set_window(id, &row, change)
 }
 
@@ -718,6 +803,12 @@ impl WaitState {
             Self::Gone => "be gone",
         }
     }
+}
+
+/// What wait_for reads once the app has no window left: a listing nothing in
+/// matches, that says why.
+pub fn closed_listing(app: &str, query: &str) -> String {
+    format!("{app} has no window open any more\nfilter: \"{}\" — 0 matching elements", query.trim())
 }
 
 /// How many elements a filtered get_app_state listing matched, from its
@@ -1024,6 +1115,29 @@ mod tests {
         assert_eq!(ids("Application Frame Host"), [2, 3]);
         assert_eq!(ids("chrome"), [4]);
         assert!(ids("Paint").is_empty() && ids("99").is_empty() && ids("Blocco").is_empty());
+        assert_eq!(ids("impost"), [3], "part of a Store app's title, as get_app_state takes it");
+    }
+
+    // quit_app "Foto" closed "Fotocamera" with it, and "Calcolatrice" quit nothing.
+    #[test]
+    fn a_store_apps_own_window_is_the_only_one_its_name_reaches() {
+        let hosted = |id: u64, title: &str| WindowRow { title: title.into(), ..row(id, "Application Frame Host", 19008) };
+        let rows = || vec![hosted(1, "Fotocamera"), hosted(2, "Foto"), hosted(3, "Calculator")];
+        let ids = |query: &str| windows_of_app(rows(), query).iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(ids("Foto"), [2]);
+        assert_eq!(ids("Fotocamera"), [1]);
+        assert_eq!(ids("Calcolatrice"), [3]);
+    }
+
+    #[test]
+    fn a_store_apps_window_goes_by_every_name_a_rule_may_use() {
+        let window = WindowRow { title: "Calculator".into(), ..row(2, "Application Frame Host", 19008) };
+        let names = hosted_names(&window, Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        for name in ["calculator", "calcolatrice", "Application Frame Host", "microsoft.windowscalculator_8wekyb3d8bbwe!app"] {
+            assert!(names.iter().any(|known| known == name), "{name} missing from {names:?}");
+        }
+        let titled = WindowRow { title: "sea.jpg - Photos".into(), ..window };
+        assert!(hosted_names(&titled, None).contains(&"photos".to_string()));
     }
 
     #[test]
@@ -1095,6 +1209,15 @@ mod tests {
 
         let gone = poll_until(WaitState::Gone, Duration::from_secs(1), Duration::from_millis(5), || Ok(listing(0)), || false);
         assert!(gone.is_ok());
+        // The app closing takes what was waited on with it.
+        let mut reads = 0;
+        let closed = poll_until(WaitState::Gone, Duration::from_secs(1), Duration::from_millis(5), || {
+            reads += 1;
+            Ok(if reads == 1 { listing(1) } else { closed_listing("Setup", " Display ") })
+        }, || false);
+        let (_, said) = closed.ok().expect("gone with the app");
+        assert!(said.contains("Setup has no window open any more"), "{said}");
+        assert!(!crate::apps::has_open_window("4294967280", 0xFFFF_FFF0), "a process that is gone has no window");
 
         match poll_until(WaitState::Appear, Duration::from_millis(30), Duration::from_millis(5), || Ok(listing(0)), || false) {
             Err(PollEnd::TimedOut(elapsed, _)) => assert!(elapsed >= Duration::from_millis(30)),

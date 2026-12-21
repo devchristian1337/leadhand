@@ -745,9 +745,21 @@ func windowTarget(forPid pid: pid_t, containing point: CGPoint? = nil) -> Window
                 return target
             }
         }
+        // Not its first window instead: input at a point outside a window goes
+        // nowhere, or somewhere nobody asked for, and would be reported as done.
+        return nil
     }
     guard let window = windows.first else { return nil }
     return makeWindowTarget(pid: pid, window: window)
+}
+
+/// The window a press at a screen point goes to, or nil when none can take it.
+/// That is the window a person would hit there (`under`); an app the caller
+/// named (`app`) narrows it to that app, whose own window at the point (`own`)
+/// may be covered by another's. Never a window that does not contain the point.
+func pressTarget(at point: CGPoint, under: WindowTarget?, app: pid_t?, own: () -> WindowTarget?) -> WindowTarget? {
+    let target = under.flatMap { app == nil || $0.pid == app ? $0 : nil } ?? own()
+    return target.flatMap { $0.frame.contains(point) ? $0 : nil }
 }
 
 /// Whether an element lives inside rendered web content.
@@ -1123,8 +1135,8 @@ func synthesizeTypedText(_ text: String, deliver: (CGEvent?) -> Void) {
     let src = agentEventSource()
     // Send in small UTF-16 chunks: keyboardSetUnicodeString has a length cap,
     // and per-chunk events keep long strings from being dropped.
-    for chunk in Array(text).chunked(into: 16) {
-        var utf16 = Array(String(chunk).utf16)
+    for chunk in typingChunks(text) {
+        var utf16 = chunk
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { continue }
         down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
@@ -1133,6 +1145,33 @@ func synthesizeTypedText(_ text: String, deliver: (CGEvent?) -> Void) {
         deliver(up)
         usleep(8_000)
     }
+}
+
+/// `text` in pieces of at most `limit` UTF-16 units, one per key event. The cap
+/// on an event's text (commonly given as 20 units) counts units, not
+/// characters: sixteen emoji are at least 32. A character stays whole unless
+/// it is longer than a piece by itself, such as a family emoji with skin tones;
+/// that one is split between its scalars, so never inside a surrogate pair.
+func typingChunks(_ text: String, limit: Int = 16) -> [[UInt16]] {
+    var chunks: [[UInt16]] = []
+    var current: [UInt16] = []
+    func add(_ units: [UInt16]) {
+        if !current.isEmpty, current.count + units.count > limit {
+            chunks.append(current)
+            current = []
+        }
+        current += units
+    }
+    for character in text {
+        let units = Array(String(character).utf16)
+        if units.count <= limit {
+            add(units)
+        } else {
+            for scalar in character.unicodeScalars { add(Array(String(scalar).utf16)) }
+        }
+    }
+    if !current.isEmpty { chunks.append(current) }
+    return chunks
 }
 
 /// Keys posted to a process reach its key window, which it only has while it
@@ -1265,12 +1304,6 @@ func focusedTextTarget(pid: pid_t) -> AXUIElement? {
     // A hung app would otherwise hold the call for the system's ~6 s.
     AXUIElementSetMessagingTimeout(app, 1.5)
     return axElement(app, kAXFocusedUIElementAttribute as String)
-}
-
-extension Array {
-    func chunked(into size: Int) -> [[Element]] {
-        stride(from: 0, to: count, by: size).map { Array(self[$0..<Swift.min($0 + size, count)]) }
-    }
 }
 
 // MARK: - Key names
@@ -1415,7 +1448,13 @@ func resolveKey(_ key: String) -> Result<(code: CGKeyCode, shift: Bool), String>
 
 /// Key-press counterpart of `synthesizeTypedText`. Returns a message when the
 /// key or a modifier cannot be resolved, and nothing when it was sent.
-func synthesizeKeyPress(_ key: String, modifiers: [String], deliver: (CGEvent?) -> Void) -> String? {
+///
+/// The keys carry the agent's mark unless the caller has another `source`:
+/// without it the key hold takes them for the person's own typing and gives
+/// them to the person's window (see UserKeyHold).
+func synthesizeKeyPress(
+    _ key: String, modifiers: [String], source: CGEventSource? = agentEventSource(), deliver: (CGEvent?) -> Void
+) -> String? {
     var flags: CGEventFlags = []
     for m in modifiers.map({ $0.lowercased() }) {
         switch m {
@@ -1433,9 +1472,8 @@ func synthesizeKeyPress(_ key: String, modifiers: [String], deliver: (CGEvent?) 
     case .success(let hit): resolved = hit
     }
     if resolved.shift { flags.insert(.maskShift) }
-    let src = CGEventSource(stateID: .privateState)
-    let down = CGEvent(keyboardEventSource: src, virtualKey: resolved.code, keyDown: true)
-    let up = CGEvent(keyboardEventSource: src, virtualKey: resolved.code, keyDown: false)
+    let down = CGEvent(keyboardEventSource: source, virtualKey: resolved.code, keyDown: true)
+    let up = CGEvent(keyboardEventSource: source, virtualKey: resolved.code, keyDown: false)
     down?.flags = flags
     up?.flags = flags
     deliver(down)
@@ -1578,7 +1616,7 @@ func toolGetAppState(_ args: [String: Any]) -> String {
         if app.isHidden {
             return header + "\n\n(\(app.localizedName ?? "the app") is hidden and lists no windows right now; call get_app_state again in a moment, or activate_app to show it in front of the user)"
         }
-        return header + "\n\n(this process has no accessibility windows — if you expected one, another instance of the same app may own it; check list_apps)"
+        return header + "\n\n\(noWindowsNote) — if you expected one, another instance of the same app may own it; check list_apps)"
     }
 
     func read() -> (OutlineWalk, Bool) {
@@ -2932,12 +2970,21 @@ func toolRightClick(_ args: [String: Any]) -> String {
     let target: WindowTarget?
     if let element {
         target = windowTarget(for: element)
+    } else if let id = args["element_id"] as? String, let text = Registry.text(id) {
+        // Text found by OCR is in the window it was read from, which another
+        // window may cover at that point.
+        target = ocrWindowTarget(text)
     } else {
         switch resolveTargetPid(args) {
         case .failure(let message):
             return message
         case .success(let pid):
-            target = pid.flatMap { windowTarget(forPid: $0, containing: point) }
+            // As for click: only an `app` the caller passed limits this to one
+            // app. The app last read must not take a click meant for the
+            // window that is under the point.
+            target = pressTarget(at: point, under: windowTarget(under: point), app: args["app"] is String ? pid : nil) {
+                pid.flatMap { windowTarget(forPid: $0, containing: point) }
+            }
         }
     }
     if let target, backgroundRightClick(target, at: point) {
@@ -3380,16 +3427,35 @@ func toolSelectText(_ args: [String: Any]) -> String {
         el = fresh
     }
 
-    let text = axString(el, kAXValueAttribute as String) ?? ""
     let start = (args["start"] as? Int) ?? 0
-    let length = (args["length"] as? Int) ?? max(0, text.count - start)
-    var range = CFRange(location: start, length: length)
+    let length = args["length"] as? Int
+    // Without the field's text there is nothing to convert the offsets with.
+    var range = (axCopy(el, kAXValueAttribute as String) as? String).map { utf16Range(in: $0, start: start, length: length) }
+        ?? CFRange(location: max(0, start), length: max(0, length ?? 0))
     guard let axRange = AXValueCreate(.cfRange, &range) else { return "error: could not build range" }
 
     let err = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, axRange)
     if err != .success { return "error: could not select text on \(id) (AX error \(err.rawValue))" }
     let selected = axString(el, kAXSelectedTextAttribute as String) ?? ""
-    return "selected \(selected.count) characters in \(id)"
+    return "selected \(selected.unicodeScalars.count) characters in \(id)"
+}
+
+/// The range accessibility wants, in UTF-16 units, for a selection given in
+/// characters. A character is a Unicode scalar here, as in the Rust server on
+/// Windows and Linux, so one offset means the same place on every platform:
+/// an emoji is one character but two units. Clamped to the text; no `length`,
+/// or a negative one, means through the end.
+func utf16Range(in text: String, start: Int, length: Int?) -> CFRange {
+    let scalars = text.unicodeScalars
+    let total = scalars.count
+    let from = min(max(start, 0), total)
+    var count = total - from
+    if let length, length >= 0 { count = min(length, count) }
+    let first = scalars.index(scalars.startIndex, offsetBy: from)
+    let end = scalars.index(first, offsetBy: count)
+    return CFRange(
+        location: text.utf16.distance(from: text.startIndex, to: first),
+        length: text.utf16.distance(from: first, to: end))
 }
 
 // MARK: - Chrome agent window
@@ -4453,9 +4519,15 @@ func readSecretFile(_ path: String, allowed: [String]) -> Result<String, String>
     guard let data = FileManager.default.contents(atPath: resolved), let text = String(data: data, encoding: .utf8) else {
         return .failure("value_file \(path) could not be read as text")
     }
-    var value = text
-    if value.hasSuffix("\r\n") { value.removeLast(2) } else if value.hasSuffix("\n") { value.removeLast() }
-    return .success(value)
+    return .success(withoutTrailingLineEnding(text))
+}
+
+/// `text` without the one line ending an editor or `echo` leaves at its end.
+/// Swift reads "\r\n" as a single Character, so either ending is one Character
+/// to drop; dropping two took the last character of the secret as well.
+func withoutTrailingLineEnding(_ text: String) -> String {
+    guard let last = text.last, last == "\n" || last == "\r\n" else { return text }
+    return String(text.dropLast())
 }
 
 func toolBrowserRequestCredentials(_ args: [String: Any]) -> String {
@@ -6389,7 +6461,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "browser_close_tab",
-        "description": "Close one of the agent's tabs, discarding any unsaved page state. A tab taken over with browser_use_tab is released rather than closed — it belongs to the user. Use browser_close_all_tabs to clean up everything at the end of a task.",
+        "description": "Close one of the agent's tabs. If the page asks before closing because of unsaved changes, the tab stays open and the call fails with the dialog: accept it with browser_handle_dialog to close and discard them. A tab taken over with browser_use_tab is released rather than closed — it belongs to the user. Use browser_close_all_tabs to clean up everything at the end of a task.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -6969,7 +7041,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "browser_drag",
-        "description": "Drag from one element or point to another in one of the agent's tabs, in the background: press, move in steps, release, with real mouse input and HTML drag and drop, so sortable lists, kanban cards, sliders and drop targets respond. Give from_index or from_x and from_y, and to_index or to_x and to_y (indices from browser_snapshot, points in CSS pixels).",
+        "description": "Drag from one element or point to another in one of the agent's tabs, in the background: press, move in steps, release, with real mouse input and HTML drag and drop, so sortable lists, kanban cards, sliders and drop targets respond. Give from_index or from_x and from_y, and to_index or to_x and to_y (indices from browser_snapshot, points in CSS pixels). Both ends must fit on screen at once; otherwise nothing is pressed.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -7527,7 +7599,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "browser_close_all_tabs",
-        "description": "Close every tab the agent opened, including tabs its clicks opened, and remove its tab group. Tabs taken over with browser_use_tab are released back to the user, not closed. Call this when finished with the browser so no empty group is left in the user's tab strip. The MCP process also runs this automatically when the Computer Use session ends, so hand a tab the user should keep to them with browser_release_tab first. Unsaved state in the agent's tabs is lost.",
+        "description": "Close every tab the agent opened, including tabs its clicks opened, and remove its tab group. Tabs taken over with browser_use_tab are released back to the user, not closed. Call this when finished with the browser so no empty group is left in the user's tab strip. The MCP process also runs this automatically when the Computer Use session ends, so hand a tab the user should keep to them with browser_release_tab first. A tab whose page asks before closing stays open and is named in the error; the others are closed.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -7549,7 +7621,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "browser_navigate",
-        "description": "Point one of the agent's tabs at a different URL, replacing the current page; unsaved page state is lost. Use browser_open_tab to keep the current page and open another. Follow with browser_snapshot, since element indices reset after navigation. Pass action back, forward or reload instead of a url to move through history or reload.",
+        "description": "Point one of the agent's tabs at a different URL, replacing the current page; if the page asks before leaving, the call fails with the dialog and the tab stays where it is. Use browser_open_tab to keep the current page and open another. Follow with browser_snapshot, since element indices reset after navigation. Pass action back, forward or reload instead of a url to move through history or reload.",
         "inputSchema": [
             "type": "object",
             "properties": [

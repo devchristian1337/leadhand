@@ -198,9 +198,13 @@ pub fn check_fresh(id: u32, recorded: &Fingerprint, current: Option<&Fingerprint
     )))
 }
 
-/// Coordinate actions cannot reach a minimized window: its controls sit far
-/// off screen, so a click there would land on something else. Names the tool
-/// that restores it: "restore it" alone left the agent to guess which.
+/// Whether another of the `listed` elements has the role and name of `id`:
+/// those then do not single it out, so it cannot be found again by them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn has_double<'a>(id: u32, wanted: &Fingerprint, listed: impl IntoIterator<Item = (u32, &'a Fingerprint)>) -> bool {
+    listed.into_iter().any(|(other, fingerprint)| other != id && fingerprint == wanted)
+}
+
 /// Whether an element that UI Automation's hit test answered with is an
 /// empty layer over its whole window, not something in front of the target:
 /// it has no children and covers the window's client area (95% of it or
@@ -286,6 +290,9 @@ pub fn clipped_error(id: u32, x: f64, y: f64, what: &str) -> DesktopError {
     ))
 }
 
+/// Coordinate actions cannot reach a minimized window: its controls sit far
+/// off screen, so a click there would land on something else. Names the tool
+/// that restores it: "restore it" alone left the agent to guess which.
 pub fn minimized_error(id: u32) -> DesktopError {
     DesktopError::new(format!(
         "e{id} is in a minimized window — restore it with activate_app (its ids stay valid), or use an action that works through accessibility"
@@ -772,6 +779,17 @@ mod tests {
                 .0
                 .contains("now MenuItem \"Save\"")
         );
+    }
+
+    // The first of two "Delete" buttons went away, and its id pressed the second.
+    #[test]
+    fn an_element_listed_beside_its_double_is_not_singled_out_by_its_name() {
+        let named = |name: &str| Fingerprint { role: "Button".into(), name: name.into() };
+        let (delete, close) = (named("Delete"), named("Close"));
+        let listed = [(5, &delete), (6, &delete), (7, &close)];
+        assert!(has_double(5, &delete, listed) && has_double(6, &delete, listed));
+        assert!(!has_double(7, &close, listed));
+        assert!(!has_double(5, &delete, [(5, &delete)]), "itself does not count");
     }
 
     #[test]

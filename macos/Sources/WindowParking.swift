@@ -59,16 +59,33 @@ final class WindowParking: @unchecked Sendable {
             return "the app is no longer running"
         }
         let name = app.localizedName ?? "The app"
-        if self.pid == pid, !parked.isEmpty {
-            lastUse = Date()
-            return nil
-        }
-        let windows = (axCopy(AXUIElementCreateApplication(pid), kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
-        let hidden = app.isHidden
         let minimized = { (w: AXUIElement) in axBool(w, kAXMinimizedAttribute as String) == true }
+        let listWindows = {
+            (axCopy(AXUIElementCreateApplication(pid), kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+        }
+        if self.pid == pid, !parked.isEmpty {
+            if parkedWindowsReach(window, parked: parked.map { $0.window }, same: { CFEqual($0, $1) }, minimized: minimized) {
+                lastUse = Date()
+                return nil
+            }
+            // Another window of the app, still minimized. Put the parked ones
+            // back before looking at the app, so that what is read below is
+            // how the user left it, then park for the window asked for.
+            let hides = unhid
+            let count = listWindows().count
+            restoreLocked()
+            // An app can list no windows for a moment after it hides. Parking
+            // on such a list would leave the missing ones to come up on the
+            // user's screen when the app is shown again.
+            if hides, !waitUntil(2, { listWindows().count >= count }) {
+                return "\(name) is still hiding its windows; try again in a moment"
+            }
+        }
+        let windows = listWindows()
+        let hidden = app.isHidden
         // The window to bring: the one asked for, else any when none is open.
-        let wanted = window.flatMap { minimized($0) ? $0 : nil }
-            ?? (windows.contains { !minimized($0) } ? nil : windows.first)
+        let asked = window.flatMap { minimized($0) ? $0 : nil }
+        let wanted = asked ?? (windows.contains { !minimized($0) } ? nil : windows.first)
         guard hidden || wanted != nil else { return nil }
         guard enabled else {
             return "\(name)'s window is \(hidden ? "hidden" : "minimized"); restore it, or use an action that works through accessibility"
@@ -76,9 +93,10 @@ final class WindowParking: @unchecked Sendable {
         restoreLocked()
 
         // A hidden app shows all its open windows when unhidden, so they all
-        // move; otherwise the one minimized window comes back.
+        // move. A minimized window comes back when it is the one asked for, or
+        // when there is no other.
         let moving = hidden ? windows.filter { !minimized($0) } : []
-        let bringing = moving.isEmpty ? (wanted ?? windows.first(where: minimized)) : nil
+        let bringing = asked ?? (moving.isEmpty ? (wanted ?? windows.first(where: minimized)) : nil)
         let all = moving + (bringing.map { [$0] } ?? [])
         guard !all.isEmpty else {
             return "\(name) has no window to work in; its windows may be closed or on another desktop"
@@ -273,6 +291,17 @@ final class WindowParking: @unchecked Sendable {
         guard let value = AXValueCreate(.cgPoint, &p) else { return }
         AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
     }
+}
+
+/// Whether the windows parked now make the one asked for reachable. No window
+/// asked for means any will do, and one that is open is on screen as it is.
+/// Another minimized window of the same app is not reachable: events sent to
+/// it are lost, so it has to be parked itself.
+func parkedWindowsReach<Window>(
+    _ asked: Window?, parked: [Window], same: (Window, Window) -> Bool, minimized: (Window) -> Bool
+) -> Bool {
+    guard let asked else { return true }
+    return parked.contains { same($0, asked) } || !minimized(asked)
 }
 
 /// Poll `condition` until it holds or `timeout` passes.

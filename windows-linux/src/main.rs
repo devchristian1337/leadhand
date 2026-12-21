@@ -826,7 +826,10 @@ fn window_tool(name: &str, args: &Value) -> Result<String, DesktopError> {
                     }
                 }
             };
-            policy::check_app(&label, &app_id)?;
+            match apps::list_apps().ok().and_then(|list| list.into_iter().find(|info| info.pid == pid)) {
+                Some(info) if info.id == apps::FRAME_HOST_ID => desktop_extra::check_running(&query, &info)?,
+                _ => policy::check_app(&label, &app_id)?,
+            }
             desktop_extra::quit_app(pid, &label, hint, force)
         }
         other => Err(DesktopError::new(format!("unknown tool '{other}'"))),
@@ -1368,6 +1371,9 @@ fn check_app_policy(desktop: &mut dyn Desktop, app: &str) -> Result<(), DesktopE
     }
     let pid = desktop.resolve_pid(app)?;
     match apps::list_apps().ok().and_then(|list| list.into_iter().find(|info| info.pid == pid)) {
+        #[cfg(any(windows, target_os = "linux"))]
+        Some(info) => desktop_extra::check_running(app, &info),
+        #[cfg(not(any(windows, target_os = "linux")))]
         Some(info) => policy::check_app(&info.name, &info.id),
         None => policy::check_app(app, app),
     }
@@ -1646,12 +1652,20 @@ fn format_seconds(seconds: f64) -> String {
     text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
 }
 
-/// `pressed Tab` → `pressed Tab ×3`.
-fn repeated(text: &str, key: &str, repeat: u64) -> String {
-    match text.find(key) {
-        Some(at) => format!("{} ×{repeat}{}", &text[..at + key.len()], &text[at + key.len()..]),
+/// `pressed Tab in …` → `pressed Tab ×3 in …`. `combo` is the key with its
+/// modifiers: looking for the key alone found the "s" of "pressed" itself and
+/// answered "pres ×3sed s".
+fn repeated(text: &str, combo: &str, repeat: u64) -> String {
+    match text.strip_prefix("pressed ").and_then(|rest| rest.strip_prefix(combo)) {
+        Some(rest) => format!("pressed {combo} ×{repeat}{rest}"),
         None => format!("{text} ×{repeat}"),
     }
+}
+
+/// What press_key answers when the person's Escape twice ended a repeat
+/// partway: the presses not made must not read as made.
+fn repeat_stopped(combo: &str, made: u64, asked: u64) -> DesktopError {
+    DesktopError::new(format!("{} ({combo} was pressed {made} of {asked} times)", stopped_by_user()))
 }
 
 /// wait_for: read the app with the query every 200 ms until something matches
@@ -1691,7 +1705,14 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
         std::time::Duration::from_millis(timeout),
         || {
             since.set(settle::generation());
-            read_app_state(desktop, &app, options, Some(query))
+            match read_app_state(desktop, &app, options, Some(query)) {
+                // The app closed, and what was in it with it: waiting for a
+                // dialog to be gone ends here, not in "no visible window".
+                Err(_) if state == desktop_extra::WaitState::Gone && !apps::has_open_window(&app, pid) => {
+                    Ok(desktop_extra::closed_listing(&app, query))
+                }
+                read => read,
+            }
         },
         user_stop::stopped,
         |took, left| {
@@ -1842,6 +1863,7 @@ fn run_desktop_tool(
                     .filter(|count| (1..=100).contains(count))
                     .ok_or_else(|| DesktopError::new("repeat must be a whole number from 1 to 100"))?,
             };
+            let mut made = 1;
             let mut between = || {
                 if user_stop::stopped() {
                     return false;
@@ -1849,6 +1871,7 @@ fn run_desktop_tool(
                 if escape {
                     user_stop::agent_sent_escape();
                 }
+                made += 1;
                 true
             };
             let pressed = desktop.press_key_repeat(key, &modifiers, repeat as u32, &mut between);
@@ -1856,7 +1879,11 @@ fn run_desktop_tool(
                 user_stop::agent_sent_escape();
             }
             let pressed = pressed?;
-            if repeat > 1 { repeated(&pressed, key, repeat) } else { pressed }
+            let combo = if modifiers.is_empty() { key.to_string() } else { format!("{}+{key}", modifiers.join("+")) };
+            if made < repeat {
+                return Err(repeat_stopped(&combo, made, repeat));
+            }
+            if repeat > 1 { repeated(&pressed, &combo, repeat) } else { pressed }
         }
         "scroll" => {
             let direction = ScrollDirection::parse(arg_str(args, "direction").unwrap_or("down"))?;
@@ -1920,7 +1947,7 @@ fn run_desktop_tool(
             if wants_annotations(args) {
                 // A window's own pixels never hold the overlay: read the
                 // screen where the window is instead.
-                let (frame, title) = capture::app_window_frame(pid)?;
+                let (frame, title) = capture::app_window_frame(pid, &app)?;
                 let capture = capture::with_annotations(true, || {
                     capture::capture_region(frame.x, frame.y, frame.x + frame.width, frame.y + frame.height, max_width, format)
                 })?;
@@ -1928,7 +1955,7 @@ fn run_desktop_tool(
                 let text = capture::caption(&capture, &label) + &annotations_note(true);
                 return Ok(image_result(capture.bytes, format.mime_type(), text));
             }
-            let (capture, title) = capture::capture_app_window(pid, max_width, format)?;
+            let (capture, title) = capture::capture_app_window(pid, &app, max_width, format)?;
             let text = capture::caption(&capture, &format!("window of {app} \"{title}\""));
             return Ok(image_result(capture.bytes, format.mime_type(), text));
         }
@@ -2019,6 +2046,17 @@ mod tests {
             Point::Screen(x, y) => assert_eq!((x, y), (10.5, 20.5)),
             other => panic!("expected screen coordinates, got {other:?}"),
         }
+    }
+
+    // press_key s ×3 answered "pres ×3sed s".
+    #[test]
+    fn a_repeated_key_is_counted_after_the_whole_combination() {
+        assert_eq!(super::repeated("pressed s in \"Notes\"", "s", 3), "pressed s ×3 in \"Notes\"");
+        assert_eq!(super::repeated("pressed ctrl+c in \"c\"", "ctrl+c", 2), "pressed ctrl+c ×2 in \"c\"");
+        assert_eq!(super::repeated("pressed Tab", "Tab", 5), "pressed Tab ×5");
+        assert_eq!(super::repeated("sent Tab", "Tab", 5), "sent Tab ×5");
+        let stopped = super::repeat_stopped("Tab", 3, 10).0;
+        assert!(stopped.starts_with("stopped_by_user") && stopped.contains("Tab was pressed 3 of 10 times"), "{stopped}");
     }
 
     #[test]

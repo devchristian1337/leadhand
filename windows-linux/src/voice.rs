@@ -105,11 +105,7 @@ pub fn speak(request: &SpeakRequest) -> Result<String, String> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(said),
             Ok(Some(_)) => {
-                let mut detail = String::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = stderr.read_to_string(&mut detail);
-                }
+                let detail = read_pipe(child.stderr.take());
                 return Err(format!("text-to-speech failed: {}", last_line(&detail).unwrap_or("no reason given")));
             }
             Ok(None) if crate::user_stop::stopped() => {
@@ -161,7 +157,7 @@ fn speech_command(request: &SpeakRequest) -> Result<Command, String> {
     use std::os::windows::process::CommandExt;
     let mut command = Command::new("powershell.exe");
     command
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SPEAK_PS])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &format!("{UTF8_PS}{SPEAK_PS}")])
         .env("MCU_TEXT", &request.text)
         .env("MCU_RATE", sapi_rate(request.rate).to_string())
         .env("MCU_VOICE", request.voice.clone().unwrap_or_default())
@@ -245,6 +241,22 @@ fn trim_float(value: f64) -> String {
     text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
 }
 
+/// Runs before each script: Windows PowerShell writes to a pipe in the
+/// console's old code page, so a word such as "perché" was not UTF-8, the read
+/// failed as a whole, and listen answered that it had heard nothing.
+#[cfg(windows)]
+const UTF8_PS: &str = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n";
+
+/// All a child wrote to a pipe. A byte that is not UTF-8 costs that character,
+/// not the rest.
+fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[cfg(windows)]
 const LISTEN_PS: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -272,10 +284,9 @@ if ($result) { [Console]::Out.Write('HEARD:' + $result.Text) } else { [Console]:
 /// Listen once and return the words, or None when nothing was said.
 #[cfg(windows)]
 pub fn listen(request: &ListenRequest) -> Result<Option<String>, String> {
-    use std::io::Read;
     use std::os::windows::process::CommandExt;
     let mut child = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", LISTEN_PS])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &format!("{UTF8_PS}{LISTEN_PS}")])
         .env("MCU_SECS", request.seconds.to_string())
         .env("MCU_LANG", request.language.clone().unwrap_or_default())
         .creation_flags(0x0800_0000)
@@ -301,14 +312,8 @@ pub fn listen(request: &ListenRequest) -> Result<Option<String>, String> {
             Err(error) => return Err(format!("speech recognition failed: {error}")),
         }
     };
-    let mut out = String::new();
-    let mut err = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut err);
-    }
+    let out = read_pipe(child.stdout.take());
+    let err = read_pipe(child.stderr.take());
     if !status.success() {
         return Err(format!("speech recognition failed: {}", last_line(&err).unwrap_or("no reason given")));
     }
@@ -342,6 +347,30 @@ mod tests {
         assert!(SpeakRequest::parse(&json!({ "text": "a", "rate": 3 })).unwrap_err().contains("0.5 to 2"));
         let full = SpeakRequest::parse(&json!({ "text": "a", "rate": 2, "voice": "en-GB", "wait": false })).unwrap();
         assert_eq!((full.rate, full.voice.as_deref(), full.wait), (2.0, Some("en-GB"), false));
+    }
+
+    #[test]
+    fn a_pipe_with_a_stray_byte_keeps_the_rest() {
+        assert_eq!(read_pipe(Some(&b"HEARD:caf\x82 nero"[..])), "HEARD:caf\u{fffd} nero");
+        assert_eq!(read_pipe(None::<&[u8]>), "");
+    }
+
+    // The real PowerShell, started the way listen starts it.
+    #[cfg(windows)]
+    #[test]
+    fn accented_words_come_back_from_powershell() {
+        use std::os::windows::process::CommandExt;
+        let script = format!("{UTF8_PS}[Console]::Out.Write('HEARD:' + [string][char]0xE8 + ' caff' + [char]0xE8 + ' ' + [char]0x65E5)");
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = read_pipe(child.stdout.take());
+        child.wait().unwrap();
+        assert_eq!(parse_heard(&out).as_deref(), Some("è caffè 日"));
     }
 
     #[test]

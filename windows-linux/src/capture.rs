@@ -429,14 +429,17 @@ fn capture_region_inner(
 /// tiny helper windows, and the biggest one is reliably the document window the
 /// model means. Returns the window title alongside the PNG so the tool text can
 /// name what it captured.
-pub fn capture_app_window(pid: u32, max_width: u32, format: CaptureFormat) -> Result<(Capture, String)> {
-    guarded("window capture", || capture_app_window_inner(pid, max_width, format))
+///
+/// `app` is what the caller asked for: a Store app asked for by name is one
+/// window of a process that frames others too, and only that one is captured.
+pub fn capture_app_window(pid: u32, app: &str, max_width: u32, format: CaptureFormat) -> Result<(Capture, String)> {
+    guarded("window capture", || capture_app_window_inner(pid, app, max_width, format))
 }
 
-fn capture_app_window_inner(pid: u32, max_width: u32, format: CaptureFormat) -> Result<(Capture, String)> {
+fn capture_app_window_inner(pid: u32, app: &str, max_width: u32, format: CaptureFormat) -> Result<(Capture, String)> {
     let windows = Window::all()
         .map_err(|error| DesktopError::new(format!("failed to enumerate windows: {error}")))?;
-    let window = pick_window(&windows, pid, None)?;
+    let window = pick_window(&windows, pid, scoped_ids(app, pid).as_deref())?;
     let title = window.title().unwrap_or_default();
     let (image, frame) = window_pixels(window)?;
     Ok((finish(image, frame, max_width, format)?, title))
@@ -444,11 +447,11 @@ fn capture_app_window_inner(pid: u32, max_width: u32, format: CaptureFormat) -> 
 
 /// Where the window `capture_app_window` would capture sits on screen, and
 /// its title: for capturing it as it shows on screen, annotations included.
-pub fn app_window_frame(pid: u32) -> Result<(CaptureFrame, String)> {
+pub fn app_window_frame(pid: u32, app: &str) -> Result<(CaptureFrame, String)> {
     guarded("window lookup", || {
         let windows = Window::all()
             .map_err(|error| DesktopError::new(format!("failed to enumerate windows: {error}")))?;
-        let window = pick_window(&windows, pid, None)?;
+        let window = pick_window(&windows, pid, scoped_ids(app, pid).as_deref())?;
         let frame = CaptureFrame {
             x: f64::from(window.x().unwrap_or(0)),
             y: f64::from(window.y().unwrap_or(0)),
@@ -466,17 +469,23 @@ pub fn capture_window_image(pid: u32, window: Option<u32>) -> Result<(RgbaImage,
     guarded("window capture", || {
         let windows = Window::all()
             .map_err(|error| DesktopError::new(format!("failed to enumerate windows: {error}")))?;
-        window_pixels(pick_window(&windows, pid, window)?)
+        window_pixels(pick_window(&windows, pid, window.as_ref().map(std::slice::from_ref))?)
     })
 }
 
-fn pick_window(windows: &[Window], pid: u32, wanted: Option<u32>) -> Result<&Window> {
+/// `scoped_windows` as xcap's window ids.
+fn scoped_ids(app: &str, pid: u32) -> Option<Vec<u32>> {
+    let ids = crate::desktop_extra::scoped_windows(app, pid)?;
+    Some(ids.into_iter().filter_map(|id| u32::try_from(id).ok()).collect())
+}
+
+fn pick_window<'a>(windows: &'a [Window], pid: u32, wanted: Option<&[u32]>) -> Result<&'a Window> {
     let mut best: Option<(u32, &Window)> = None;
     for window in windows {
         if window.pid().unwrap_or(0) != pid || window.is_minimized().unwrap_or(false) {
             continue;
         }
-        if wanted.is_some() && window.id().ok() != wanted {
+        if wanted.is_some_and(|wanted| !window.id().is_ok_and(|id| wanted.contains(&id))) {
             continue;
         }
         let area = window.width().unwrap_or(0).saturating_mul(window.height().unwrap_or(0));

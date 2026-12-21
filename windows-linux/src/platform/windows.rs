@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible,
-    GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    GetForegroundWindow, GetLastActivePopup, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
     SendMessageTimeoutW, WM_NULL,
     SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, GWL_STYLE,
@@ -95,7 +95,7 @@ pub struct WindowsDesktop {
     /// Top-level window of the last click or focus, as a raw handle. Clicks are
     /// delivered in the background and leave the user's window in front, so
     /// keystrokes that follow are steered here instead of to the foreground.
-    input_window: Option<isize>,
+    input_window: Option<KeyTarget>,
     /// Apps (pids) where a field read back while typing never changed: their
     /// later type_text calls answer "not read back" without the long watch.
     unfollowed: std::collections::HashSet<u32>,
@@ -107,6 +107,29 @@ pub struct WindowsDesktop {
     kept_loan: Option<Lent>,
     /// Where the controls the last read listed were, disabled ones included.
     controls: Vec<Bounds>,
+}
+
+/// The window keystrokes without an element_id go to: the one the agent last
+/// acted in, with what is needed to follow it to a dialog it opens, and back
+/// once it closes.
+#[derive(Clone, Copy, Debug)]
+struct KeyTarget {
+    window: isize,
+    /// The window that owns it, for a dialog; itself otherwise.
+    owner: isize,
+    pid: u32,
+    /// The dialog of `window` that was already in use when it was chosen: the
+    /// agent went past that one on purpose.
+    popup: Option<isize>,
+}
+
+/// Whether keys for a window go to the dialog of it that is in use now.
+/// Always when the window is disabled, as a modal dialog leaves it, and when
+/// the dialog opened after the window was chosen: Ctrl+F and the words to
+/// find went to the document, because the Find box is a window of its own.
+/// Not when the agent acted in the window with that dialog already open.
+fn popup_takes_keys(popup: isize, known: Option<isize>, window_enabled: bool) -> bool {
+    !window_enabled || known != Some(popup)
 }
 
 /// The foreground, lent to the agent's window by `borrow_foreground`.
@@ -317,7 +340,10 @@ impl WindowsDesktop {
                     // so the one the agent read can live on under a new
                     // handle. It is taken only when the window holds exactly
                     // one element with the role and name that were listed.
-                    Err(stale) => match alive.then(|| self.find_again(*window, fingerprint)).flatten() {
+                    // One of several listed alike is not looked for: with
+                    // the first of two "Delete" buttons gone, the only one
+                    // left is the other one.
+                    Err(stale) => match (alive && !self.listed_twice(id)).then(|| self.find_again(*window, fingerprint)).flatten() {
                         Some(found) => found,
                         None => return Err(stale),
                     },
@@ -329,6 +355,17 @@ impl WindowsDesktop {
                 })
             }
         }
+    }
+
+    /// Whether the snapshot listed another element of the same window with
+    /// this one's role and name.
+    fn listed_twice(&self, id: u32) -> bool {
+        let Some(Entry::Element { fingerprint, window, .. }) = self.registry.get(&id) else { return false };
+        let listed = self.registry.iter().filter_map(|(id, entry)| match entry {
+            Entry::Element { fingerprint, window: at, .. } if at == window => Some((*id, fingerprint)),
+            _ => None,
+        });
+        outline::has_double(id, fingerprint, listed)
     }
 
     /// The one element in `window` that is what `wanted` was listed as, for
@@ -419,6 +456,8 @@ impl WindowsDesktop {
             _ => None,
         };
         let name = listed.as_ref().map(|listed| listed.name.clone());
+        // Found again by role and name only when they single it out.
+        let listed = listed.filter(|_| !self.listed_twice(id));
         AgentCursor::shared().aim(x, y, window.0 as isize, Self::whereabouts(element.clone(), name), listed);
     }
 
@@ -964,6 +1003,16 @@ impl WindowsDesktop {
         found
     }
 
+    /// The windows `app`, resolved to `pid`, means: all of the process's, or
+    /// for a Store app asked for by name its own among those of the frame host.
+    fn app_windows(app: &str, pid: u32) -> Vec<HWND> {
+        let mut windows = Self::top_level_windows(pid);
+        if let Some(own) = crate::desktop_extra::scoped_windows(app, pid) {
+            windows.retain(|window| own.contains(&(window.0 as usize as u64)));
+        }
+        windows
+    }
+
     /// Top-level visible windows belonging to `pid`, in z-order.
     fn enum_windows_of(pid: u32) -> Vec<HWND> {
         struct Search {
@@ -1080,6 +1129,133 @@ impl WindowsDesktop {
         let mut at = POINT::default();
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }.ok()?;
         Self::root_at(f64::from(at.x), f64::from(at.y)).map(|root| root.0 as isize)
+    }
+
+    /// Send the keystrokes that follow to `window`.
+    fn aim_keys(&mut self, window: HWND) {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        let owner = unsafe { GetAncestor(window, GA_ROOTOWNER) };
+        self.input_window = Some(KeyTarget {
+            window: window.0 as isize,
+            owner: if owner.0.is_null() { window.0 as isize } else { owner.0 as isize },
+            pid,
+            popup: Self::popup_in_use(window).map(|popup| popup.0 as isize),
+        });
+    }
+
+    /// `aim_keys` at the window under a point; at none when there is none.
+    fn aim_keys_at(&mut self, x: f64, y: f64) {
+        self.input_window = None;
+        if let Some(root) = Self::root_at(x, y) {
+            self.aim_keys(root);
+        }
+    }
+
+    /// The dialog `window` owns that was last in use, when it can take keys.
+    fn popup_in_use(window: HWND) -> Option<HWND> {
+        let popup = unsafe { GetLastActivePopup(window) };
+        let usable = !popup.0.is_null()
+            && popup != window
+            && unsafe { IsWindowVisible(popup) }.as_bool()
+            && unsafe { IsWindowEnabled(popup) }.as_bool()
+            && !Self::is_cloaked(popup);
+        usable.then_some(popup)
+    }
+
+    /// Where keystrokes without an element_id go now: the window the agent
+    /// last acted in, the dialog it has opened since, or, once that window
+    /// has closed, the one it belonged to. None when nothing was targeted
+    /// yet: the keys go wherever focus is. Never to whatever is in front
+    /// because the target went away: that is the window the user is in.
+    fn key_window(&mut self) -> Result<Option<HWND>> {
+        let Some(target) = self.input_window else { return Ok(None) };
+        let open = |raw: isize| {
+            let window = HWND(raw as *mut _);
+            (unsafe { IsWindow(Some(window)) }.as_bool() && unsafe { IsWindowVisible(window) }.as_bool()).then_some(window)
+        };
+        if let Some(window) = open(target.window) {
+            let enabled = unsafe { IsWindowEnabled(window) }.as_bool();
+            let popup = Self::popup_in_use(window)
+                .filter(|popup| popup_takes_keys(popup.0 as isize, target.popup, enabled));
+            return Ok(Some(popup.unwrap_or(window)));
+        }
+        let mut heir = open(target.owner);
+        if heir.is_none() {
+            // The app's other windows, unless they are other apps' in fact.
+            heir = Self::top_level_windows(target.pid)
+                .into_iter()
+                .find(|window| Self::class_name(*window) != "ApplicationFrameWindow");
+        }
+        self.input_window = None;
+        let Some(heir) = heir else {
+            return Err(DesktopError::new(
+                "the window the keys were going to has closed, so nothing was sent: they would have landed in the \
+                 window the user is working in — pass app, or click where they should go",
+            ));
+        };
+        self.aim_keys(heir);
+        Ok(Some(Self::popup_in_use(heir).unwrap_or(heir)))
+    }
+
+    /// Set a value the way the user's window stays in front. UI Automation
+    /// gives an element the focus before it sets its value, and that brings
+    /// the element's window forward; the foreground is handed straight back.
+    /// A user who keeps the agent in the background does not see even that:
+    /// the focus is then left alone.
+    fn without_taking_foreground<T>(&mut self, window: HWND, act: impl FnOnce() -> T) -> T {
+        let previous = unsafe { GetForegroundWindow() };
+        if identity::remote_control() || previous.0.is_null() || previous == window {
+            return act();
+        }
+        let may_flash = crate::policy::current().foreground_rule() == crate::policy::Rule::Allow;
+        if !may_flash {
+            self.focus_before_patterns(false);
+        }
+        let done = act();
+        if !may_flash {
+            self.focus_before_patterns(true);
+        }
+        let now = unsafe { GetForegroundWindow() };
+        let took_it = now != previous && {
+            let owner = |hwnd: HWND| {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                pid
+            };
+            now == window || owner(now) == owner(window)
+        };
+        if took_it {
+            let held = super::user_keys::hold();
+            self.return_loan(Lent { previous, _held: held }, 0);
+        }
+        done
+    }
+
+    /// Whether UI Automation focuses an element before a pattern call on it
+    /// (its default).
+    fn focus_before_patterns(&self, focus: bool) {
+        use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomation2};
+        use windows::core::Interface;
+        let client: &IUIAutomation = self.automation.as_ref();
+        if let Ok(client) = client.cast::<IUIAutomation2>() {
+            let _ = unsafe { client.SetAutoSetFocus(focus) };
+        }
+    }
+
+    /// Whether the focused control is a password field the agent must not
+    /// type into. Asked of UI Automation, and of the control itself when it
+    /// is a classic edit, which knows even where the tree does not say.
+    fn refuses_focused_field(field: Option<&UIElement>) -> bool {
+        const ES_PASSWORD: u32 = 0x0020;
+        if field.is_some_and(Self::refuses_secure_input) {
+            return true;
+        }
+        !super::secure_field_input_allowed()
+            && focused_window().is_some_and(|focus| {
+                is_edit_class(&Self::class_name(focus))
+                    && unsafe { GetWindowLongW(focus, GWL_STYLE) } as u32 & ES_PASSWORD != 0
+            })
     }
 
     /// Put `window` in front for a keystroke. Returns the loan when the
@@ -3109,7 +3285,7 @@ impl WindowsDesktop {
                 ),
             }));
         }
-        self.input_window = Some(window.0 as isize);
+        self.aim_keys(window);
         // Name what is in front now, so focus-sensitive work (a global hotkey
         // reading the foreground window) can be checked before it runs (#33).
         let front = describe_window(unsafe { GetForegroundWindow() });
@@ -3210,7 +3386,7 @@ impl Desktop for WindowsDesktop {
         let pid = apps::resolve_pid(app)?;
         // Hooked from here on, so return_state can tell background events apart.
         crate::settle::observe(pid);
-        let all = Self::top_level_windows(pid);
+        let all = Self::app_windows(app, pid);
         if all.is_empty() {
             return Err(DesktopError::new(format!(
                 "{app} (pid {pid}) has no visible window"
@@ -3406,7 +3582,7 @@ impl Desktop for WindowsDesktop {
             Err(error) => return Some(Err(error)),
         };
         crate::settle::observe(pid);
-        let all = Self::top_level_windows(pid);
+        let all = Self::app_windows(app, pid);
         if all.is_empty() {
             return Some(Err(DesktopError::new(format!("{app} (pid {pid}) has no visible window"))));
         }
@@ -3425,7 +3601,7 @@ impl Desktop for WindowsDesktop {
 
     fn activate_app(&mut self, app: &str) -> Result<String> {
         let pid = apps::resolve_pid(app)?;
-        let windows = Self::top_level_windows(pid);
+        let windows = Self::app_windows(app, pid);
         let window = *windows.first().ok_or_else(|| {
             DesktopError::new(format!("{app} (pid {pid}) has no window to activate"))
         })?;
@@ -3442,7 +3618,7 @@ impl Desktop for WindowsDesktop {
 
     fn target_app(&mut self, app: &str) -> Result<()> {
         let pid = apps::resolve_pid(app)?;
-        let window = *Self::top_level_windows(pid).first().ok_or_else(|| {
+        let window = *Self::app_windows(app, pid).first().ok_or_else(|| {
             DesktopError::new(format!("{app} (pid {pid}) has no window to send keys to"))
         })?;
         if unsafe { IsIconic(window) }.as_bool() {
@@ -3450,7 +3626,8 @@ impl Desktop for WindowsDesktop {
             // activate_app would.
             self.bring_window_forward(app, pid, window, None)?;
         }
-        self.input_window = Some(window.0 as isize);
+        // The app's window in use may be a dialog of that one.
+        self.aim_keys(Self::popup_in_use(window).unwrap_or(window));
         Ok(())
     }
 
@@ -3463,7 +3640,10 @@ impl Desktop for WindowsDesktop {
             && {
                 unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
                 owner == pid
-            };
+            }
+            // A Store app's name does not reach the other apps' windows that
+            // the same process frames.
+            && crate::desktop_extra::scoped_windows(app, pid).is_none_or(|own| own.contains(&id));
         if !open {
             return Err(DesktopError::new(format!(
                 "window_id {id} is not an open window of {app} (pid {pid}) — call get_app_state on {app} to see \
@@ -3477,13 +3657,13 @@ impl Desktop for WindowsDesktop {
         let (x, y) = match target {
             Point::Screen(x, y) => {
                 check_display_point(x, y)?;
-                self.input_window = Self::root_at(x, y).map(|root| root.0 as isize);
+                self.aim_keys_at(x, y);
                 (x, y)
             }
             Point::Element(id) => {
                 let resolved = self.resolve(id)?;
-                self.input_window = Some(match &resolved {
-                    Target::Element { window, .. } | Target::Ocr { window, .. } => window.0 as isize,
+                self.aim_keys(match &resolved {
+                    Target::Element { window, .. } | Target::Ocr { window, .. } => *window,
                 });
                 // An element press goes through the control's own Invoke
                 // handler, which is far more reliable than a synthetic click
@@ -3533,7 +3713,7 @@ impl Desktop for WindowsDesktop {
         let (x, y) = self.point_coordinates(target)?;
         // Keys that follow (arrows and Return through the menu) belong to the
         // window that owns it.
-        self.input_window = Self::root_at(x, y).map(|root| root.0 as isize);
+        self.aim_keys_at(x, y);
         AgentCursor::shared().press(x, y);
         if !identity::remote_control() && Self::background_click(x, y, true) {
             return Ok(format!("right-clicked at ({x:.0}, {y:.0}) in background"));
@@ -3654,6 +3834,7 @@ impl Desktop for WindowsDesktop {
     fn drag(&mut self, from: Point, to: Point) -> Result<String> {
         let (from_x, from_y) = self.point_coordinates(from)?;
         let (to_x, to_y) = self.point_coordinates(to)?;
+        self.aim_keys_at(to_x, to_y);
         AgentCursor::shared().show(from_x, from_y);
         if !identity::remote_control() && Self::background_drag((from_x, from_y), (to_x, to_y)) {
             AgentCursor::shared().press(to_x, to_y);
@@ -3677,7 +3858,7 @@ impl Desktop for WindowsDesktop {
 
     fn click_with(&mut self, target: Point, click_count: u32, button: Button, mods: Mods) -> Result<String> {
         let (x, y) = self.point_coordinates(target)?;
-        self.input_window = Self::root_at(x, y).map(|root| root.0 as isize);
+        self.aim_keys_at(x, y);
         AgentCursor::shared().press(x, y);
         let what = match target {
             Point::Element(id) => format!("e{id}"),
@@ -3717,6 +3898,7 @@ impl Desktop for WindowsDesktop {
         }
         let (from_x, from_y) = self.point_coordinates(from)?;
         let (to_x, to_y) = self.point_coordinates(to)?;
+        self.aim_keys_at(to_x, to_y);
         let extras = describe_extras(Button::Left, mods);
         AgentCursor::shared().show(from_x, from_y);
         if !identity::remote_control()
@@ -3770,6 +3952,7 @@ impl Desktop for WindowsDesktop {
         let Target::Element { element, window, .. } = self.resolve(id)? else {
             return Err(outline::ocr_id_error(id));
         };
+        self.aim_keys(window);
         let role = element.get_control_type().map(|control| format!("{control:?}")).unwrap_or_default();
         let name = element.get_name().unwrap_or_default();
         // A WPF or WinUI expander lists its header as a toggle button; the
@@ -3871,14 +4054,18 @@ impl Desktop for WindowsDesktop {
         let bars = self.control_condition(ControlType::MenuBar)?;
         // A classic window has two menu bars: its title bar's system menu and
         // the app's own. Only the app's counts.
-        let bar = Self::top_level_windows(pid).into_iter().find_map(|window| {
+        let bar = Self::app_windows(app, pid).into_iter().find_map(|window| {
             let root = self.automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
             root.find_all(TreeScope::Descendants, &bars)
                 .ok()?
                 .into_iter()
                 .find(|bar| !bar.get_name().unwrap_or_default().to_lowercase().contains("system"))
+                .map(|bar| (window, bar))
         });
-        let mut container = bar.ok_or_else(|| {
+        if let Some((window, _)) = &bar {
+            self.aim_keys(*window);
+        }
+        let mut container = bar.map(|(_, bar)| bar).ok_or_else(|| {
             DesktopError::new(format!(
                 "{app} exposes no menu bar to UI Automation — use press_key with the item's keyboard shortcut, or click it"
             ))
@@ -3959,7 +4146,11 @@ impl Desktop for WindowsDesktop {
                 let _ = target.set_focus();
                 named = Some(target);
             }
+            let focused = named.is_none();
             let field = named.or_else(|| self.typing_field());
+            if focused && Self::refuses_focused_field(field.as_ref()) {
+                return Ok(super::secure_field_refusal());
+            }
             let before = field.as_ref().and_then(read_field);
             settle_focused();
             send_paced(text, field.as_ref(), before.as_deref())?;
@@ -3973,7 +4164,7 @@ impl Desktop for WindowsDesktop {
         // the foreground straight back.
         super::user_keys::wait_for_pause();
         let previous = unsafe { GetForegroundWindow() };
-        let mut window = self.input_window.map(|raw| HWND(raw as *mut _));
+        let mut window = if element.is_none() { self.key_window()? } else { None };
         // The element the agent named is the field to check, not whatever
         // ends up focused: keys that land in another window must not read as
         // having reached it.
@@ -3985,7 +4176,7 @@ impl Desktop for WindowsDesktop {
                     let (x, y) = self.target_point(id, &ocr)?;
                     self.click(Point::Screen(x, y), 1)?;
                     std::thread::sleep(std::time::Duration::from_millis(60));
-                    window = self.input_window.map(|raw| HWND(raw as *mut _));
+                    window = self.key_window()?;
                 }
                 Target::Element { element: target, window: owner, minimized } => {
                     // Focusing a control in a window behind the user's can
@@ -4005,7 +4196,7 @@ impl Desktop for WindowsDesktop {
                     target
                         .set_focus()
                         .map_err(|error| DesktopError::new(format!("could not focus e{id}: {error}")))?;
-                    self.input_window = Some(owner.0 as isize);
+                    self.aim_keys(owner);
                     window = Some(owner);
                     named = Some(target);
                 }
@@ -4015,7 +4206,16 @@ impl Desktop for WindowsDesktop {
         let receiving = unsafe { GetForegroundWindow() };
         // Where the keys will land, read before and after: the system taking
         // the keystrokes is not the app having handled them (#47).
+        let focused = named.is_none();
         let field = named.or_else(|| self.typing_field());
+        // The usual way to fill a form is to click a field, then type: a
+        // password field reached that way is refused as one named by its id.
+        if focused && Self::refuses_focused_field(field.as_ref()) {
+            if let Some(lent) = lent {
+                self.return_loan(lent, 0);
+            }
+            return Ok(super::secure_field_refusal());
+        }
         let before = field.as_ref().and_then(read_field);
         if lent.is_none() {
             // No window was brought forward, so nothing waited for the focus
@@ -4090,8 +4290,9 @@ impl Desktop for WindowsDesktop {
             unsafe { GetForegroundWindow() }
         } else {
             super::user_keys::wait_for_pause();
+            let window = self.key_window()?;
             let previous = unsafe { GetForegroundWindow() };
-            let lent = self.borrow_foreground(self.input_window.map(|raw| HWND(raw as *mut _)), previous)?;
+            let lent = self.borrow_foreground(window, previous)?;
             let receiving = unsafe { GetForegroundWindow() };
             let mark = super::user_keys::agent_keys_mark();
             let (sent, events) = press_all(between);
@@ -4185,7 +4386,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn set_value(&mut self, element: u32, value: &str) -> Result<String> {
-        let Target::Element { element: target, .. } = self.resolve(element)? else {
+        let Target::Element { element: target, window, .. } = self.resolve(element)? else {
             return Err(outline::ocr_id_error(element));
         };
         if Self::refuses_secure_input(&target) {
@@ -4197,8 +4398,9 @@ impl Desktop for WindowsDesktop {
                 "e{element} does not accept a value directly — click it and use type_text"
             ))
         })?;
-        pattern
-            .set_value(value)
+        // Return, or whatever keys follow, belongs to the field just set.
+        self.aim_keys(window);
+        self.without_taking_foreground(window, || pattern.set_value(value))
             .map_err(|error| DesktopError::new(format!("could not set e{element}: {error}")))?;
         // The pattern accepting the value is not the app keeping it: read it
         // back, a few times, since some controls apply it a moment later.
@@ -4227,7 +4429,7 @@ impl Desktop for WindowsDesktop {
             DesktopError::new(format!("e{element} does not expose selectable text"))
         })?;
         // type_text that replaces the selection has to reach this window.
-        self.input_window = Some(window.0 as isize);
+        self.aim_keys(window);
         let document = pattern
             .get_document_range()
             .map_err(|error| DesktopError::new(format!("could not read e{element}: {error}")))?;
@@ -4321,8 +4523,20 @@ pub(crate) mod raw {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyPlan, Stroke, is_app_control, key_plan, on_display, point_in_rect, scale_point, text_inputs, text_runs, truncate};
+    use super::{
+        KeyPlan, Stroke, is_app_control, key_plan, on_display, point_in_rect, popup_takes_keys, scale_point, text_inputs,
+        text_runs, truncate,
+    };
     use windows::Win32::Foundation::{POINT, RECT};
+
+    // Ctrl+F opened a Find window, and the words to find went to the document.
+    #[test]
+    fn keys_follow_a_dialog_opened_since_the_window_was_chosen() {
+        assert!(popup_takes_keys(9, None, true), "opened since");
+        assert!(popup_takes_keys(9, Some(4), true), "another one was open before");
+        assert!(!popup_takes_keys(9, Some(9), true), "the agent acted in the window with it open");
+        assert!(popup_takes_keys(9, Some(9), false), "a modal dialog: the window itself takes no keys");
+    }
 
     // #32: the Docs input parked far above its window is not a click target.
     #[test]

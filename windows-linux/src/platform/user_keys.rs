@@ -37,6 +37,8 @@ const USER_PAUSE_LIMIT: Duration = Duration::from_secs(10);
 /// VK_PACKET: a key carrying a Unicode character in its scan code.
 const VK_PACKET: u32 = 0xE7;
 
+const VK_ESCAPE_CODE: u32 = 0x1B;
+
 static HOOKED: OnceLock<bool> = OnceLock::new();
 /// Tick of the user's last key event, 0 until the hook has seen one.
 static LAST_USER_KEY: AtomicU32 = AtomicU32::new(0);
@@ -80,6 +82,12 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
             let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if held.0 {
                 held.1.push(key);
+                drop(held);
+                // A key kept back never reaches the keyboard state, where the
+                // person's Escape twice is read from.
+                if key.vkCode == VK_ESCAPE_CODE {
+                    crate::user_stop::held_escape(key.flags.0 & LLKHF_UP.0 == 0);
+                }
                 return LRESULT(1);
             }
         }
@@ -156,6 +164,9 @@ impl Drop for Hold {
         // key at a time: replaying them under the lock or in one batch put
         // some out of order in the user's window.
         for key in &keys {
+            if key.vkCode == VK_ESCAPE_CODE {
+                crate::user_stop::replayed_escape();
+            }
             unsafe { SendInput(&[replay(key)], std::mem::size_of::<INPUT>() as i32) };
         }
     }

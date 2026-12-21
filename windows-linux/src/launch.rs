@@ -181,6 +181,24 @@ pub fn built_in_names(query: &str) -> &'static [&'static str] {
     BUILT_IN.iter().find(|(_, names)| names.contains(&wanted.as_str())).map_or(&[], |(_, names)| names)
 }
 
+/// Every name (lower case) of the app with this AppID: what Windows' own apps
+/// are called in each language, and what the Start menu lists it under when
+/// that list was already read.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn names_of_id(id: &str) -> Vec<String> {
+    let id = id.trim().to_lowercase();
+    let mut names: Vec<String> = BUILT_IN
+        .iter()
+        .filter(|(prefix, _)| id.starts_with(prefix))
+        .flat_map(|(_, names)| names.iter().map(|name| name.to_string()))
+        .collect();
+    names.extend(
+        remembered().unwrap_or_default().iter().filter(|app| app.id.to_lowercase() == id).map(|app| app.name.to_lowercase()),
+    );
+    names.push(id);
+    names
+}
+
 /// What the Start menu calls the built-in app `query` is another language's
 /// name for, from the remembered list (no new read of the Start menu): the
 /// name its running copy goes by, for get_app_state, screenshot and quit_app.

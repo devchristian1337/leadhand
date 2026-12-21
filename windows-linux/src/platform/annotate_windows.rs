@@ -77,16 +77,69 @@ static LOOK_FROM: AtomicUsize = AtomicUsize::new(0);
 
 /// What the watcher knows about one annotation.
 struct Tracked {
+    /// Which annotate call added it.
+    batch: u64,
+    target: Option<Watched>,
+    /// An arrow's head, which can go away, scroll or be covered on its own.
+    head: Option<Watched>,
+}
+
+/// One place an annotation was drawn at, and what it takes to see it change.
+struct Watched {
     window: isize,
     /// Where the window was when the annotation was drawn.
     window_rect: (i32, i32, i32, i32),
-    batch: u64,
     /// The middle of the target, where another app's window may cover it.
     anchor: (f64, f64),
     /// Reads where the target element is now.
     follow: Option<Follow>,
     /// Where the element was when the annotation was drawn.
     drawn_at: (f64, f64, f64, f64),
+}
+
+impl Watched {
+    /// None for a place in no window: there is nothing to watch.
+    fn new(window: Option<isize>, rect: Rect, follow: Option<Follow>) -> Option<Self> {
+        let window = window?;
+        let mut frame = RECT::default();
+        let _ = unsafe { GetWindowRect(HWND(window as *mut _), &mut frame) };
+        Some(Self {
+            window,
+            window_rect: (frame.left, frame.top, frame.right, frame.bottom),
+            anchor: rect.center(),
+            follow,
+            drawn_at: (rect.left, rect.top, rect.right, rect.bottom),
+        })
+    }
+
+    /// Whether its window is still open and where it was.
+    fn window_stayed(&self) -> bool {
+        let window = HWND(self.window as *mut _);
+        let mut rect = RECT::default();
+        let there = unsafe {
+            IsWindow(Some(window)).as_bool()
+                && IsWindowVisible(window).as_bool()
+                && !IsIconic(window).as_bool()
+                && GetWindowRect(window, &mut rect).is_ok()
+        };
+        there && (rect.left, rect.top, rect.right, rect.bottom) == self.window_rect
+    }
+
+    /// Whether the element is no longer where it was drawn. Asks the app.
+    fn element_moved(&mut self) -> bool {
+        let Some(follow) = self.follow.as_mut() else { return false };
+        let was = self.drawn_at;
+        follow().is_none_or(|at| {
+            (at.0 - was.0).abs() > DRIFT
+                || (at.1 - was.1).abs() > DRIFT
+                || (at.2 - was.2).abs() > DRIFT
+                || (at.3 - was.3).abs() > DRIFT
+        })
+    }
+
+    fn covered(&self) -> bool {
+        is_covered(HWND(self.window as *mut _), self.anchor)
+    }
 }
 
 fn scene() -> MutexGuard<'static, Scene> {
@@ -115,16 +168,23 @@ pub fn run(request: &Request, desktop: &mut dyn Desktop) -> Result<String> {
     let mut follows = Vec::with_capacity(request.specs.len());
     for spec in &request.specs {
         let (place, follow) = locate(desktop, &spec.anchor)?;
-        let head = match &spec.head {
-            Some(anchor) => Some(locate(desktop, anchor)?.0),
-            None => None,
+        let (head, head_follow) = match &spec.head {
+            Some(anchor) => {
+                let (head, follow) = locate(desktop, anchor)?;
+                // An arrow to a place far off every display made the overlay
+                // too large to draw, and everything up vanished with it.
+                let (x, y) = head.rect.center();
+                if display_at(x, y).is_none() {
+                    return Err(off_display(&head.name));
+                }
+                (Some(head), follow)
+            }
+            None => (None, None),
         };
         let (x, y) = place.rect.center();
-        let (scale, area) = display_at(x, y).ok_or_else(|| {
-            DesktopError::new(format!("{} is not on any display, so nothing was drawn", place.name))
-        })?;
+        let (scale, area) = display_at(x, y).ok_or_else(|| off_display(&place.name))?;
         resolved.push(Resolved { spec: spec.clone(), place, head, scale, area });
-        follows.push(follow);
+        follows.push((follow, head_follow));
     }
     // The app's other controls, as the last read listed them: captions and
     // outlines keep off them, and a rectangle drawn by eye is fitted to
@@ -149,39 +209,40 @@ pub fn run(request: &Request, desktop: &mut dyn Desktop) -> Result<String> {
     // are not laid out around it.
     look();
     let now = Instant::now();
+    let head_windows: Vec<Option<isize>> =
+        resolved.iter().map(|one| one.head.as_ref().and_then(|head| head.window)).collect();
     let (summary, added) = {
         let mut scene = scene();
         scene.instant = reduce_motion();
         let summary = scene.apply(request, resolved, &GdiText, &content, now)?;
         // `apply` may drop replaced annotations before it adds: the new ones are the last.
         let count = summary.drawn.len();
-        let added: Vec<(String, Option<isize>, u64, Rect)> = scene.items[scene.items.len() - count..]
+        let added: Vec<Added> = scene.items[scene.items.len() - count..]
             .iter()
-            .map(|item| (item.id.clone(), item.window, item.batch, item.target))
+            .map(|item| Added {
+                id: item.id.clone(),
+                batch: item.batch,
+                window: item.window,
+                target: item.target,
+                head: item.head.map(|(rect, _)| rect),
+            })
             .collect();
         (summary, added)
     };
-    let new_ids: Vec<String> = added.iter().map(|(id, ..)| id.clone()).collect();
+    let new_ids: Vec<String> = added.iter().map(|new| new.id.clone()).collect();
     {
         let mut tracked = tracked();
-        for ((id, window, batch, target), follow) in added.into_iter().zip(follows) {
-            let Some(window) = window else {
-                tracked.remove(&id);
-                continue;
+        for ((new, head_window), (follow, head_follow)) in added.into_iter().zip(head_windows).zip(follows) {
+            let entry = Tracked {
+                batch: new.batch,
+                target: Watched::new(new.window, new.target, follow),
+                head: new.head.and_then(|head| Watched::new(head_window, head, head_follow)),
             };
-            let mut rect = RECT::default();
-            let _ = unsafe { GetWindowRect(HWND(window as *mut _), &mut rect) };
-            tracked.insert(
-                id,
-                Tracked {
-                    window,
-                    window_rect: (rect.left, rect.top, rect.right, rect.bottom),
-                    batch,
-                    anchor: target.center(),
-                    follow,
-                    drawn_at: (target.left, target.top, target.right, target.bottom),
-                },
-            );
+            if entry.target.is_none() && entry.head.is_none() {
+                tracked.remove(&new.id);
+            } else {
+                tracked.insert(new.id, entry);
+            }
         }
     }
     // Whether another app's window is in front of what was just marked: the
@@ -202,6 +263,19 @@ pub fn run(request: &Request, desktop: &mut dyn Desktop) -> Result<String> {
         ));
     }
     Ok(text)
+}
+
+/// What the watcher needs of an annotation just added.
+struct Added {
+    id: String,
+    batch: u64,
+    window: Option<isize>,
+    target: Rect,
+    head: Option<Rect>,
+}
+
+fn off_display(name: &str) -> DesktopError {
+    DesktopError::new(format!("{name} is not on any display, so nothing was drawn"))
 }
 
 /// Take every annotation down: the person stopped the agent, or the server
@@ -744,6 +818,9 @@ fn look() {
         (scene.live().map(|item| item.id.clone()).collect(), expired)
     };
     let mut stale: Vec<(isize, u64)> = Vec::new();
+    // Arrows whose head went stale: they go with it, whatever window they
+    // start in.
+    let mut pointless: Vec<String> = Vec::new();
     let mut covered: HashMap<String, bool> = HashMap::new();
     {
         let mut tracked = tracked();
@@ -752,41 +829,32 @@ fn look() {
         let from = LOOK_FROM.load(Ordering::Relaxed);
         let mut seen_followers = 0usize;
         for (id, entry) in tracked.iter_mut() {
-            let window = HWND(entry.window as *mut _);
-            let mut rect = RECT::default();
-            let there = unsafe {
-                IsWindow(Some(window)).as_bool()
-                    && IsWindowVisible(window).as_bool()
-                    && !IsIconic(window).as_bool()
-                    && GetWindowRect(window, &mut rect).is_ok()
-            };
-            if !there || (rect.left, rect.top, rect.right, rect.bottom) != entry.window_rect {
+            let batch = entry.batch;
+            let mut gone = false;
+            for (place, is_head) in [(entry.target.as_mut(), false), (entry.head.as_mut(), true)] {
+                let Some(place) = place else { continue };
                 // Each annotation remembers where its own window was, so a
                 // later call's annotations on the moved window stay.
-                stale.push((entry.window, entry.batch));
-                continue;
-            }
-            if let Some(follow) = entry.follow.as_mut() {
-                seen_followers += 1;
-                if seen_followers > from && followed < FOLLOWED_PER_LOOK {
-                    followed += 1;
-                    let moved = match follow() {
-                        None => true,
-                        Some(at) => {
-                            let was = entry.drawn_at;
-                            (at.0 - was.0).abs() > DRIFT
-                                || (at.1 - was.1).abs() > DRIFT
-                                || (at.2 - was.2).abs() > DRIFT
-                                || (at.3 - was.3).abs() > DRIFT
-                        }
-                    };
-                    if moved {
-                        stale.push((entry.window, entry.batch));
-                        continue;
+                let mut moved = !place.window_stayed();
+                if !moved && place.follow.is_some() {
+                    seen_followers += 1;
+                    if seen_followers > from && followed < FOLLOWED_PER_LOOK {
+                        followed += 1;
+                        moved = place.element_moved();
+                    }
+                }
+                if moved {
+                    gone = true;
+                    stale.push((place.window, batch));
+                    if is_head {
+                        pointless.push(id.clone());
                     }
                 }
             }
-            covered.insert(id.clone(), is_covered(window, entry.anchor));
+            if !gone {
+                let hidden = [&entry.target, &entry.head].into_iter().flatten().any(Watched::covered);
+                covered.insert(id.clone(), hidden);
+            }
         }
         // Next look goes on from where this one stopped, or starts over.
         LOOK_FROM.store(if from + followed >= seen_followers { 0 } else { from + followed }, Ordering::Relaxed);
@@ -797,6 +865,7 @@ fn look() {
         for (window, batch) in stale {
             changed |= scene.remove_window(window, batch, now) > 0;
         }
+        changed |= scene.remove_ids(&pointless, now) > 0;
         for item in scene.items.iter_mut() {
             if let Some(now_covered) = covered.get(&item.id)
                 && item.covered != *now_covered

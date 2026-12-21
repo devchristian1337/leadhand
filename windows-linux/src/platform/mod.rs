@@ -258,6 +258,17 @@ pub fn secure_field_handback(id: u32) -> String {
     )
 }
 
+/// The same for a password field that has the focus, when `type_text` named no
+/// element: nothing is typed there either.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn secure_field_refusal() -> String {
+    "handed control to the user: the focused field is a password field, so nothing was typed. The credential is \
+     deliberately not routed through the model. Tell the user the field has the focus in its window, wait for them to \
+     say they are done, then continue — do not retry this call. (COMPUTER_USE_ALLOW_SECURE_FIELD_INPUT=1 lets the \
+     agent type throwaway credentials.)"
+        .to_string()
+}
+
 /// How `get_app_state` reads an app, from the tool's arguments.
 #[derive(Clone, Copy, Debug)]
 pub struct StateOptions {
@@ -501,7 +512,7 @@ mod tests {
 
     #[test]
     fn password_fields_are_refused_unless_the_user_opts_in() {
-        use super::{secure_field_flag_allows, secure_field_handback};
+        use super::{secure_field_flag_allows, secure_field_handback, secure_field_refusal};
         assert!(!secure_field_flag_allows(None));
         assert!(!secure_field_flag_allows(Some("0")));
         assert!(!secure_field_flag_allows(Some("")));
@@ -510,6 +521,9 @@ mod tests {
         assert!(message.contains("e7 is a password field"), "{message}");
         assert!(message.contains("do not retry"), "{message}");
         assert!(message.contains("COMPUTER_USE_ALLOW_SECURE_FIELD_INPUT=1"), "{message}");
+        // Without an element_id there is no id to name, and nothing typed.
+        let focused = secure_field_refusal();
+        assert!(focused.contains("nothing was typed") && focused.contains("do not retry"), "{focused}");
     }
 
     #[test]

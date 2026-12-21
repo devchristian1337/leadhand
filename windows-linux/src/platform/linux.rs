@@ -42,6 +42,12 @@ const BUTTON_SCROLL_RIGHT: u8 = 7;
 /// How long a pointer rests on its target before a button press.
 const POINTER_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// How much of the front app is searched for a focused password field before
+/// text is typed without an element: enough for ordinary windows, without
+/// holding up every type_text in an app with a huge tree.
+const FOCUS_SEARCH_ELEMENTS: usize = 1500;
+const FOCUS_SEARCH_TIME: std::time::Duration = std::time::Duration::from_millis(700);
+
 /// Where an element lives on the AT-SPI bus. Proxies borrow their connection,
 /// so the registry stores addresses and rebuilds a proxy on demand.
 #[derive(Clone, Debug)]
@@ -250,11 +256,29 @@ impl LinuxDesktop {
             Ok(offset) => offset,
             Err(_) => self.character_count(element)?,
         };
-        match block_on(editable.insert_text(caret, text, text.chars().count() as i32)) {
+        // The length only depends on the toolkit once a character takes more
+        // than one byte, so plain ASCII skips asking which one it is.
+        let toolkit = if text.is_ascii() { None } else { self.toolkit_name(element) };
+        match block_on(editable.insert_text(caret, text, insert_length(text, toolkit.as_deref()))) {
             Ok(true) => Ok(()),
             Ok(false) => Err(DesktopError::new("the element refused the text")),
             Err(error) => Err(DesktopError::new(format!("write failed: {error}"))),
         }
+    }
+
+    /// The toolkit an element's app is built with, as it names itself on the
+    /// bus ("gtk", "Qt", "Gecko"). None when the app does not say.
+    fn toolkit_name(&self, element: &ElementRef) -> Option<String> {
+        let application = block_on(
+            atspi::proxy::application::ApplicationProxy::builder(self.bus().ok()?.connection())
+                .destination(element.bus.clone())
+                .and_then(|builder| builder.path("/org/a11y/atspi/accessible/root"))
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .ok()?;
+        block_on(application.toolkit_name()).ok()
     }
 
     fn text_proxy<'a>(
@@ -292,6 +316,77 @@ impl LinuxDesktop {
                 self.proxy(element).ok().and_then(|proxy| block_on(proxy.get_role()).ok()),
                 Some(Role::PasswordText)
             )
+    }
+
+    /// Whether the keyboard focus is in a password field the agent must not
+    /// type into. Text typed without an element goes wherever the focus is, so
+    /// the field has to be found first: AT-SPI has no "focused element" call,
+    /// so this looks through the front app's windows, the active one first.
+    ///
+    /// Only what AT-SPI says counts. An app that publishes no tree, or one too
+    /// large to search in the time allowed, is typed into as before.
+    fn password_field_has_focus(&self) -> bool {
+        if super::secure_field_input_allowed() {
+            return false;
+        }
+        let registry = ElementRef {
+            bus: "org.a11y.atspi.Registry".to_string(),
+            path: "/org/a11y/atspi/accessible/root".to_string(),
+        };
+        let mut applications = self.children_of(&registry);
+        // Reading one app is quicker than reading them all, but a minimal
+        // window manager may not say which is in front: then all are searched,
+        // as only one element on the desktop has the focus.
+        let front = apps::list_apps()
+            .ok()
+            .and_then(|apps| apps.into_iter().find(|app| app.frontmost))
+            .map_or(0, |app| app.pid);
+        if front != 0 {
+            let in_front: Vec<ElementRef> =
+                applications.iter().filter(|app| self.pid_for_bus(&app.bus) == front).cloned().collect();
+            if !in_front.is_empty() {
+                applications = in_front;
+            }
+        }
+        let mut windows: Vec<(bool, ElementRef)> = Vec::new();
+        for application in &applications {
+            for window in self.children_of(application) {
+                let active = self
+                    .proxy(&window)
+                    .ok()
+                    .and_then(|proxy| block_on(proxy.get_state()).ok())
+                    .is_some_and(|state| state.contains(State::Active));
+                windows.push((active, window));
+            }
+        }
+        windows.sort_by_key(|(active, _)| !*active);
+
+        let deadline = std::time::Instant::now() + FOCUS_SEARCH_TIME;
+        let roots = windows.into_iter().map(|(_, window)| window).collect();
+        focus_in_password(roots, FOCUS_SEARCH_ELEMENTS, |element: &ElementRef| {
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            let proxy = self.proxy(element).ok()?;
+            // One round trip per element, as in `walk`.
+            let ((role, state), children) =
+                block_on(zip(zip(proxy.get_role(), proxy.get_state()), proxy.get_children()));
+            let state = state.ok()?;
+            // The focus is never in something that does not show, such as the
+            // other tabs of a notebook.
+            let children = if state.contains(State::Showing) { children.unwrap_or_default() } else { Vec::new() };
+            Some(FocusNode {
+                password: matches!(role, Ok(Role::PasswordText)),
+                focused: state.contains(State::Focused),
+                children: children
+                    .into_iter()
+                    .map(|child| ElementRef {
+                        bus: child.name().map(|name| name.to_string()).unwrap_or_default(),
+                        path: child.path().to_string(),
+                    })
+                    .collect(),
+            })
+        })
     }
 
     /// Ask the toolkit to focus an element, which also raises its window on most
@@ -1209,15 +1304,67 @@ fn largest_window_id_for_pid(pid: u32) -> Result<u32> {
     })
 }
 
+/// The length AT-SPI's InsertText wants for `text`, in the toolkit's own units.
+///
+/// The interface counts bytes, and ATK (GTK, LibreOffice) and GTK 4 cut the
+/// text off there: a count of characters loses the end of "perché". Qt instead
+/// resizes its UTF-16 string to the length, so a count of bytes would pad the
+/// text with junk. Every other toolkit follows the interface or ignores the
+/// length, so an app that does not name its toolkit gets bytes.
+fn insert_length(text: &str, toolkit: Option<&str>) -> i32 {
+    let qt = toolkit.is_some_and(|name| name.trim().eq_ignore_ascii_case("qt"));
+    let length = if qt { text.encode_utf16().count() } else { text.len() };
+    i32::try_from(length).unwrap_or(i32::MAX)
+}
+
+/// One element, as the search for the keyboard focus sees it.
+struct FocusNode<T> {
+    password: bool,
+    focused: bool,
+    children: Vec<T>,
+}
+
+/// Whether the focused element under `roots` is a password field, reading at
+/// most `limit` elements. Containers can report the focus along with the
+/// element inside them that has it (a web page and its input), so only a
+/// focused element without children ends the search early.
+fn focus_in_password<T>(roots: Vec<T>, limit: usize, mut read: impl FnMut(&T) -> Option<FocusNode<T>>) -> bool {
+    let mut waiting = roots;
+    waiting.reverse();
+    for _ in 0..limit {
+        let Some(next) = waiting.pop() else { return false };
+        let Some(node) = read(&next) else { continue };
+        if node.focused && node.password {
+            return true;
+        }
+        if node.focused && node.children.is_empty() {
+            return false;
+        }
+        waiting.extend(node.children.into_iter().rev());
+    }
+    false
+}
+
+/// The characters of `text` to press keys for: all of them, except that the
+/// "\r\n" of a Windows line break is one Return, as on Windows.
+fn typed_characters(text: &str) -> impl Iterator<Item = char> {
+    let mut previous = '\0';
+    text.chars().filter(move |character| {
+        let after_cr = previous == '\r';
+        previous = *character;
+        !(after_cr && *character == '\n')
+    })
+}
+
 /// Map a character to an X11 keysym.
 ///
 /// Latin-1 is its own keysym range; everything else uses the Unicode range
-/// X11 reserves for exactly this purpose.
+/// X11 reserves for exactly this purpose. A line break is the Return key: apps
+/// act on Return, and ignore the Linefeed keysym that '\n' would be by number.
 fn char_to_keysym(character: char) -> u32 {
     match character {
-        '\n' => 0xff0a,
+        '\n' | '\r' => 0xff0d,
         '\t' => 0xff09,
-        '\r' => 0xff0d,
         other => {
             let code = other as u32;
             if (0x20..=0xff).contains(&code) {
@@ -1931,6 +2078,10 @@ impl Desktop for LinuxDesktop {
                  pass an element id, use set_value, or focus an X11/XWayland client",
             ));
         }
+        // Named by id or merely focused, a password field is refused alike.
+        if element.is_none() && self.password_field_has_focus() {
+            return Ok(super::secure_field_refusal());
+        }
         // Force a round trip so the server has drained anything queued, then let
         // the target settle. Some toolkits still swallow the opening character
         // under XWayland; if the first keystroke goes missing, type it twice or
@@ -1939,7 +2090,7 @@ impl Desktop for LinuxDesktop {
             let _ = connection.get_input_focus().and_then(|cookie| Ok(cookie.reply()));
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
-        for character in text.chars() {
+        for character in typed_characters(text) {
             self.type_char(character)?;
             // xdotool uses the same default gap; typing flat out makes some
             // toolkits coalesce or drop events.
@@ -2111,8 +2262,8 @@ impl Desktop for LinuxDesktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        char_to_keysym, match_application, modifier_keysym, named_keysym, to_xtest_coord, truncate,
-        ElementRef,
+        char_to_keysym, focus_in_password, insert_length, match_application, modifier_keysym, named_keysym,
+        to_xtest_coord, truncate, typed_characters, ElementRef, FocusNode,
     };
 
     #[test]
@@ -2170,6 +2321,65 @@ mod tests {
         // Without this, emoji and CJK would silently fail to type.
         assert_eq!(char_to_keysym('€'), 0x0100_0000 + 0x20ac);
         assert_eq!(char_to_keysym('日'), 0x0100_0000 + 0x65e5);
+    }
+
+    // "perché" typed into a GTK field by element id arrived as "perch".
+    #[test]
+    fn inserted_text_is_measured_in_the_units_of_its_toolkit() {
+        assert_eq!(insert_length("perché", Some("gtk")), 7);
+        assert_eq!(insert_length("perché", Some("Qt")), 6);
+        // Outside the basic plane: 4 bytes, 2 UTF-16 units, 1 character.
+        assert_eq!(insert_length("a👍", Some("GTK")), 5);
+        assert_eq!(insert_length("a👍", Some("Qt")), 3);
+        // An app that does not name its toolkit gets what the interface says.
+        assert_eq!(insert_length("日本", None), 6);
+        for toolkit in [None, Some("gtk"), Some("Qt")] {
+            assert_eq!(insert_length("plain", toolkit), 5);
+        }
+    }
+
+    // A typed '\n' was sent as the Linefeed key, which submits nothing.
+    #[test]
+    fn a_typed_line_break_is_one_return() {
+        let keys = |text: &str| typed_characters(text).map(char_to_keysym).collect::<Vec<_>>();
+        assert_eq!(keys("a\nb"), [0x61, 0xff0d, 0x62]);
+        assert_eq!(keys("a\rb"), [0x61, 0xff0d, 0x62]);
+        assert_eq!(keys("a\r\nb"), [0x61, 0xff0d, 0x62]);
+        // Blank lines are line breaks of their own.
+        assert_eq!(keys("\r\n\r\n"), [0xff0d, 0xff0d]);
+        assert_eq!(keys("\n\n"), [0xff0d, 0xff0d]);
+        assert_eq!(keys("\t"), [0xff09]);
+    }
+
+    // type_text without an element typed into a password field that had focus.
+    #[test]
+    fn a_focused_password_field_is_found_and_other_fields_are_not_mistaken_for_it() {
+        // Index = element; (password, focused, children).
+        type Tree = Vec<(bool, bool, Vec<usize>)>;
+        let search = |tree: &Tree, limit: usize| {
+            let mut reads = 0;
+            let found = focus_in_password(vec![0], limit, |index: &usize| {
+                reads += 1;
+                let (password, focused, children) = tree.get(*index)?.clone();
+                Some(FocusNode { password, focused, children })
+            });
+            (found, reads)
+        };
+        // A login window: user name, then password.
+        let login = |user: bool, password: bool| -> Tree {
+            vec![(false, false, vec![1, 2, 3]), (false, user, vec![]), (true, password, vec![]), (false, false, vec![])]
+        };
+        assert_eq!(search(&login(false, true), 100), (true, 3));
+        // The focus is in the user name: nothing after it needs reading.
+        assert_eq!(search(&login(true, false), 100), (false, 2));
+        assert_eq!(search(&login(false, false), 100), (false, 4));
+        // A web page that reports the focus along with the input inside it.
+        let page: Tree = vec![(false, true, vec![1]), (false, false, vec![2]), (true, true, vec![])];
+        assert_eq!(search(&page, 100), (true, 3));
+        // An element that is gone is passed over, and the limit holds.
+        let gone: Tree = vec![(false, false, vec![9, 1]), (true, true, vec![])];
+        assert_eq!(search(&gone, 100), (true, 3));
+        assert_eq!(search(&login(false, true), 2), (false, 2));
     }
 
     #[test]

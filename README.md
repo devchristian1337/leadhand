@@ -196,7 +196,7 @@ You decide which apps and websites the agent may touch. Put a `policy.json` in t
 ```
 
 - **`allow`**, **`ask`** or **`block`** per app or site. `ask` shows the user a prompt the first time the agent reaches for it (a system dialog for apps, a small Chrome window for sites), and an approval lasts until that agent task ends. An unanswered prompt counts as no after two minutes.
-- **Apps** match their name or bundle id, ignoring case. The rule applies when the agent reads, captures or activates the app. Actions then target elements from a snapshot that was allowed.
+- **Apps** match their name or bundle id, ignoring case. On Windows, a Store app (Calculator, Settings) matches by the name of its window, by what other languages call it, or by its AppID, though it runs inside Application Frame Host. The rule applies when the agent reads, captures or activates the app. Actions then target elements from a snapshot that was allowed.
 - **Sites** match a host and all its subdomains, and the most specific pattern wins. They are checked on every browser action against the page the tab is showing at that moment, so following a link into a blocked site does not get around it.
 - **`*`** sets the default, which is otherwise `allow`, so `{"apps": {"*": "block", "Notes": "allow"}}` is an allow-list.
 - **`"foreground"`** is one rule for the whole screen, not per app. Set it to `"block"` to keep the agent in the background, so it never takes the screen from you. It covers:

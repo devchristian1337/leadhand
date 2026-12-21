@@ -1450,7 +1450,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "browser_close_tab",
-            "description": "Close one of the agent's tabs, discarding any unsaved page state. A tab taken over with browser_use_tab is released rather than closed — it belongs to the user. Use browser_close_all_tabs to clean up everything at the end of a task.",
+            "description": "Close one of the agent's tabs. If the page asks before closing because of unsaved changes, the tab stays open and the call fails with the dialog: accept it with browser_handle_dialog to close and discard them. A tab taken over with browser_use_tab is released rather than closed — it belongs to the user. Use browser_close_all_tabs to clean up everything at the end of a task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2030,7 +2030,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "browser_drag",
-            "description": "Drag from one element or point to another in one of the agent's tabs, in the background: press, move in steps, release, with real mouse input and HTML drag and drop, so sortable lists, kanban cards, sliders and drop targets respond. Give from_index or from_x and from_y, and to_index or to_x and to_y (indices from browser_snapshot, points in CSS pixels).",
+            "description": "Drag from one element or point to another in one of the agent's tabs, in the background: press, move in steps, release, with real mouse input and HTML drag and drop, so sortable lists, kanban cards, sliders and drop targets respond. Give from_index or from_x and from_y, and to_index or to_x and to_y (indices from browser_snapshot, points in CSS pixels). Both ends must fit on screen at once; otherwise nothing is pressed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2588,7 +2588,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "browser_close_all_tabs",
-            "description": "Close every tab the agent opened, including tabs its clicks opened, and remove its tab group. Tabs taken over with browser_use_tab are released back to the user, not closed. Call this when finished with the browser so no empty group is left in the user's tab strip. The MCP process also runs this automatically when the Computer Use session ends, so hand a tab the user should keep to them with browser_release_tab first. Unsaved state in the agent's tabs is lost.",
+            "description": "Close every tab the agent opened, including tabs its clicks opened, and remove its tab group. Tabs taken over with browser_use_tab are released back to the user, not closed. Call this when finished with the browser so no empty group is left in the user's tab strip. The MCP process also runs this automatically when the Computer Use session ends, so hand a tab the user should keep to them with browser_release_tab first. A tab whose page asks before closing stays open and is named in the error; the others are closed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2610,7 +2610,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "browser_navigate",
-            "description": "Point one of the agent's tabs at a different URL, replacing the current page; unsaved page state is lost. Use browser_open_tab to keep the current page and open another. Follow with browser_snapshot, since element indices reset after navigation. Pass action back, forward or reload instead of a url to move through history or reload.",
+            "description": "Point one of the agent's tabs at a different URL, replacing the current page; if the page asks before leaving, the call fails with the dialog and the tab stays where it is. Use browser_open_tab to keep the current page and open another. Follow with browser_snapshot, since element indices reset after navigation. Pass action back, forward or reload instead of a url to move through history or reload.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
