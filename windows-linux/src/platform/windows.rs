@@ -104,6 +104,8 @@ pub struct WindowsDesktop {
     keep_loan: bool,
     /// The loan being kept: where the foreground goes back to.
     kept_loan: Option<Lent>,
+    /// Where the controls the last read listed were, disabled ones included.
+    controls: Vec<Bounds>,
 }
 
 /// The foreground, lent to the agent's window by `borrow_foreground`.
@@ -175,6 +177,7 @@ impl WindowsDesktop {
             unfollowed: std::collections::HashSet::new(),
             keep_loan: false,
             kept_loan: None,
+            controls: Vec::new(),
         })
     }
 
@@ -1662,8 +1665,8 @@ impl WindowsDesktop {
         }
 
         let enabled = node.enabled.unwrap_or(false);
-        let interactive = enabled
-            && matches!(
+        // A control by its role, whether or not it can be used right now.
+        let control = matches!(
                 control_type,
                 "Button"
                     | "CheckBox"
@@ -1682,6 +1685,7 @@ impl WindowsDesktop {
                     | "Tree"
                     | "TreeItem"
             );
+        let interactive = enabled && control;
         if !chrome && is_app_control(control_type, &node.name, enabled) {
             walk.app_control = true;
         }
@@ -1690,6 +1694,16 @@ impl WindowsDesktop {
         // as a bare ComboBox, and nothing said the theme was already dark.
         let selected = (control_type == "ComboBox" && node.value.is_none()).then(|| selected_name(&node.element)).flatten();
         let value = node.value.as_ref().or(selected.as_ref());
+        // What annotate keeps its captions, lines and outlines off: every
+        // control the read lists, disabled ones included (they get no id,
+        // and are as much in the way), and pictures.
+        if let Some(bounds) = node.bounds
+            && !chrome
+            && (control || control_type == "Image")
+            && bounds.has_area()
+        {
+            walk.controls.push(bounds);
+        }
         if let Some(bounds) = node.bounds {
             walk.listed.push(Listed {
                 bounds,
@@ -1966,6 +1980,9 @@ impl WindowsDesktop {
             lines.push(header.clone());
             lines.extend(walk.rows[*start..end].iter().cloned());
         }
+        // A search lists only what matched: add it to what the whole read
+        // before it found, rather than forget the rest of the screen.
+        self.controls.append(&mut walk.controls);
         if skipped > 0 {
             lines.push(format!(
                 "… {skipped} matching off-screen element{} skipped; scroll, or pass offscreen=true to list them",
@@ -2165,6 +2182,8 @@ struct Walk {
     skipped: usize,
     /// Every listed element with bounds, so OCR does not repeat them.
     listed: Vec<Listed>,
+    /// The bounds of every listed control, with an id or without.
+    controls: Vec<Bounds>,
     /// A labelled control of the app itself was listed (`ocr: auto`).
     app_control: bool,
     /// max_depth stopped the walk somewhere, so controls may lie deeper:
@@ -2183,6 +2202,7 @@ impl Walk {
             rows: Vec::new(),
             skipped: 0,
             listed: Vec::new(),
+            controls: Vec::new(),
             app_control: false,
             cut_short: false,
             find_dialogs,
@@ -3195,6 +3215,7 @@ impl Desktop for WindowsDesktop {
             }
         }
 
+        self.controls = std::mem::take(&mut walk.controls);
         let mut lines = vec![format!("{app} (pid {pid}), {} window(s)", all.len())];
         lines.extend(notes);
         for (index, (header, start)) in sections.iter().enumerate() {
@@ -3439,15 +3460,9 @@ impl Desktop for WindowsDesktop {
     }
 
     fn element_rects(&mut self) -> Vec<(f64, f64, f64, f64)> {
-        // From the properties the read fetched with each element: no call
-        // into the app, and nothing where the read had to go without them.
-        self.registry
-            .values()
-            .filter_map(|entry| match entry {
-                Entry::Element { element, .. } => bounds_of(element.get_cached_bounding_rectangle()),
-                Entry::Ocr { .. } => None,
-            })
-            .filter(Bounds::has_area)
+        // As the read found them: no call into the app.
+        self.controls
+            .iter()
             .map(|bounds| (bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height))
             .collect()
     }

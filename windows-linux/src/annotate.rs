@@ -518,15 +518,34 @@ pub struct CaptionAsk {
     pub scale: f64,
 }
 
+/// Where an elbow turns, between the caption and its target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turn {
+    /// Half way.
+    #[default]
+    Middle,
+    /// Right beside the target: the line leaves it, turns at once and runs
+    /// past whatever stands next to the target.
+    Target,
+    /// Right beside the caption.
+    Caption,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub rect: Rect,
     /// The side of its target it went on.
     pub side: Side,
+    /// Where its line turns, when it is an elbow.
+    pub turn: Turn,
     /// Its text, wrapped at the width that fitted.
     pub mask: TextMask,
-    /// False when no free place was left and the caption overlaps something.
+    /// False when no free place was left and the caption overlaps another
+    /// caption or its own target.
     pub clean: bool,
+    /// False when the caption or its line lies over a control or another
+    /// annotation's shape: no place clear of them was left.
+    pub clear: bool,
 }
 
 /// What captions are laid out around.
@@ -536,8 +555,9 @@ pub struct Surroundings<'a> {
     pub taken: &'a [Rect],
     /// What the annotations mark: covered only when nothing else is free.
     pub marks: &'a [Rect],
-    /// The app's other controls and text, as the last read listed them: a
-    /// caption goes elsewhere when it can, even outside the window.
+    /// The app's other controls, as the last read listed them (disabled
+    /// ones too): neither a caption nor its line goes over one when there
+    /// is a place where they do not, even outside the window.
     pub content: &'a [Rect],
 }
 
@@ -556,12 +576,26 @@ const NEXT_SIDE: f64 = 18.0;
 /// What a caption off to one side of its target, joined by an elbow, costs:
 /// more than any free place level with the target.
 const ELBOW: f64 = 120.0;
+/// What a side other than the one asked for costs: more than an elbow on the
+/// side asked for, less than anything that is in the way.
+const OTHER_SIDE: f64 = 170.0;
+/// What a caption or a line over something costs, at least: a control it
+/// does not describe (and more for another annotation's shape). A place that
+/// costs this much is taken only when no clear one is left.
+const IN_THE_WAY: f64 = 300.0;
 
 /// The line that joins a caption to what it describes, from the caption's
 /// edge to the target's: straight when the caption is level with (or
-/// centred on) its target, a right-angle elbow otherwise. Never slanted.
-/// None when the two touch.
-pub fn connector(side: Side, caption: &Rect, reach: &Rect, center: (f64, f64), scale: f64) -> Option<Vec<(f64, f64)>> {
+/// centred on) its target, a right-angle elbow otherwise, turning where
+/// `turn` says. Never slanted. None when the two touch.
+pub fn connector(
+    side: Side,
+    turn: Turn,
+    caption: &Rect,
+    reach: &Rect,
+    center: (f64, f64),
+    scale: f64,
+) -> Option<Vec<(f64, f64)>> {
     let (cx, cy) = caption.center();
     let (from, to, across) = match side {
         Side::Left => ((caption.right, cy), (reach.left, center.1), true),
@@ -575,18 +609,31 @@ pub fn connector(side: Side, caption: &Rect, reach: &Rect, center: (f64, f64), s
         let to = if across { (to.0, from.1) } else { (from.0, to.1) };
         return (distance(from, to) >= 4.0 * scale).then(|| vec![from, to]);
     }
+    // Where the elbow turns, along the axis from the caption to the target.
+    let turn_at = |from: f64, to: f64| {
+        let stub = 6.0 * scale;
+        if (from - to).abs() < 2.0 * stub {
+            return (from + to) / 2.0;
+        }
+        match turn {
+            Turn::Middle => (from + to) / 2.0,
+            Turn::Target => to + (from - to).signum() * stub,
+            Turn::Caption => from - (from - to).signum() * stub,
+        }
+    };
     Some(if across {
-        let turn = (from.0 + to.0) / 2.0;
+        let turn = turn_at(from.0, to.0);
         vec![from, (turn, from.1), (turn, to.1), to]
     } else {
-        let turn = (from.1 + to.1) / 2.0;
+        let turn = turn_at(from.1, to.1);
         vec![from, (from.0, turn), (to.0, turn), to]
     })
 }
 
-/// A connector as thin rectangles, one a segment, for telling what it crosses.
+/// A connector as thin rectangles, one a segment, for telling what it
+/// crosses: the line with a little air on either side.
 fn line_rects(path: &[(f64, f64)], scale: f64) -> Vec<Rect> {
-    path.windows(2).map(|pair| Rect::new(pair[0].0, pair[0].1, pair[1].0, pair[1].1).inflate(2.0 * scale)).collect()
+    path.windows(2).map(|pair| Rect::new(pair[0].0, pair[0].1, pair[1].0, pair[1].1).inflate(3.0 * scale)).collect()
 }
 
 /// The part of its display a caption may use: all of it but a margin, so
@@ -609,23 +656,38 @@ fn level_place(ask: &CaptionAsk, side: Side, gap: f64, (width, height): (f64, f6
     Rect::sized(left.round(), top.round(), width, height)
 }
 
-/// `level_place` slid along its side by `shift` steps and kept on the display.
-fn offset_place(ask: &CaptionAsk, side: Side, gap: f64, size: (f64, f64), shift: i32) -> Rect {
+/// `level_place` slid `by` pixels along its side and kept on the display.
+fn offset_place(ask: &CaptionAsk, side: Side, gap: f64, size: (f64, f64), by: f64) -> Rect {
     let level = level_place(ask, side, gap, size);
     let (width, height) = size;
     let room = room(ask);
     match side {
         Side::Above | Side::Below => {
-            let step = (width * 0.25).max(24.0 * ask.scale);
-            let left = (level.left + f64::from(shift) * step).clamp(room.left, (room.right - width).max(room.left));
+            let left = (level.left + by).clamp(room.left, (room.right - width).max(room.left));
             Rect::sized(left.round(), level.top, width, height)
         }
         _ => {
-            let step = (height + 8.0 * ask.scale) * 0.5;
-            let top = (level.top + f64::from(shift) * step).clamp(room.top, (room.bottom - height).max(room.top));
+            let top = (level.top + by).clamp(room.top, (room.bottom - height).max(room.top));
             Rect::sized(level.left, top.round(), width, height)
         }
     }
+}
+
+/// How far along its side an elbowed caption is tried from level, nearest
+/// first: a little, to step past a control beside the target, then by half
+/// the caption's own size at a time.
+fn offsets(ask: &CaptionAsk, side: Side, (width, height): (f64, f64)) -> Vec<f64> {
+    let s = ask.scale;
+    let step = match side {
+        Side::Above | Side::Below => (width * 0.25).max(24.0 * s),
+        _ => (height + 8.0 * s) * 0.5,
+    };
+    let mut by: Vec<f64> = [20.0, 28.0, 36.0, 48.0, 60.0].iter().map(|near| near * s).collect();
+    by.extend((1..=6).map(|steps| f64::from(steps) * step));
+    by.sort_by(|a, b| a.total_cmp(b));
+    // Up (or left) before down (or right) at each distance, so a column of
+    // them all steps the same way.
+    by.into_iter().flat_map(|far| [-far, far]).collect()
 }
 
 /// A place found for a caption.
@@ -633,11 +695,14 @@ fn offset_place(ask: &CaptionAsk, side: Side, gap: f64, size: (f64, f64), shift:
 struct Spot {
     rect: Rect,
     side: Side,
+    turn: Turn,
     /// The width its text is wrapped at.
     wrap: f64,
     cost: f64,
     /// How much of the cost is for wrapping wider than the call started at.
     widened: f64,
+    /// How much of it is for what the caption or its line lies over.
+    over: f64,
 }
 
 struct Layout<'a> {
@@ -653,14 +718,17 @@ struct Layout<'a> {
 
 /// Where each caption goes. Beside its target and level with it (or centred
 /// above or below it), joined by a straight line, on the side asked for or
-/// the first of right, left, below and above where it covers neither its own
-/// target, another caption or its line, nor (when there is such a place)
-/// anything else that is marked or that the app lists there. A caption too
-/// tall to sit level between its neighbours is first wrapped wider, then
-/// tried on the other sides; only when no place level with the target is
-/// free does it go off to one side, joined by a right-angle elbow. Captions
-/// are placed in order, each one avoiding those before it, and a column of
-/// them then takes one wrap width so that it lines up.
+/// the first of right, left, below and above where neither it nor its line
+/// lies over its own target, another caption or its line, another
+/// annotation's shape, or a control the app lists there. A caption too tall
+/// to sit level between its neighbours is first wrapped wider, then tried on
+/// the other sides; when no place level with the target is clear it goes off
+/// to one side, joined by a right-angle elbow that steps round what is in
+/// the way; a side other than the one asked for comes after that. Only when
+/// nothing is clear does a caption or a line go over a control, and the
+/// result says so (`Placed::clear`). Captions are placed in order, each one
+/// avoiding those before it; the captions of one column then take one wrap
+/// width and one edge, so that the column lines up.
 ///
 /// `wrap(i, width)` renders caption `i` wrapped at `width` pixels.
 pub fn place_captions(
@@ -682,7 +750,7 @@ pub fn place_captions(
         for index in 0..asks.len() {
             let (spot, free) = layout.place(index, base);
             score += if free { spot.cost - spot.widened } else { 10_000.0 };
-            layout.lines.push(layout.line(index, &spot.rect, spot.side));
+            layout.lines.push(layout.line(index, &spot.rect, spot.side, spot.turn));
             layout.spots.push(spot);
             clean.push(free);
         }
@@ -695,13 +763,20 @@ pub fn place_captions(
         }
     }
     let (spots, clean, _) = kept.unwrap_or_default();
-    layout.lines = spots.iter().enumerate().map(|(index, spot)| layout.line(index, &spot.rect, spot.side)).collect();
+    layout.lines = spots.iter().enumerate().map(|(index, spot)| layout.line(index, &spot.rect, spot.side, spot.turn)).collect();
     layout.spots = spots;
     layout.align_columns(&clean);
     (0..asks.len())
         .map(|index| {
             let spot = layout.spots[index];
-            Placed { rect: spot.rect, side: spot.side, mask: layout.mask(index, spot.wrap), clean: clean[index] }
+            Placed {
+                rect: spot.rect,
+                side: spot.side,
+                turn: spot.turn,
+                mask: layout.mask(index, spot.wrap),
+                clean: clean[index],
+                clear: spot.over < IN_THE_WAY,
+            }
         })
         .collect()
 }
@@ -727,17 +802,19 @@ impl Layout<'_> {
         self.masks.get(&Self::key(index, wrap)).cloned().unwrap_or_default()
     }
 
-    fn line(&self, index: usize, rect: &Rect, side: Side) -> Vec<Rect> {
+    fn line(&self, index: usize, rect: &Rect, side: Side, turn: Turn) -> Vec<Rect> {
         let ask = &self.asks[index];
-        connector(side, rect, &ask.reach, ask.center, ask.scale).map(|path| line_rects(&path, ask.scale)).unwrap_or_default()
+        connector(side, turn, rect, &ask.reach, ask.center, ask.scale)
+            .map(|path| line_rects(&path, ask.scale))
+            .unwrap_or_default()
     }
 
     /// Whether a caption may go there: on its display, off its own target,
     /// and neither it nor its line on another caption or another's line.
-    fn free(&self, index: usize, rect: &Rect, side: Side) -> bool {
+    fn free(&self, index: usize, rect: &Rect, side: Side, turn: Turn) -> bool {
         let ask = &self.asks[index];
         let breathing = 5.0 * ask.scale;
-        let line = self.line(index, rect, side);
+        let line = self.line(index, rect, side, turn);
         let apart = |other: &Rect| rect.inflate(breathing).overlap(other) == 0.0 && line.iter().all(|part| part.overlap(other) == 0.0);
         room(ask).holds(rect)
             && rect.overlap(&ask.keep_clear) == 0.0
@@ -746,13 +823,14 @@ impl Layout<'_> {
             && self.lines.iter().enumerate().all(|(other, parts)| other == index || parts.iter().all(|part| rect.overlap(part) == 0.0))
     }
 
-    /// What it costs to put a caption there for what it would cover: far
-    /// more over something marked than over the app's other controls, and
-    /// either more than any free place. Its line crossing them costs a little.
-    fn covering(&self, index: usize, rect: &Rect, side: Side) -> f64 {
+    /// What it costs to put a caption there for what it and its line would
+    /// lie over: nothing when both are clear, `IN_THE_WAY` or more for a
+    /// control the caption does not describe, more again for another
+    /// annotation's shape.
+    fn covering(&self, index: usize, rect: &Rect, side: Side, turn: Turn) -> f64 {
         let ask = &self.asks[index];
         let area = (rect.width() * rect.height()).max(1.0);
-        let line = self.line(index, rect, side);
+        let line = self.line(index, rect, side, turn);
         let crossed = |other: &Rect| line.iter().any(|part| part.overlap(other) > 0.0);
         let mut cost = 0.0;
         for mark in self.around.marks {
@@ -760,26 +838,46 @@ impl Layout<'_> {
             if over > 0.0 {
                 cost += 1000.0 + 200.0 * over / area;
             } else if *mark != ask.keep_clear && crossed(mark) {
-                // A line across another annotation's shape: any other side,
-                // or an elbow, is better.
-                cost += 250.0;
+                cost += IN_THE_WAY + 100.0;
             }
         }
-        let mut over_content = 0.0;
-        let mut any = false;
+        // A line over a control strikes it through; a caption over one hides
+        // it, which is worse.
+        let (mut under, mut hidden, mut struck) = (0.0, 0.0, 0.0);
         for control in self.around.content {
+            // What the target is, sits in or holds is not beside it.
+            if ask.keep_clear.inflate(1.0).holds(control) || control.holds(&ask.reach) {
+                continue;
+            }
             let over = rect.overlap(control);
+            // A control standing beside the target, on the caption's side:
+            // the caption starts past it, rather than tucked above or below
+            // it, so a column of captions clears what stands in that column.
+            let clear = &ask.keep_clear;
+            let beside = match side {
+                Side::Above | Side::Below => {
+                    control.left < clear.right
+                        && control.right > clear.left
+                        && rect.top < control.bottom
+                        && rect.bottom > control.top
+                }
+                _ => {
+                    control.top < clear.bottom
+                        && control.bottom > clear.top
+                        && rect.left < control.right
+                        && rect.right > control.left
+                }
+            };
             if over > 0.0 {
-                any = true;
-                over_content += over / area;
-            } else if !ask.keep_clear.inflate(1.0).holds(control) && crossed(control) {
-                // A line over a control strikes it through: worth changing
-                // sides for, not worth an elbow.
-                cost += 30.0;
+                under += over / area;
+                hidden += 1.0;
+            } else if beside || crossed(control) {
+                struck += 1.0;
             }
         }
-        if any {
-            cost += (300.0 + 60.0 * over_content).min(650.0);
+        if hidden + struck > 0.0 {
+            let worst = if hidden > 0.0 { IN_THE_WAY + 150.0 } else { IN_THE_WAY };
+            cost += (worst + 20.0 * (hidden + struck - 1.0) + 60.0 * under).min(800.0);
         }
         cost
     }
@@ -808,17 +906,18 @@ impl Layout<'_> {
     fn place(&mut self, index: usize, base: usize) -> (Spot, bool) {
         let ask = self.asks[index];
         let wraps = self.wraps(index, base);
-        let asked: Vec<Side> = match ask.side {
-            Side::Auto => SIDES.to_vec(),
-            side => vec![side],
-        };
-        // The side asked for; when it has no room, any side.
-        let found = self.best(index, &asked, &wraps);
-        let found = match found {
-            None if ask.side != Side::Auto => self.best(index, &SIDES, &wraps),
-            found => found,
-        };
-        if let Some(spot) = found {
+        // The sides, each with what going there costs: in order, or the one
+        // asked for and then the others, which come after an elbow on it.
+        let sides: Vec<(Side, f64)> = SIDES
+            .iter()
+            .enumerate()
+            .map(|(rank, side)| match ask.side {
+                Side::Auto => (*side, rank as f64 * NEXT_SIDE),
+                asked if asked == *side => (*side, 0.0),
+                _ => (*side, OTHER_SIDE + rank as f64 * NEXT_SIDE),
+            })
+            .collect();
+        if let Some(spot) = self.best(index, &sides, &wraps) {
             return (spot, true);
         }
         // Nowhere free: on the display, covering as little as it can.
@@ -832,12 +931,12 @@ impl Layout<'_> {
         let mut best: Option<(Rect, Side, f64)> = None;
         for side in SIDES {
             for gap in GAPS {
-                for shift in -6..=6 {
-                    let rect = offset_place(&ask, side, gap * ask.scale, size, shift);
+                for by in std::iter::once(0.0).chain(offsets(&ask, side, size)) {
+                    let rect = offset_place(&ask, side, gap * ask.scale, size, by);
                     if !ask.area.holds(&rect) {
                         continue;
                     }
-                    let crowd = crowding(self, &rect) + f64::from(shift.abs());
+                    let crowd = crowding(self, &rect) + by.abs() / 100.0;
                     if best.is_none_or(|(_, _, least)| crowd < least) {
                         best = Some((rect, side, crowd));
                     }
@@ -845,11 +944,11 @@ impl Layout<'_> {
             }
         }
         let (rect, side, _) = best.unwrap_or_else(|| (Rect::sized(ask.area.left, ask.area.top, size.0, size.1), Side::Right, 0.0));
-        (Spot { rect, side, wrap, cost: f64::INFINITY, widened: 0.0 }, false)
+        (Spot { rect, side, turn: Turn::Middle, wrap, cost: f64::INFINITY, widened: 0.0, over: f64::INFINITY }, false)
     }
 
-    /// The cheapest free place on `sides`, if there is one.
-    fn best(&mut self, index: usize, sides: &[Side], wraps: &[f64]) -> Option<Spot> {
+    /// The cheapest free place on `sides` (each with its own cost), if there is one.
+    fn best(&mut self, index: usize, sides: &[(Side, f64)], wraps: &[f64]) -> Option<Spot> {
         let ask = self.asks[index];
         let s = ask.scale;
         let mut best: Option<Spot> = None;
@@ -874,18 +973,19 @@ impl Layout<'_> {
             }
             last = Some(size);
             tried.push((level, *wrap));
-            for (rank, side) in sides.iter().enumerate() {
+            for (side, aside) in sides {
                 for gap in GAPS {
                     let rect = level_place(&ask, *side, gap * s, size);
-                    if self.free(index, &rect, *side) {
-                        let cost = rank as f64 * NEXT_SIDE + gap * 0.6 + widened + self.covering(index, &rect, *side);
-                        keep(&mut best, Spot { rect, side: *side, wrap: *wrap, cost, widened });
+                    if self.free(index, &rect, *side, Turn::Middle) {
+                        let over = self.covering(index, &rect, *side, Turn::Middle);
+                        let cost = aside + gap * 0.6 + widened + over;
+                        keep(&mut best, Spot { rect, side: *side, turn: Turn::Middle, wrap: *wrap, cost, widened, over });
                     }
                 }
             }
         }
-        // Nothing level with the target is free (or only over something):
-        // off to one side, joined by an elbow.
+        // Nothing level with the target is clear: off to one side, joined
+        // by an elbow that turns where its line stays clear.
         if best.is_none_or(|spot| spot.cost > ELBOW) {
             let ends: Vec<(usize, f64)> = match (tried.first(), tried.last()) {
                 (Some(first), Some(last)) if first.0 != last.0 => vec![*first, *last],
@@ -894,19 +994,21 @@ impl Layout<'_> {
             };
             for (level, wrap) in ends {
                 let size = self.size(index, wrap);
-                for (rank, side) in sides.iter().enumerate() {
+                let widened = level as f64 * WIDER;
+                for (side, aside) in sides {
                     // From the second gap: an elbow needs room to turn.
                     for gap in &GAPS[1..] {
-                        for shift in (-6..=6_i32).filter(|shift| *shift != 0) {
-                            let rect = offset_place(&ask, *side, gap * s, size, shift);
-                            if self.free(index, &rect, *side) {
-                                let cost = ELBOW
-                                    + rank as f64 * NEXT_SIDE
-                                    + rect.gap_to(&ask.keep_clear) / s * 0.6
-                                    + f64::from(shift.abs()) * 1.5
-                                    + level as f64 * WIDER
-                                    + self.covering(index, &rect, *side);
-                                keep(&mut best, Spot { rect, side: *side, wrap, cost, widened: level as f64 * WIDER });
+                        for by in offsets(&ask, *side, size) {
+                            let rect = offset_place(&ask, *side, gap * s, size, by);
+                            let base = ELBOW + aside + rect.gap_to(&ask.keep_clear) / s * 0.6 + by.abs() / s * 0.15 + widened;
+                            if best.is_some_and(|spot| spot.cost <= base) {
+                                continue;
+                            }
+                            for turn in [Turn::Middle, Turn::Target, Turn::Caption] {
+                                if self.free(index, &rect, *side, turn) {
+                                    let over = self.covering(index, &rect, *side, turn);
+                                    keep(&mut best, Spot { rect, side: *side, turn, wrap, cost: base + over, widened, over });
+                                }
                             }
                         }
                     }
@@ -916,46 +1018,63 @@ impl Layout<'_> {
         best
     }
 
-    /// Give the captions that stand in one column (the same side of targets
-    /// whose edges line up) one wrap width, the widest any of them needed,
-    /// and those of them that wrap one width, so the column reads as a
-    /// column. A caption stays as it is where the change would not fit.
+    /// Make a column read as a column. The captions beside targets whose
+    /// edges line up (on the same side, level with them) take one wrap
+    /// width, the widest any of them needed; then one edge, as far out as
+    /// the furthest of them had to go to clear what stands beside its
+    /// target; and those of them that fill most of the column's width take
+    /// all of it. Each step is dropped for a caption, or a column, where the
+    /// result would not fit or would lie over more than before.
     fn align_columns(&mut self, clean: &[bool]) {
-        let mut columns: std::collections::BTreeMap<(bool, i64), Vec<usize>> = Default::default();
+        // (right side?, the targets' edge) of every caption that can line up.
+        let mut edges: Vec<(bool, f64, usize)> = Vec::new();
+        // Which of them are level with their target, joined by a straight line.
+        let mut level = vec![false; self.spots.len()];
         for (index, spot) in self.spots.iter().enumerate() {
+            let ask = &self.asks[index];
+            level[index] = connector(spot.side, spot.turn, &spot.rect, &ask.reach, ask.center, ask.scale).is_none_or(|path| path.len() == 2);
             if !clean[index] {
                 continue;
             }
             match spot.side {
-                Side::Right => columns.entry((true, spot.rect.left.round() as i64)).or_default().push(index),
-                Side::Left => columns.entry((false, spot.rect.right.round() as i64)).or_default().push(index),
+                Side::Right => edges.push((true, ask.keep_clear.right, index)),
+                Side::Left => edges.push((false, ask.keep_clear.left, index)),
                 _ => {}
             }
         }
-        for ((right, _), members) in columns {
+        edges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut columns: Vec<(bool, Vec<usize>)> = Vec::new();
+        let mut first_edge = f64::NAN;
+        for (right, edge, index) in edges {
+            let near = 8.0 * self.asks[index].scale;
+            match columns.last_mut() {
+                Some((side, members)) if *side == right && (edge - first_edge).abs() <= near => members.push(index),
+                _ => {
+                    columns.push((right, vec![index]));
+                    first_edge = edge;
+                }
+            }
+        }
+        for (right, members) in columns {
             if members.len() < 2 {
                 continue;
             }
             let side = if right { Side::Right } else { Side::Left };
-            let widest = members.iter().map(|index| self.spots[*index].wrap).fold(0.0, f64::max);
             // Put `rect` in place of caption `index`'s if it is free there and
-            // covers no more than the caption did.
+            // lies over no more than the caption did.
             let swap = |layout: &mut Self, index: usize, rect: Rect, wrap: f64| {
                 let old = layout.spots[index];
-                // Only what stays level with its target: an elbowed caption keeps its place.
-                let level = connector(side, &old.rect, &layout.asks[index].reach, layout.asks[index].center, layout.asks[index].scale)
-                    .is_none_or(|path| path.len() == 2);
-                if level
-                    && layout.free(index, &rect, side)
-                    && layout.covering(index, &rect, side) <= layout.covering(index, &old.rect, side)
-                {
-                    layout.lines[index] = layout.line(index, &rect, side);
-                    layout.spots[index] = Spot { rect, wrap, ..old };
+                let over = layout.covering(index, &rect, side, old.turn);
+                if layout.free(index, &rect, side, old.turn) && over <= old.over {
+                    layout.lines[index] = layout.line(index, &rect, side, old.turn);
+                    layout.spots[index] = Spot { rect, wrap, over, ..old };
                 }
             };
+            let widest = members.iter().map(|index| self.spots[*index].wrap).fold(0.0, f64::max);
             for index in &members {
                 let old = self.spots[*index];
-                if old.wrap >= widest {
+                // An elbowed caption keeps its wrap: its place was chosen for its height.
+                if old.wrap >= widest || !level[*index] {
                     continue;
                 }
                 let size = self.size(*index, widest);
@@ -966,6 +1085,34 @@ impl Layout<'_> {
                 let gap = if right { old.rect.left - self.asks[*index].keep_clear.right } else { self.asks[*index].keep_clear.left - old.rect.right };
                 let rect = level_place(&self.asks[*index], side, gap, size);
                 swap(self, *index, rect, widest);
+            }
+            // One edge for the whole column, or none of it moves.
+            let edge = if right {
+                members.iter().map(|index| self.spots[*index].rect.left).fold(f64::MIN, f64::max)
+            } else {
+                members.iter().map(|index| self.spots[*index].rect.right).fold(f64::MAX, f64::min)
+            };
+            let (before_spots, before_lines) = (self.spots.clone(), self.lines.clone());
+            for index in &members {
+                let old = self.spots[*index];
+                let left = if right { edge } else { edge - old.rect.width() };
+                let rect = Rect::sized(left, old.rect.top, old.rect.width(), old.rect.height());
+                self.lines[*index] = self.line(*index, &rect, side, old.turn);
+                self.spots[*index] = Spot { rect, ..old };
+            }
+            let fits = members.iter().all(|index| {
+                let spot = self.spots[*index];
+                self.free(*index, &spot.rect, side, spot.turn)
+                    && self.covering(*index, &spot.rect, side, spot.turn) <= before_spots[*index].over
+            });
+            if fits {
+                for index in &members {
+                    let spot = self.spots[*index];
+                    self.spots[*index].over = self.covering(*index, &spot.rect, side, spot.turn);
+                }
+            } else {
+                self.spots = before_spots;
+                self.lines = before_lines;
             }
             // Those that fill most of the column's width take all of it; a
             // short one stays as short as its text.
@@ -1010,6 +1157,8 @@ pub struct Caption {
     pub mask: TextMask,
     /// The side of the target it is on.
     pub side: Side,
+    /// Where its line turns, when it is an elbow.
+    pub turn: Turn,
 }
 
 /// One annotation on screen.
@@ -1295,7 +1444,7 @@ impl Item {
     /// straight, or a right-angle elbow (see `connector`). None when they touch.
     pub fn leader(&self) -> Option<Vec<(f64, f64)>> {
         let caption = self.caption.as_ref()?;
-        connector(caption.side, &caption.rect, &self.reach(), self.center(), self.scale)
+        connector(caption.side, caption.turn, &caption.rect, &self.reach(), self.center(), self.scale)
     }
 
     /// Everything it draws, for sizing the overlay.
@@ -1496,6 +1645,9 @@ pub struct Summary {
     pub drawn: Vec<(String, String)>,
     /// Ids whose caption found no free place.
     pub crowded: Vec<String>,
+    /// Ids whose caption or line lies over a control or another shape,
+    /// because no place clear of them was left.
+    pub in_the_way: Vec<String>,
     pub on_screen: usize,
     pub draw_in: Duration,
     pub expire: Option<Duration>,
@@ -1748,8 +1900,10 @@ impl Scene {
         for ((index, ..), spot) in wording.iter().zip(placed) {
             if !spot.clean {
                 summary.crowded.push(added[*index].id.clone());
+            } else if !spot.clear {
+                summary.in_the_way.push(added[*index].id.clone());
             }
-            added[*index].caption = Some(Caption { rect: spot.rect, mask: spot.mask, side: spot.side });
+            added[*index].caption = Some(Caption { rect: spot.rect, mask: spot.mask, side: spot.side, turn: spot.turn });
         }
         summary.draw_in = if self.instant {
             Duration::ZERO
@@ -1801,6 +1955,12 @@ impl Summary {
         for note in &self.notes {
             text.push(' ');
             text.push_str(note);
+        }
+        if !self.in_the_way.is_empty() {
+            text.push_str(&format!(
+                " No clear path was left for the caption of {}: it or its line lies over a control or a shape beside its target — pass another side, shorten the text, or annotate fewer things at once.",
+                self.in_the_way.join(", ")
+            ));
         }
         if !self.crowded.is_empty() {
             text.push_str(&format!(
@@ -2416,7 +2576,7 @@ mod tests {
     }
 
     fn line_of(ask: &CaptionAsk, spot: &Placed) -> Vec<(f64, f64)> {
-        connector(spot.side, &spot.rect, &ask.reach, ask.center, ask.scale).unwrap_or_default()
+        connector(spot.side, spot.turn, &spot.rect, &ask.reach, ask.center, ask.scale).unwrap_or_default()
     }
 
     /// The rules every layout keeps: on the display, off its own target, no
@@ -3317,6 +3477,129 @@ mod tests {
         let element = Rect::new(897.0, 194.0, 986.0, 470.0);
         add_among(&mut scene, vec![(spec("highlight", json!({})), element)], &buttons, now);
         assert_eq!(scene.items[0].target, element);
+    }
+
+    /// The parts of a caption's line, as the rectangles the ink fills.
+    fn line_parts(item: &Item) -> Vec<Rect> {
+        let line = item.leader().unwrap_or_default();
+        for pair in line.windows(2) {
+            assert!(pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1, "{}'s line slants: {line:?}", item.id);
+        }
+        line.windows(2).map(|pair| Rect::new(pair[0].0, pair[0].1, pair[1].0, pair[1].1).inflate(2.25)).collect()
+    }
+
+    // Zeron's Plugins page: three rows, each a toggle with a small disabled
+    // trash button 15 px to its right, highlighted with captions asked for
+    // on the right. The lines ran straight over the trash buttons, one
+    // caption sat on top of one, and the three started at three different x.
+    #[test]
+    fn captions_beside_a_column_of_toggles_clear_the_controls_next_to_them() {
+        let now = Instant::now();
+        let rows = toggles(3, 60.0);
+        let trash: Vec<Rect> = rows.iter().map(|toggle| Rect::sized(toggle.right + 15.0, toggle.top, 24.0, 24.0)).collect();
+        let content: Vec<Rect> = rows.iter().chain(&trash).copied().collect();
+        let texts = [
+            "Git: i comandi e la cronologia del repository, sempre attivo perch\u{e9} fa parte di Zeron.",
+            "GitHub: richieste di pull, issue e controlli del repository collegato a questa cartella.",
+            "Parallax scenes: sfondi animati per la finestra, da scegliere nella pagina dei temi.",
+        ];
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let specs = rows.iter().zip(texts).map(|(row, text)| (spec("highlight", json!({ "text": text, "side": "right" })), *row)).collect();
+        let summary = add_among(&mut scene, specs, &content, now);
+        let captions: Vec<&Caption> = scene.items.iter().map(|item| item.caption.as_ref().expect("a caption")).collect();
+        for (index, item) in scene.items.iter().enumerate() {
+            let caption = captions[index];
+            assert_eq!(caption.side, Side::Right, "{}", item.id);
+            // Neither the caption nor its line is over a trash button or a toggle.
+            for control in &content {
+                assert_eq!(caption.rect.overlap(control), 0.0, "{}'s caption covers a control: {:?}", item.id, caption.rect);
+                if *control != rows[index] {
+                    for part in line_parts(item) {
+                        assert_eq!(part.overlap(control), 0.0, "{}'s line crosses a control: {:?}", item.id, item.leader());
+                    }
+                }
+            }
+            for other in &captions[index + 1..] {
+                assert_eq!(caption.rect.overlap(&other.rect), 0.0, "captions overlap");
+            }
+        }
+        // One tidy column: the same left edge, past the trash buttons, and the same width.
+        assert!(captions.iter().all(|caption| caption.rect.left == captions[0].rect.left), "{:?}", captions.iter().map(|c| c.rect.left).collect::<Vec<_>>());
+        assert!(captions[0].rect.left > trash[0].right);
+        assert!(captions.iter().all(|caption| caption.rect.width() == captions[0].rect.width()));
+        // Each line steps round the trash button with a right-angle elbow.
+        assert!(scene.items.iter().all(|item| item.leader().is_some_and(|line| line.len() == 4)));
+        assert!(summary.in_the_way.is_empty() && summary.crowded.is_empty(), "{}", summary.text());
+        // With no side asked for, the free side is simpler: straight lines on the left.
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let specs = rows.iter().zip(texts).map(|(row, text)| (spec("highlight", json!({ "text": text })), *row)).collect();
+        add_among(&mut scene, specs, &content, now);
+        for item in &scene.items {
+            let caption = item.caption.as_ref().unwrap();
+            assert_eq!((caption.side, item.leader().unwrap().len()), (Side::Left, 2), "{}", item.id);
+        }
+        let lefts: Vec<f64> = scene.items.iter().map(|item| item.caption.as_ref().unwrap().rect.right).collect();
+        assert!(lefts.iter().all(|right| *right == lefts[0]), "{lefts:?}");
+    }
+
+    // The three captions started at x = 1546, 1498 and 1386: each as far out
+    // as its own row needed.
+    #[test]
+    fn a_column_of_captions_starts_at_one_edge() {
+        let now = Instant::now();
+        let rows = toggles(3, 60.0);
+        // A small button beside the first toggle, a wide one beside the second, nothing beside the third.
+        let beside = [Rect::sized(1059.0, 200.0, 24.0, 24.0), Rect::sized(1059.0, 260.0, 60.0, 24.0)];
+        let content: Vec<Rect> = rows.iter().chain(&beside).copied().collect();
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let specs = rows
+            .iter()
+            .zip(["Il primo.", "Il secondo.", "Il terzo."])
+            .map(|(row, text)| (spec("highlight", json!({ "text": text, "side": "right" })), *row))
+            .collect();
+        let summary = add_among(&mut scene, specs, &content, now);
+        let captions: Vec<&Caption> = scene.items.iter().map(|item| item.caption.as_ref().unwrap()).collect();
+        // All on the right, starting where the furthest had to: past the wide button.
+        assert!(captions.iter().all(|caption| caption.side == Side::Right));
+        assert!(captions.iter().all(|caption| caption.rect.left == captions[0].rect.left), "{:?}", captions.iter().map(|c| c.rect.left).collect::<Vec<_>>());
+        assert!(captions[0].rect.left > beside[1].right, "{:?}", captions[0].rect);
+        for (index, item) in scene.items.iter().enumerate() {
+            for control in &content {
+                assert_eq!(captions[index].rect.overlap(control), 0.0, "{}'s caption covers a control", item.id);
+                if *control != rows[index] {
+                    for part in line_parts(item) {
+                        assert_eq!(part.overlap(control), 0.0, "{}'s line crosses a control: {:?}", item.id, item.leader());
+                    }
+                }
+            }
+        }
+        // The third, with nothing beside it, keeps its straight line, only longer.
+        assert_eq!(scene.items[2].leader().unwrap().len(), 2);
+        assert!(summary.in_the_way.is_empty(), "{}", summary.text());
+    }
+
+    // A key in the middle of a keypad: every way out crosses another key.
+    #[test]
+    fn the_result_says_when_no_clear_path_is_left() {
+        let now = Instant::now();
+        let mut keys = Vec::new();
+        for row in 0..5 {
+            for column in 0..4 {
+                keys.push(Rect::sized(800.0 + 82.0 * f64::from(column), 400.0 + 54.0 * f64::from(row), 78.0, 50.0));
+            }
+        }
+        let keypad = keys.iter().fold(keys[0], |all, key| all.union(key));
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let summary = add_among(&mut scene, vec![(spec("highlight", json!({ "text": "Il cinque." })), keys[9])], &keys, now);
+        let caption = scene.items[0].caption.as_ref().unwrap();
+        // The caption itself is clear of the keys; its line has to cross one.
+        assert_eq!(caption.rect.overlap(&keypad), 0.0, "{:?}", caption.rect);
+        assert_eq!(summary.in_the_way, ["a1"]);
+        assert!(summary.text().contains("No clear path was left for the caption of a1"), "{}", summary.text());
+        // A key on the edge has one.
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let summary = add_among(&mut scene, vec![(spec("highlight", json!({ "text": "Il sei." })), keys[11])], &keys, now);
+        assert!(summary.in_the_way.is_empty(), "{}", summary.text());
     }
 
     #[test]
