@@ -85,6 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: swift build -c release
+      - run: swift test
       - name: run_steps over stdio
         working-directory: .
         run: node scripts/run-steps.test.mjs macos/.build/release/leadhand
@@ -123,4 +124,5 @@ jobs:
       - run: node scripts/build-extension.test.mjs
       - run: node scripts/check-tool-parity.mjs
       - run: node scripts/tool-defs.mjs --check
-      - run: node --check npm/bin/leadhand.js
+      # The launcher package.json names, whatever it is called.
+      - run: node --check "npm/$(node -p 'Object.values(require("./npm/package.json").bin)[0]')"
