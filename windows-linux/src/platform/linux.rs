@@ -42,6 +42,10 @@ const BUTTON_SCROLL_RIGHT: u8 = 7;
 /// How long a pointer rests on its target before a button press.
 const POINTER_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// How long an app gets to read the keys sent to it before a keycode borrowed
+/// for them means something else again.
+const KEYS_READ: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// How much of the front app is searched for a focused password field before
 /// text is typed without an element: enough for ordinary windows, without
 /// holding up every type_text in an app with a huge tree.
@@ -337,10 +341,7 @@ impl LinuxDesktop {
         // Reading one app is quicker than reading them all, but a minimal
         // window manager may not say which is in front: then all are searched,
         // as only one element on the desktop has the focus.
-        let front = apps::list_apps()
-            .ok()
-            .and_then(|apps| apps.into_iter().find(|app| app.frontmost))
-            .map_or(0, |app| app.pid);
+        let front = Self::front_pid();
         if front != 0 {
             let in_front: Vec<ElementRef> =
                 applications.iter().filter(|app| self.pid_for_bus(&app.bus) == front).cloned().collect();
@@ -403,6 +404,62 @@ impl LinuxDesktop {
         .map_err(|error| DesktopError::new(format!("element cannot take focus: {error}")))?;
         block_on(component.grab_focus())
             .map_err(|error| DesktopError::new(format!("focus refused: {error}")))
+    }
+
+    fn has_focus(&self, element: &ElementRef) -> bool {
+        self.proxy(element)
+            .ok()
+            .and_then(|proxy| block_on(proxy.get_state()).ok())
+            .is_some_and(|state| state.contains(State::Focused))
+    }
+
+    /// The pid of the app in front; 0 when the window manager does not say.
+    fn front_pid() -> u32 {
+        apps::list_apps().ok().and_then(|apps| apps.into_iter().find(|app| app.frontmost)).map_or(0, |app| app.pid)
+    }
+
+    /// Put the keyboard focus in a field for keys to follow, with the caret
+    /// where it was. Keys go to whatever has the focus, and a Return in the
+    /// wrong window can send or confirm something there, so the field has to
+    /// say it has it before any is sent.
+    fn focus_for_keys(&self, id: u32, element: &ElementRef) -> Result<()> {
+        let pid = self.pid_for_bus(&element.bus);
+        let ready = || {
+            let front = Self::front_pid();
+            (front == 0 || pid == 0 || front == pid) && self.has_focus(element)
+        };
+        if ready() {
+            return Ok(());
+        }
+        crate::policy::check_foreground("type a line break as the Return key, which only reaches the window in front")?;
+        // Taking the focus selects all of a GTK entry's text, and the first
+        // key would then replace it: put the caret back afterwards.
+        let caret = self.caret_offset(element).ok();
+        let settled = || {
+            (0..15).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                ready()
+            })
+        };
+        let _ = self.grab_focus(element);
+        if !settled() {
+            if pid != 0 {
+                let _ = self.raise_x11_window(pid);
+            }
+            let _ = self.grab_focus(element);
+            if !settled() {
+                return Err(DesktopError::new(format!(
+                    "e{id} did not take the keyboard focus, so nothing was typed: the text has a line break, which is \
+                     typed as Return — click the field first, or use set_value"
+                )));
+            }
+        }
+        if let Some(caret) = caret
+            && let Ok(text) = self.text_proxy(element)
+        {
+            let _ = block_on(text.set_caret_offset(caret));
+        }
+        Ok(())
     }
 
     /// Raise and focus a window via EWMH `_NET_ACTIVE_WINDOW` + X11 focus.
@@ -839,69 +896,76 @@ impl LinuxDesktop {
         Ok(())
     }
 
-    /// Type one character, remapping a scratch keycode when the current layout
-    /// cannot produce it. This is how xdotool handles accented and non-Latin
-    /// text, and without it typing would silently drop characters.
-    fn type_char(&self, character: char) -> Result<()> {
+    /// Type characters as keys. One the current layout cannot produce is put on
+    /// a keycode the layout leaves empty, as xdotool does for accented and
+    /// non-Latin text; without that, typing would silently drop it.
+    ///
+    /// The borrowed keycodes are handed back only once the text is typed and
+    /// the app has had time to read it. An app looks a key up in the mapping
+    /// when it gets to the event, not as it was when the key was sent: handed
+    /// back right after the press, "perché" arrived as "perch".
+    fn type_characters(&self, characters: impl Iterator<Item = char>) -> Result<()> {
+        let mut borrowed: Vec<Keycode> = Vec::new();
+        let mut typed = Ok(());
+        for character in characters {
+            typed = self.type_character(character, &mut borrowed);
+            if typed.is_err() {
+                break;
+            }
+            // xdotool uses the same default gap; typing flat out makes some
+            // toolkits coalesce or drop events.
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        // Also after a failure, or the user's keyboard keeps our mapping.
+        let returned = self.return_keycodes(&mut borrowed);
+        typed.and(returned)
+    }
+
+    fn type_character(&self, character: char, borrowed: &mut Vec<Keycode>) -> Result<()> {
         let keysym = char_to_keysym(character);
+        // Finds a character already borrowed for as well.
         if let Some((keycode, shift)) = self.keycode_for(keysym)? {
             return self.tap_keycode(keycode, shift);
         }
-
-        let (connection, _) = self.x11()?;
-        let (mapping, first) = self.keyboard_mapping()?;
-        let per = mapping.keysyms_per_keycode as usize;
-        // A keycode whose every slot is NoSymbol is free to borrow.
-        let scratch = mapping
-            .keysyms
-            .chunks(per)
-            .position(|chunk| chunk.iter().all(|symbol| *symbol == 0))
-            .map(|index| first + index as u8)
-            .ok_or_else(|| {
-                DesktopError::new(format!(
-                    "'{character}' is not on the current keyboard layout and no spare keycode is free"
-                ))
-            })?;
-
-        let replacement = vec![keysym; per];
-        let remap = connection
-            .change_keyboard_mapping(1, scratch, per as u8, &replacement)
-            .map_err(|error| DesktopError::new(format!("could not remap keycode: {error}")))
-            .and_then(|cookie| {
-                cookie
-                    .check()
-                    .map_err(|error| DesktopError::new(format!("could not remap keycode: {error}")))
-            })
-            .and_then(|()| {
-                connection
-                    .flush()
-                    .map_err(|error| DesktopError::new(format!("X11 flush failed: {error}")))
-            });
-
-        let result = remap.and_then(|()| self.tap_keycode(scratch, false));
-
-        // Always hand the keycode back, even if the tap failed, or the user's
-        // keyboard keeps our borrowed mapping. Surface cleanup failures after
-        // the tap result so a successful type never leaves a remapped key.
-        let cleared = vec![0u32; per];
-        let restore = connection
-            .change_keyboard_mapping(1, scratch, per as u8, &cleared)
-            .map_err(|error| DesktopError::new(format!("could not restore keycode: {error}")))
-            .and_then(|cookie| {
-                cookie
-                    .check()
-                    .map_err(|error| DesktopError::new(format!("could not restore keycode: {error}")))
-            })
-            .and_then(|()| {
-                connection
-                    .flush()
-                    .map_err(|error| DesktopError::new(format!("X11 flush failed: {error}")))
-            });
-        match (result, restore) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(tap), _) => Err(tap),
-            (Ok(()), Err(cleanup)) => Err(cleanup),
+        let (mut mapping, first) = self.keyboard_mapping()?;
+        let per = mapping.keysyms_per_keycode;
+        if spare_keycode(&mapping.keysyms, per, first).is_none() && !borrowed.is_empty() {
+            self.return_keycodes(borrowed)?;
+            mapping = self.keyboard_mapping()?.0;
         }
+        let keycode = spare_keycode(&mapping.keysyms, per, first).ok_or_else(|| {
+            DesktopError::new(format!(
+                "'{character}' is not on the current keyboard layout and no spare keycode is free"
+            ))
+        })?;
+        // Noted first: a mapping that failed halfway is handed back too.
+        borrowed.push(keycode);
+        self.map_keycode(keycode, &vec![keysym; per as usize])?;
+        self.tap_keycode(keycode, false)
+    }
+
+    /// Hand borrowed keycodes back, empty as they were.
+    fn return_keycodes(&self, borrowed: &mut Vec<Keycode>) -> Result<()> {
+        if borrowed.is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(KEYS_READ);
+        let per = self.keyboard_mapping()?.0.keysyms_per_keycode as usize;
+        let mut returned = Ok(());
+        for keycode in borrowed.drain(..) {
+            returned = self.map_keycode(keycode, &vec![0u32; per]).and(returned);
+        }
+        returned
+    }
+
+    fn map_keycode(&self, keycode: Keycode, keysyms: &[u32]) -> Result<()> {
+        let failed = |error: String| DesktopError::new(format!("could not remap keycode: {error}"));
+        let (connection, _) = self.x11()?;
+        connection
+            .change_keyboard_mapping(1, keycode, keysyms.len() as u8, keysyms)
+            .map_err(|error| failed(error.to_string()))?
+            .check()
+            .map_err(|error| failed(error.to_string()))
     }
 
     /// `clip` is the visible part of the window and the scroll containers
@@ -1343,6 +1407,37 @@ fn focus_in_password<T>(roots: Vec<T>, limit: usize, mut read: impl FnMut(&T) ->
         waiting.extend(node.children.into_iter().rev());
     }
     false
+}
+
+/// A keycode the layout leaves empty (every slot is NoSymbol), free to borrow.
+fn spare_keycode(keysyms: &[u32], per_keycode: u8, first: Keycode) -> Option<Keycode> {
+    let index = keysyms.chunks(usize::from(per_keycode).max(1)).position(|slots| slots.iter().all(|symbol| *symbol == 0))?;
+    first.checked_add(u8::try_from(index).ok()?)
+}
+
+/// How type_text gives text to an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypingRoute {
+    /// Inserted through AT-SPI, which needs no focus.
+    Insert,
+    /// Inserted too, though its line breaks should have been keys.
+    InsertBreaks,
+    /// Typed with the keyboard.
+    Keys,
+}
+
+/// A line break is typed as Return, which submits a form or sends a message.
+/// Inserted as text it did neither: a one-line field kept or dropped it, and
+/// the tool said it had typed it. So such text goes by the keyboard wherever
+/// keys can reach the element (`keys_reach`, asked only when it matters).
+fn typing_route(text: &str, keys_reach: impl FnOnce() -> bool) -> TypingRoute {
+    if !text.contains(['\n', '\r']) {
+        TypingRoute::Insert
+    } else if keys_reach() {
+        TypingRoute::Keys
+    } else {
+        TypingRoute::InsertBreaks
+    }
 }
 
 /// The characters of `text` to press keys for: all of them, except that the
@@ -2030,21 +2125,33 @@ impl Desktop for LinuxDesktop {
         self.ensure_accessibility();
         // With a target element, write through AT-SPI: it does not depend on
         // which window the compositor considers focused, so it is reliable where
-        // synthetic keys are not.
+        // synthetic keys are not. Text with a line break is typed instead.
         if let Some(id) = element {
             let reference = self.element(id)?;
             if self.refuses_secure_input(&reference) {
                 let _ = self.grab_focus(&reference);
                 return Ok(super::secure_field_handback(id));
             }
-            if self.insert_text(&reference, text, false).is_ok() {
-                return Ok(format!("typed {} characters into e{id}", text.chars().count()));
+            let route = typing_route(text, || !crate::capture::on_wayland() || self.element_is_x11_backed(&reference));
+            if route != TypingRoute::Keys && self.insert_text(&reference, text, false).is_ok() {
+                let note = if route == TypingRoute::InsertBreaks {
+                    " — its line breaks went in as text: no Return key reaches a native Wayland app, so nothing was \
+                     submitted; press the form's button if it has one"
+                } else {
+                    ""
+                };
+                return Ok(format!("typed {} characters into e{id}{note}", text.chars().count()));
             }
             // Fall back to focusing and using the keyboard. Only click when
             // focus failed — clicking a focused field can move the caret.
             // On Wayland, never use coordinate clicks for native clients
             // (bounds are window-relative). XWayland still has absolute geometry.
-            let focused = self.grab_focus(&reference).unwrap_or(false);
+            let focused = if route == TypingRoute::Keys {
+                self.focus_for_keys(id, &reference)?;
+                true
+            } else {
+                self.grab_focus(&reference).unwrap_or(false)
+            };
             if !focused {
                 if crate::capture::on_wayland() && !self.element_is_x11_backed(&reference) {
                     return Err(DesktopError::new(format!(
@@ -2090,12 +2197,7 @@ impl Desktop for LinuxDesktop {
             let _ = connection.get_input_focus().and_then(|cookie| Ok(cookie.reply()));
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
-        for character in typed_characters(text) {
-            self.type_char(character)?;
-            // xdotool uses the same default gap; typing flat out makes some
-            // toolkits coalesce or drop events.
-            std::thread::sleep(std::time::Duration::from_millis(12));
-        }
+        self.type_characters(typed_characters(text))?;
         Ok(format!("typed {} characters", text.chars().count()))
     }
 
@@ -2263,8 +2365,27 @@ impl Desktop for LinuxDesktop {
 mod tests {
     use super::{
         char_to_keysym, focus_in_password, insert_length, match_application, modifier_keysym, named_keysym,
-        to_xtest_coord, truncate, typed_characters, ElementRef, FocusNode,
+        spare_keycode, to_xtest_coord, truncate, typed_characters, typing_route, ElementRef, FocusNode, TypingRoute,
     };
+
+    #[test]
+    fn only_a_keycode_with_no_symbol_at_all_is_borrowed() {
+        // Two symbols a keycode, from 8: a/A, shift-only, empty, empty.
+        assert_eq!(spare_keycode(&[0x61, 0x41, 0, 0x42, 0, 0, 0, 0], 2, 8), Some(10));
+        assert_eq!(spare_keycode(&[0x61, 0x41], 2, 8), None);
+        assert_eq!(spare_keycode(&[], 0, 8), None);
+    }
+
+    // "query\n" by element id was inserted whole, so the search never ran.
+    #[test]
+    fn text_with_a_line_break_goes_by_the_keyboard_where_keys_arrive() {
+        for text in ["query\n", "one\r\ntwo", "\r"] {
+            assert_eq!(typing_route(text, || true), TypingRoute::Keys, "{text:?}");
+            assert_eq!(typing_route(text, || false), TypingRoute::InsertBreaks, "{text:?}");
+        }
+        // Anything else needs no focus, and does not ask about keys.
+        assert_eq!(typing_route("perché\tno", || panic!("not asked")), TypingRoute::Insert);
+    }
 
     #[test]
     fn mixed_accessibility_listing_keeps_x11_windows_and_correct_focus() {

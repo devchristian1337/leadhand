@@ -67,6 +67,15 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: .
         run: node scripts/mcp-protocol.test.mjs windows-linux/target/debug/leadhand.exe
+      - name: typing into real GTK windows (X11)
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth openbox x11-xserver-utils dbus dbus-x11 at-spi2-core libatk-adaptor python3-gi gir1.2-gtk-3.0
+          cargo build --locked --manifest-path windows-linux/Cargo.toml
+          timeout 300 dbus-run-session -- xvfb-run -a sh -c \
+            'openbox & sleep 1; exec node scripts/linux-input.test.mjs windows-linux/target/debug/leadhand'
       - name: browser tools end to end (real Chrome)
         if: runner.os == 'Linux'
         working-directory: .
