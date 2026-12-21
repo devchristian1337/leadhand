@@ -24,7 +24,7 @@ pub fn browser_control_enabled() -> bool {
 }
 
 /// Returned in the `initialize` result; identical in the Swift server.
-pub const SERVER_INSTRUCTIONS: &str = "Leadhand operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. When the person asks to be shown or taught how a task is done, rather than to have it done, teach it in one of two ways (ask which when it is not clear). Demonstrate, when they want to watch you do it: before each step call point_at on its target with a label naming the step, such as 2/5 Press +, and wait read with a few seconds, then perform the step; a run_steps list can alternate the two. If the person presses the target themselves while its caption is up, point_at fails and says so, which stops the list: that step is done, so read the app and go on from the next one without repeating it. Guide, when they want to do it themselves: call point_at with the label, wait click and return_state, which returns once they click the target, with the app's new state and its fresh ids, then point at the next step (every read replaces all earlier ids, so take the next target's id from that state, never from an older read); for a step that is typed rather than clicked, point at the field and use wait_for to see their result. Send no input of your own during a guided task. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call; on launch_app it returns the new app's state, so a task starts with one call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. Every call costs a round trip, so put a whole known flow in one run_steps: name the app on the first press_key or type_text (app), wait with a wait_for step instead of a separate call, and pass return_state with state_query to get the result back with it. On Windows an app brought forward for keys stays in front until the run_steps list ends, then the user's window comes back: a menu, command palette or popup closes when its window loses the foreground, so the keys that open one and the keys that follow belong in the same list (or after activate_app). For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf.";
+pub const SERVER_INSTRUCTIONS: &str = "Leadhand operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. When the person asks to be shown or taught how a task is done, rather than to have it done, teach it in one of two ways (ask which when it is not clear). Demonstrate, when they want to watch you do it: before each step call point_at on its target with a label naming the step, such as 2/5 Press +, and wait read with a few seconds, then perform the step; a run_steps list can alternate the two. If the person presses the target themselves while its caption is up, point_at fails and says so, which stops the list: that step is done, so read the app and go on from the next one without repeating it. Guide, when they want to do it themselves: call point_at with the label, wait click and return_state, which returns once they click the target, with the app's new state and its fresh ids, then point at the next step (every read replaces all earlier ids, so take the next target's id from that state, never from an older read); for a step that is typed rather than clicked, point at the field and use wait_for to see their result. Send no input of your own during a guided task. When the person asks to have a screen, a page or an app explained (what its settings or controls are for) rather than to be taught a task, annotate the whole visible screen instead of captioning its items one by one: read it with get_app_state, then make one annotate call with a highlight, circle or badge and a short text on each thing worth explaining, so every caption stays up together like a labelled diagram, and say more with speak when they want it told aloud. What is below the fold is otherwise missed: scroll each page or list to its end (scroll with its element_id), and after every scroll read the app again and annotate that screenful, since annotations go when their content scrolls; do the same for each tab or section, and clear the annotations when you are done. Where annotate is not available (its error says so), use point_at with a label on each item instead. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call; on launch_app it returns the new app's state, so a task starts with one call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. Every call costs a round trip, so put a whole known flow in one run_steps: name the app on the first press_key or type_text (app), wait with a wait_for step instead of a separate call, and pass return_state with state_query to get the result back with it. On Windows an app brought forward for keys stays in front until the run_steps list ends, then the user's window comes back: a menu, command palette or popup closes when its window loses the foreground, so the keys that open one and the keys that follow belong in the same list (or after activate_app). For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf.";
 
 /// Whether a tool only looks (annotated readOnlyHint). The Escape-twice stop
 /// lets these run and refuses everything else.
@@ -496,6 +496,10 @@ fn all_tool_defs() -> Value {
                         "minimum": 0,
                         "maximum": 5000,
                         "description": "With live: how long to wait for the screen to change, in milliseconds (default 1000, maximum 5000)."
+                    },
+                    "annotations": {
+                        "type": "boolean",
+                        "description": "Include what annotate has drawn (default false: captures leave annotations out). The call first waits for them to finish drawing in. With app the capture is then taken from the screen, so anything in front of that window shows too. Windows only."
                     }
                 }
             },
@@ -905,6 +909,121 @@ fn all_tool_defs() -> Value {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "annotate",
+            "description": "Draw a labelled diagram over the screen to explain what is on it: several annotations in one call, each anchored to an element from the latest get_app_state or to screen coordinates, all staying on screen together until cleared, so a screen is explained whole instead of one caption at a time (point_at). Kinds: highlight (a rounded outline around the target), circle (an ellipse around it), badge (a numbered disc on its corner), arrow (from the target to to_element_id, or to to_x and to_y) and caption (text beside the target with an arrow to it). Any kind can carry text, which becomes a caption beside it joined by a leader line. Captions wrap and are laid out automatically in the free space beside their targets (or on the side you pass), so they cover neither each other nor what they describe. A later call adds to what is up, so a diagram can be built step by step; within a call the annotations draw in one after another, traced like a pen (not when the system's reduce-motion setting is on). Remove them with clear ([\"all\"], or ids or a group), or let them expire with seconds. They also go by themselves when their window moves, is resized, minimized or closed, or when its content scrolls (read the app again and annotate the new screenful), are hidden while another app's window covers their target, and end with the server or when the user presses Escape twice. Sends no input, takes no clicks and never moves the user's pointer. An element is placed by its bounds alone, so one that click refuses as covered can still be annotated. screenshot and get_app_state leave the annotations out; pass annotations: true to screenshot to check the result. Windows only so far: on macOS and Linux it returns an error, and point_at with a label is the way to show one place at a time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "annotations": {
+                        "type": "array",
+                        "description": "The annotations to add, in the order they draw in: at most 20 a call, and 60 on screen",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["highlight", "circle", "badge", "arrow", "caption"],
+                                    "description": "What to draw: highlight (outline around the target), circle (ellipse around it), badge (numbered disc on its corner), arrow (from the target to to_element_id or to_x and to_y), caption (text beside the target with an arrow to it)"
+                                },
+                                "element_id": {
+                                    "type": "string",
+                                    "description": "Element id from the most recent get_app_state snapshot, e.g. e12: the target. Give element_id, or x and y, or a rectangle, not several"
+                                },
+                                "x": {
+                                    "type": "number",
+                                    "description": "Screen x coordinate in points of a point to mark, used together with y when no element_id is given"
+                                },
+                                "y": {
+                                    "type": "number",
+                                    "description": "Screen y coordinate in points, used together with x"
+                                },
+                                "x0": {
+                                    "type": "number",
+                                    "description": "Left edge of a screen rectangle to mark instead of an element or a point, used together with y0, x1 and y1"
+                                },
+                                "y0": {
+                                    "type": "number",
+                                    "description": "Top edge of the rectangle"
+                                },
+                                "x1": {
+                                    "type": "number",
+                                    "description": "Right edge of the rectangle"
+                                },
+                                "y1": {
+                                    "type": "number",
+                                    "description": "Bottom edge of the rectangle"
+                                },
+                                "text": {
+                                    "type": "string",
+                                    "description": "Caption shown beside the target (at most 200 characters, wrapped). Required for caption, optional for every other kind"
+                                },
+                                "side": {
+                                    "type": "string",
+                                    "enum": ["auto", "left", "right", "above", "below"],
+                                    "description": "Which side of the target the caption goes on (default auto: the nearest side with free space)"
+                                },
+                                "to_element_id": {
+                                    "type": "string",
+                                    "description": "arrow: the element it points to"
+                                },
+                                "to_x": {
+                                    "type": "number",
+                                    "description": "arrow: screen x coordinate it points to, used together with to_y when no to_element_id is given"
+                                },
+                                "to_y": {
+                                    "type": "number",
+                                    "description": "arrow: screen y coordinate it points to"
+                                },
+                                "number": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 999,
+                                    "description": "badge: the number shown (default: counts up from 1 across calls)"
+                                },
+                                "color": {
+                                    "type": "string",
+                                    "description": "white (default, like the agent pointer), black, red, orange, yellow, green, blue, purple, pink, teal, or a hex colour such as #ff9f0a"
+                                },
+                                "id": {
+                                    "type": "string",
+                                    "description": "A name for this annotation, to clear or replace it later (default a1, a2, and so on; the result lists them). An annotation given the id of one that is up replaces it"
+                                }
+                            },
+                            "required": ["kind"]
+                        }
+                    },
+                    "clear": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Remove annotations before adding: their ids or group names, or [\"all\"] for everything. Can be given alone"
+                    },
+                    "group": {
+                        "type": "string",
+                        "description": "A name for this call's annotations, so that clear can remove them together"
+                    },
+                    "seconds": {
+                        "type": "number",
+                        "description": "Remove this call's annotations by themselves after this many seconds (default: they stay until cleared; maximum 3600)"
+                    },
+                    "stagger_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "Pause between one annotation starting to draw and the next, in milliseconds (default 300; 0 draws them together)"
+                    }
+                }
+            },
+            "annotations": {
+                "title": "Annotate",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
                 "openWorldHint": false
             }
         },
@@ -2561,12 +2680,12 @@ mod tests {
         for name in ["screenshot", "get_app_state", "wait", "point_at", "browser_snapshot"] {
             assert!(super::is_read_only(name), "{name} should be read-only");
         }
-        for name in ["click", "type_text", "run_steps", "browser_click", "nope"] {
+        for name in ["click", "type_text", "run_steps", "annotate", "browser_click", "nope"] {
             assert!(!super::is_read_only(name), "{name} should not be read-only");
         }
     }
 
-    /// The macOS server advertises exactly these 60 tools. Drifting apart would
+    /// The macOS server advertises exactly these 61 tools. Drifting apart would
     /// silently give a model different capabilities per platform.
     #[test]
     fn advertises_the_macos_tool_surface() {
@@ -2578,7 +2697,7 @@ mod tests {
             .map(|tool| tool["name"].as_str().expect("tool has a name"))
             .collect();
 
-        assert_eq!(names.len(), 60, "tool count drifted from the macOS server");
+        assert_eq!(names.len(), 61, "tool count drifted from the macOS server");
         for expected in [
             "list_apps",
             "get_app_state",
@@ -2596,6 +2715,7 @@ mod tests {
             "zoom",
             "hover",
             "point_at",
+            "annotate",
             "quit_app",
             "wait_for",
             "perform_action",

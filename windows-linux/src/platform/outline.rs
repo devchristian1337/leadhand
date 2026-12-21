@@ -201,6 +201,25 @@ pub fn check_fresh(id: u32, recorded: &Fingerprint, current: Option<&Fingerprint
 /// Coordinate actions cannot reach a minimized window: its controls sit far
 /// off screen, so a click there would land on something else. Names the tool
 /// that restores it: "restore it" alone left the agent to guess which.
+/// Whether an element that UI Automation's hit test answered with is an
+/// empty layer over its whole window, not something in front of the target:
+/// it has no children and covers the window's client area (95% of it or
+/// more). An app can keep such a layer above its content, for dialogs it is
+/// not showing at the moment, and its hit test then names the layer at every
+/// point: Zeron answered with an empty dialog "Zeron" for each of its
+/// controls, so every click, scroll and point_at by element id was refused as
+/// "covered". A real dialog or sheet has content, and a sticky header or the
+/// pane a scrolled-away element sits in does not span the window.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn empty_window_layer(hit: &Bounds, childless: bool, client: &Bounds) -> bool {
+    if !childless || !client.has_area() {
+        return false;
+    }
+    let width = (hit.x + hit.width).min(client.x + client.width) - hit.x.max(client.x);
+    let height = (hit.y + hit.height).min(client.y + client.height) - hit.y.max(client.y);
+    width > 0.0 && height > 0.0 && width * height >= 0.95 * client.width * client.height
+}
+
 pub fn minimized_error(id: u32) -> DesktopError {
     DesktopError::new(format!(
         "e{id} is in a minimized window — restore it with activate_app (its ids stay valid), or use an action that works through accessibility"
@@ -440,6 +459,28 @@ pub fn truncate_value(value: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    // A hit test that names an empty layer over the whole window says nothing
+    // about what is at the point; anything smaller, or with content, does.
+    #[test]
+    fn an_empty_layer_over_the_whole_window_does_not_cover_its_elements() {
+        use super::{Bounds, empty_window_layer};
+        let client = Bounds::new(0.0, 0.0, 1920.0, 1032.0);
+        // Zeron's empty dialog "Zeron", the last child of its window.
+        assert!(empty_window_layer(&Bounds::new(0.0, 0.0, 1920.0, 1032.0), true, &client));
+        // A maximized window's layer can reach past the client area.
+        assert!(empty_window_layer(&Bounds::new(-8.0, -8.0, 1936.0, 1048.0), true, &client));
+        // A dialog with content in it is in front.
+        assert!(!empty_window_layer(&Bounds::new(0.0, 0.0, 1920.0, 1032.0), false, &client));
+        // So is a childless pane that is only part of the window: the sidebar
+        // a scrolled-away row sits in, a sticky header, a canvas under a toolbar.
+        assert!(!empty_window_layer(&Bounds::new(0.0, 0.0, 280.0, 1032.0), true, &client));
+        assert!(!empty_window_layer(&Bounds::new(0.0, 0.0, 1920.0, 64.0), true, &client));
+        assert!(!empty_window_layer(&Bounds::new(0.0, 110.0, 1920.0, 922.0), true, &client));
+        // Another window's element, or a window that cannot be measured.
+        assert!(!empty_window_layer(&Bounds::new(2000.0, 0.0, 1920.0, 1032.0), true, &client));
+        assert!(!empty_window_layer(&Bounds::new(0.0, 0.0, 1920.0, 1032.0), true, &Bounds::new(0.0, 0.0, 0.0, 0.0)));
+    }
+
     #[test]
     fn a_minimized_window_says_so_on_its_line() {
         assert_eq!(window_header(0, "ciao - Notepad", 40371470, false), "── window 0: \"ciao - Notepad\"  window_id=40371470");

@@ -1,0 +1,2210 @@
+//! annotate: persistent on-screen annotations, so an agent can turn the
+//! screen it is explaining into a labelled diagram instead of showing one
+//! caption at a time (point_at).
+//!
+//! This file is the part every platform shares and tests: the tool's
+//! arguments, where captions go, the shapes and their draw-in, and a small
+//! anti-aliased rasteriser. It opens no window and sends no input; the window
+//! that shows the result is the platform's (`platform/annotate_windows.rs`).
+
+// Only Windows draws so far; the other platforms parse the arguments and test the rest.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::platform::DesktopError;
+
+type Result<T> = std::result::Result<T, DesktopError>;
+
+/// The most annotations one call may add.
+pub const MAX_PER_CALL: usize = 20;
+/// The most annotations on screen at once.
+pub const MAX_ON_SCREEN: usize = 60;
+/// The longest caption, in characters; longer text is cut with an ellipsis.
+pub const TEXT_MAX: usize = 200;
+
+fn err(message: impl Into<String>) -> DesktopError {
+    DesktopError::new(message)
+}
+
+// ---------------------------------------------------------------- geometry
+
+/// A screen rectangle by its edges, in the coordinates click and hover take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Rect {
+    pub fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self { left: x0.min(x1), top: y0.min(y1), right: x0.max(x1), bottom: y0.max(y1) }
+    }
+
+    pub fn at(x: f64, y: f64) -> Self {
+        Self { left: x, top: y, right: x, bottom: y }
+    }
+
+    pub fn sized(left: f64, top: f64, width: f64, height: f64) -> Self {
+        Self { left, top, right: left + width, bottom: top + height }
+    }
+
+    pub fn width(&self) -> f64 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> f64 {
+        self.bottom - self.top
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        ((self.left + self.right) / 2.0, (self.top + self.bottom) / 2.0)
+    }
+
+    pub fn inflate(&self, by: f64) -> Self {
+        Self { left: self.left - by, top: self.top - by, right: self.right + by, bottom: self.bottom + by }
+    }
+
+    pub fn union(&self, other: &Rect) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// The area the two rectangles share; 0 when they only touch.
+    pub fn overlap(&self, other: &Rect) -> f64 {
+        let width = self.right.min(other.right) - self.left.max(other.left);
+        let height = self.bottom.min(other.bottom) - self.top.max(other.top);
+        if width > 0.0 && height > 0.0 { width * height } else { 0.0 }
+    }
+
+    pub fn holds(&self, other: &Rect) -> bool {
+        other.left >= self.left && other.top >= self.top && other.right <= self.right && other.bottom <= self.bottom
+    }
+
+    /// How far apart the two rectangles are; 0 when they touch or overlap.
+    pub fn gap_to(&self, other: &Rect) -> f64 {
+        let across = (self.left - other.right).max(other.left - self.right).max(0.0);
+        let down = (self.top - other.bottom).max(other.top - self.bottom).max(0.0);
+        across.hypot(down)
+    }
+
+    /// The point of the rectangle nearest to (x, y).
+    pub fn nearest(&self, x: f64, y: f64) -> (f64, f64) {
+        (x.clamp(self.left, self.right), y.clamp(self.top, self.bottom))
+    }
+
+    /// Where the line from the centre towards (x, y) leaves the rectangle.
+    pub fn edge_toward(&self, x: f64, y: f64) -> (f64, f64) {
+        let (cx, cy) = self.center();
+        let (dx, dy) = (x - cx, y - cy);
+        if dx.abs() < 1e-9 && dy.abs() < 1e-9 {
+            return (cx, cy);
+        }
+        let tx = if dx.abs() < 1e-9 { f64::INFINITY } else { (self.width() / 2.0) / dx.abs() };
+        let ty = if dy.abs() < 1e-9 { f64::INFINITY } else { (self.height() / 2.0) / dy.abs() };
+        let t = tx.min(ty).min(1.0);
+        (cx + dx * t, cy + dy * t)
+    }
+}
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// An annotation's colour. The default is the agent pointer's own: white with
+/// a dark outline, which reads on light and dark apps alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Color {
+    pub const WHITE: Color = Color { r: 255, g: 255, b: 255 };
+    pub const BLACK: Color = Color { r: 0, g: 0, b: 0 };
+
+    const NAMED: [(&'static str, Color); 10] = [
+        ("white", Color::WHITE),
+        ("black", Color { r: 20, g: 20, b: 20 }),
+        ("red", Color { r: 255, g: 69, b: 58 }),
+        ("orange", Color { r: 255, g: 159, b: 10 }),
+        ("yellow", Color { r: 255, g: 214, b: 10 }),
+        ("green", Color { r: 48, g: 209, b: 88 }),
+        ("blue", Color { r: 10, g: 132, b: 255 }),
+        ("purple", Color { r: 191, g: 90, b: 242 }),
+        ("pink", Color { r: 255, g: 55, b: 95 }),
+        ("teal", Color { r: 64, g: 200, b: 224 }),
+    ];
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let text = raw.trim().to_ascii_lowercase();
+        if let Some((_, color)) = Self::NAMED.iter().find(|(name, _)| *name == text) {
+            return Ok(*color);
+        }
+        let hex = text.strip_prefix('#').unwrap_or(&text);
+        let digits: Option<Vec<u8>> = hex.chars().map(|digit| digit.to_digit(16).map(|value| value as u8)).collect();
+        match digits.as_deref() {
+            Some([r, g, b]) => Ok(Color { r: r * 17, g: g * 17, b: b * 17 }),
+            Some([r1, r0, g1, g0, b1, b0]) => Ok(Color { r: r1 * 16 + r0, g: g1 * 16 + g0, b: b1 * 16 + b0 }),
+            _ => Err(err(format!(
+                "'{raw}' is not a colour — use white, black, red, orange, yellow, green, blue, purple, pink, teal, or a hex colour such as #ff9f0a"
+            ))),
+        }
+    }
+
+    /// Black or white, whichever reads on this colour.
+    pub fn ink(&self) -> Color {
+        let luminance = 0.299 * f64::from(self.r) + 0.587 * f64::from(self.g) + 0.114 * f64::from(self.b);
+        if luminance > 150.0 { Color::BLACK } else { Color::WHITE }
+    }
+}
+
+// --------------------------------------------------------------- arguments
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Text beside its target, with an arrow to it.
+    Caption,
+    /// A rounded outline around the target.
+    Highlight,
+    /// An ellipse around the target.
+    Circle,
+    /// A free arrow from one target to another.
+    Arrow,
+    /// A numbered disc on the target's corner.
+    Badge,
+}
+
+impl Kind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "caption" | "label" | "text" => Some(Self::Caption),
+            "highlight" | "outline" | "box" | "rectangle" | "rect" => Some(Self::Highlight),
+            "circle" | "ellipse" => Some(Self::Circle),
+            "arrow" => Some(Self::Arrow),
+            "badge" | "number" => Some(Self::Badge),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Caption => "caption",
+            Self::Highlight => "highlight",
+            Self::Circle => "circle",
+            Self::Arrow => "arrow",
+            Self::Badge => "badge",
+        }
+    }
+}
+
+/// Which side of its target a caption goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Auto,
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+impl Side {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "above" | "top" | "up" => Some(Self::Above),
+            "below" | "bottom" | "down" | "under" => Some(Self::Below),
+            _ => None,
+        }
+    }
+}
+
+/// What an annotation is anchored to, as the caller gave it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Anchor {
+    Element(u32),
+    Point(f64, f64),
+    Rect(Rect),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub kind: Kind,
+    pub anchor: Anchor,
+    /// Where an arrow points; None for every other kind.
+    pub head: Option<Anchor>,
+    pub text: Option<String>,
+    pub side: Side,
+    pub color: Option<Color>,
+    pub number: Option<u32>,
+    pub id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Clear {
+    Nothing,
+    All,
+    /// Annotation ids or group names.
+    Named(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub clear: Clear,
+    pub specs: Vec<Spec>,
+    pub group: Option<String>,
+    /// After this long the annotations of this call remove themselves.
+    pub expire: Option<Duration>,
+    /// The pause between one annotation starting to draw and the next.
+    pub stagger: Duration,
+}
+
+/// A caption's text: trimmed, at most `TEXT_MAX` characters, none when empty.
+fn clean_text(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= TEXT_MAX {
+        return Some(text.to_string());
+    }
+    let mut cut: String = text.chars().take(TEXT_MAX - 1).collect();
+    cut.push('…');
+    Some(cut)
+}
+
+fn field<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
+    item.get(key).filter(|value| !value.is_null())
+}
+
+fn number(item: &Value, key: &str, what: &str) -> Result<Option<f64>> {
+    match field(item, key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .ok_or_else(|| err(format!("{what}: {key} must be a number"))),
+    }
+}
+
+fn string<'a>(item: &'a Value, key: &str, what: &str) -> Result<Option<&'a str>> {
+    match field(item, key) {
+        None => Ok(None),
+        Some(value) => value.as_str().map(Some).ok_or_else(|| err(format!("{what}: {key} must be text"))),
+    }
+}
+
+/// One anchor out of an annotation: an element id, a point, or (where
+/// `rect_keys` allows) a rectangle. None when no key of it is given.
+fn anchor(
+    item: &Value,
+    what: &str,
+    element_key: &str,
+    point_keys: (&str, &str),
+    rect_keys: Option<[&str; 4]>,
+) -> Result<Option<Anchor>> {
+    let mut found: Vec<Anchor> = Vec::new();
+    if let Some(raw) = field(item, element_key) {
+        let id = match raw {
+            Value::String(text) => crate::element_id(text)?,
+            Value::Number(number) => number
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| err(format!("{what}: {element_key} must be an element id such as e12")))?,
+            _ => return Err(err(format!("{what}: {element_key} must be an element id such as e12"))),
+        };
+        found.push(Anchor::Element(id));
+    }
+    let (x_key, y_key) = point_keys;
+    match (number(item, x_key, what)?, number(item, y_key, what)?) {
+        (Some(x), Some(y)) => found.push(Anchor::Point(x, y)),
+        (None, None) => {}
+        _ => return Err(err(format!("{what}: give both {x_key} and {y_key}"))),
+    }
+    if let Some(keys) = rect_keys {
+        let mut edges = [0.0; 4];
+        let mut given = 0;
+        for (slot, key) in edges.iter_mut().zip(keys) {
+            if let Some(value) = number(item, key, what)? {
+                *slot = value;
+                given += 1;
+            }
+        }
+        match given {
+            0 => {}
+            4 => {
+                let rect = Rect::new(edges[0], edges[1], edges[2], edges[3]);
+                if rect.width() < 2.0 || rect.height() < 2.0 {
+                    return Err(err(format!("{what}: the rectangle {} to {} is empty", keys[0], keys[3])));
+                }
+                found.push(Anchor::Rect(rect));
+            }
+            _ => return Err(err(format!("{what}: a rectangle needs all of {}", keys.join(", ")))),
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(err(format!(
+            "{what}: give one target only — {element_key}, or {x_key} and {y_key}{}",
+            if rect_keys.is_some() { ", or a rectangle" } else { "" }
+        ))),
+    }
+}
+
+impl Spec {
+    fn parse(item: &Value, number_in_list: usize) -> Result<Self> {
+        if !item.is_object() {
+            return Err(err(format!(
+                "annotation {number_in_list} must be an object such as {{\"kind\": \"highlight\", \"element_id\": \"e12\", \"text\": \"…\"}}"
+            )));
+        }
+        let kind_text = item.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let kind = Kind::parse(kind_text).ok_or_else(|| {
+            err(format!(
+                "annotation {number_in_list}: kind must be caption, highlight, circle, arrow or badge{}",
+                if kind_text.is_empty() { String::new() } else { format!(", not '{kind_text}'") }
+            ))
+        })?;
+        let what = format!("annotation {number_in_list} ({})", kind.name());
+        let target = anchor(item, &what, "element_id", ("x", "y"), Some(["x0", "y0", "x1", "y1"]))?.ok_or_else(|| {
+            err(format!(
+                "{what}: needs a target — element_id from get_app_state, or x and y, or a rectangle x0, y0, x1, y1"
+            ))
+        })?;
+        let head = anchor(item, &what, "to_element_id", ("to_x", "to_y"), None)?;
+        let head = match (kind, head) {
+            (Kind::Arrow, None) => {
+                return Err(err(format!("{what}: needs where it points — to_element_id, or to_x and to_y")));
+            }
+            (Kind::Arrow, head) => head,
+            (_, Some(_)) => return Err(err(format!("{what}: to_element_id, to_x and to_y belong to an arrow"))),
+            (_, None) => None,
+        };
+        let text = string(item, "text", &what)?.and_then(clean_text);
+        if kind == Kind::Caption && text.is_none() {
+            return Err(err(format!("{what}: needs text")));
+        }
+        let side = match string(item, "side", &what)? {
+            None => Side::Auto,
+            Some(raw) => Side::parse(raw)
+                .ok_or_else(|| err(format!("{what}: side must be auto, left, right, above or below")))?,
+        };
+        let color = string(item, "color", &what)?
+            .or(string(item, "colour", &what)?)
+            .map(Color::parse)
+            .transpose()
+            .map_err(|error| err(format!("{what}: {error}")))?;
+        let number = match field(item, "number") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|number| *number <= 999)
+                    .ok_or_else(|| err(format!("{what}: number must be a whole number from 0 to 999")))?
+                    as u32,
+            ),
+        };
+        let id = match string(item, "id", &what)?.map(str::trim) {
+            None | Some("") => None,
+            Some(id) if id.eq_ignore_ascii_case("all") => {
+                return Err(err(format!("{what}: 'all' cannot be an id, it is what clear takes to remove everything")));
+            }
+            Some(id) if id.chars().count() > 40 => return Err(err(format!("{what}: id is longer than 40 characters"))),
+            Some(id) => Some(id.to_string()),
+        };
+        Ok(Self { kind, anchor: target, head, text, side, color, number, id })
+    }
+}
+
+impl Request {
+    pub fn parse(args: &Value) -> Result<Self> {
+        let clear = match field(args, "clear") {
+            None | Some(Value::Bool(false)) => Clear::Nothing,
+            Some(Value::Bool(true)) => Clear::All,
+            Some(Value::String(name)) => Self::clear_named(std::slice::from_ref(name)),
+            Some(Value::Array(names)) => {
+                let names: Option<Vec<String>> =
+                    names.iter().map(|name| name.as_str().map(str::to_string)).collect();
+                Self::clear_named(&names.ok_or_else(|| err("clear must list annotation ids or group names, or \"all\""))?)
+            }
+            Some(_) => return Err(err("clear must list annotation ids or group names, or \"all\"")),
+        };
+        let specs = match field(args, "annotations") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => {
+                if items.len() > MAX_PER_CALL {
+                    return Err(err(format!(
+                        "{} annotations is more than the {MAX_PER_CALL} one call may add — add them over several calls",
+                        items.len()
+                    )));
+                }
+                items.iter().enumerate().map(|(index, item)| Spec::parse(item, index + 1)).collect::<Result<_>>()?
+            }
+            Some(_) => return Err(err("annotations must be a list of annotation objects")),
+        };
+        if specs.is_empty() && clear == Clear::Nothing {
+            return Err(err(
+                "nothing to draw: give annotations (a list of {kind, element_id or x and y, text}), or clear to remove some",
+            ));
+        }
+        let mut ids: Vec<&str> = specs.iter().filter_map(|spec| spec.id.as_deref()).collect();
+        ids.sort_unstable();
+        if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(err(format!("two annotations in this call have the id '{}'", pair[0])));
+        }
+        let group = string(args, "group", "annotate")?.map(str::trim).filter(|group| !group.is_empty());
+        if group.is_some_and(|group| group.eq_ignore_ascii_case("all") || group.chars().count() > 40) {
+            return Err(err("group must be a name of at most 40 characters other than 'all'"));
+        }
+        let expire = match field(args, "seconds") {
+            None => None,
+            Some(value) => match value.as_f64() {
+                Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
+                    Some(Duration::from_secs_f64(seconds.min(3600.0)))
+                }
+                _ => return Err(err("seconds must be a positive number")),
+            },
+        };
+        let stagger = match field(args, "stagger_ms") {
+            None => Duration::from_millis(300),
+            Some(value) => Duration::from_millis(
+                value
+                    .as_u64()
+                    .filter(|ms| *ms <= 2000)
+                    .ok_or_else(|| err("stagger_ms must be a whole number from 0 to 2000"))?,
+            ),
+        };
+        Ok(Self { clear, specs, group: group.map(str::to_string), expire, stagger })
+    }
+
+    fn clear_named(names: &[String]) -> Clear {
+        let names: Vec<String> =
+            names.iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect();
+        if names.iter().any(|name| name.eq_ignore_ascii_case("all")) {
+            Clear::All
+        } else if names.is_empty() {
+            Clear::Nothing
+        } else {
+            Clear::Named(names)
+        }
+    }
+}
+
+// ----------------------------------------------------------------- layout
+
+/// A caption to place: its size, what it describes and where it may go.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptionAsk {
+    /// What the caption describes, with its own mark (outline, ellipse): the
+    /// caption never covers it.
+    pub keep_clear: Rect,
+    pub size: (f64, f64),
+    pub side: Side,
+    /// The display area the caption must stay inside.
+    pub area: Rect,
+    pub scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub rect: Rect,
+    /// False when no free place was left and the caption overlaps something.
+    pub clean: bool,
+}
+
+/// What captions are laid out around.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Surroundings<'a> {
+    /// The captions already on screen: never covered.
+    pub taken: &'a [Rect],
+    /// What the annotations mark: covered only when nothing else is free.
+    pub marks: &'a [Rect],
+    /// The app's other controls and text, as the last read listed them: a
+    /// caption goes elsewhere when it can, even outside the window.
+    pub content: &'a [Rect],
+}
+
+/// Where each caption goes: beside its target on the side asked for (or the
+/// first of right, left, below, above with room), at the nearest gap and
+/// offset where it covers neither its own target nor another caption, and as
+/// little of what else is marked or listed there as possible. Captions are
+/// placed in order, each one avoiding those before it.
+pub fn place_captions(asks: &[CaptionAsk], around: Surroundings) -> Vec<Placed> {
+    let mut taken: Vec<Rect> = around.taken.to_vec();
+    let mut placed = Vec::with_capacity(asks.len());
+    for ask in asks {
+        let spot = place_one(ask, &taken, around.marks, around.content);
+        taken.push(spot.rect);
+        placed.push(spot);
+    }
+    placed
+}
+
+fn place_one(ask: &CaptionAsk, taken: &[Rect], soft: &[Rect], content: &[Rect]) -> Placed {
+    let breathing = 5.0 * ask.scale;
+    let free = |rect: &Rect| {
+        ask.area.holds(rect)
+            && rect.overlap(&ask.keep_clear) == 0.0
+            && taken.iter().all(|other| rect.inflate(breathing).overlap(other) == 0.0)
+    };
+    let cost = |rect: &Rect, base: f64| {
+        let area = (rect.width() * rect.height()).max(1.0);
+        let covering = |others: &[Rect], each: f64, by_area: f64| {
+            others
+                .iter()
+                .map(|other| rect.overlap(other))
+                .filter(|overlap| *overlap > 0.0)
+                .map(|overlap| each + by_area * overlap / area)
+                .sum::<f64>()
+        };
+        // Covering the app's own controls costs less than covering what is
+        // being pointed out, and more than going to the next side.
+        base + covering(soft, 80.0, 200.0) + covering(content, 25.0, 60.0).min(160.0)
+    };
+    let sides: &[Side] = match ask.side {
+        Side::Auto => &[Side::Right, Side::Left, Side::Below, Side::Above],
+        Side::Left => &[Side::Left],
+        Side::Right => &[Side::Right],
+        Side::Above => &[Side::Above],
+        Side::Below => &[Side::Below],
+    };
+    let best = |sides: &[Side]| {
+        candidates(ask, sides)
+            .into_iter()
+            .filter(|(rect, _)| free(rect))
+            .map(|(rect, base)| (rect, cost(&rect, base)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    };
+    // The side asked for; when it has no room, any side.
+    let all = [Side::Right, Side::Left, Side::Below, Side::Above];
+    if let Some((rect, _)) = best(sides).or_else(|| if ask.side == Side::Auto { None } else { best(&all) }) {
+        return Placed { rect, clean: true };
+    }
+    // Nowhere free: on the display, covering as little as it can.
+    let crowding = |rect: &Rect| {
+        4.0 * rect.overlap(&ask.keep_clear) + taken.iter().map(|other| rect.overlap(other)).sum::<f64>()
+    };
+    let rect = candidates(ask, &all)
+        .into_iter()
+        .map(|(rect, _)| rect)
+        .filter(|rect| ask.area.holds(rect))
+        .min_by(|a, b| crowding(a).total_cmp(&crowding(b)))
+        .unwrap_or_else(|| {
+            let (width, height) = ask.size;
+            Rect::sized(ask.area.left, ask.area.top, width, height)
+        });
+    Placed { rect, clean: false }
+}
+
+/// Every place a caption is tried in, with what it costs before overlaps:
+/// a later side costs more, and so does every pixel between the caption and
+/// its target, so a caption slid far along one side loses to one right
+/// beside the target on the next side.
+fn candidates(ask: &CaptionAsk, sides: &[Side]) -> Vec<(Rect, f64)> {
+    let (width, height) = ask.size;
+    let target = ask.keep_clear;
+    let (cx, cy) = target.center();
+    let gaps = [12.0, 28.0, 52.0, 84.0, 124.0, 172.0, 232.0];
+    let mut out = Vec::new();
+    for (side_rank, side) in sides.iter().enumerate() {
+        for gap in gaps {
+            let gap = gap * ask.scale;
+            let base = |rect: &Rect, shift: i32| {
+                side_rank as f64 * 18.0 + rect.gap_to(&target) / ask.scale * 0.6 + f64::from(shift.abs()) * 1.5
+            };
+            match side {
+                Side::Right | Side::Left => {
+                    let left = if *side == Side::Right { target.right + gap } else { target.left - gap - width };
+                    let step = (height + 8.0 * ask.scale) * 0.5;
+                    for shift in -6..=6_i32 {
+                        let top = (cy - height / 2.0 + f64::from(shift) * step)
+                            .clamp(ask.area.top, (ask.area.bottom - height).max(ask.area.top));
+                        let rect = Rect::sized(left, top, width, height);
+                        out.push((rect, base(&rect, shift)));
+                    }
+                }
+                Side::Below | Side::Above => {
+                    let top = if *side == Side::Below { target.bottom + gap } else { target.top - gap - height };
+                    let step = (width * 0.25).max(24.0 * ask.scale);
+                    // Starting under the target's left edge, then centred, then shifted.
+                    let starts = [target.left, cx - width / 2.0];
+                    for (start_rank, start) in starts.iter().enumerate() {
+                        for shift in -4..=4_i32 {
+                            let left = (start + f64::from(shift) * step)
+                                .clamp(ask.area.left, (ask.area.right - width).max(ask.area.left));
+                            let rect = Rect::sized(left, top, width, height);
+                            out.push((rect, base(&rect, shift) + start_rank as f64 * 2.0));
+                        }
+                    }
+                }
+                Side::Auto => {}
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------- scene
+
+/// Rendered text: how much of each pixel the glyphs cover. The platform draws
+/// it (fonts are the system's); everything else is drawn here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextMask {
+    pub width: usize,
+    pub height: usize,
+    pub alpha: Vec<u8>,
+}
+
+/// The platform's text renderer.
+pub trait TextEngine {
+    /// `text` wrapped to `max_width` pixels in a font `size` pixels tall.
+    fn render(&self, text: &str, max_width: f64, size: f64, bold: bool) -> TextMask;
+}
+
+#[derive(Clone, Debug)]
+pub struct Caption {
+    pub rect: Rect,
+    pub mask: TextMask,
+}
+
+/// One annotation on screen.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: String,
+    pub group: Option<String>,
+    pub kind: Kind,
+    /// What it marks. A point target is an empty rectangle at the point.
+    pub target: Rect,
+    pub point: bool,
+    /// An arrow's head: its target and whether that is a point.
+    pub head: Option<(Rect, bool)>,
+    pub color: Color,
+    /// Pixels per 96-dpi pixel on the display the target is on.
+    pub scale: f64,
+    pub badge: Option<(u32, TextMask)>,
+    pub caption: Option<Caption>,
+    /// The native window the target is in, for the platform to watch.
+    pub window: Option<isize>,
+    /// Which annotate call added it.
+    pub batch: u64,
+    pub start: Instant,
+    pub expires: Option<Instant>,
+    pub removing: Option<Instant>,
+    /// Its target is behind another app's window right now: not drawn.
+    pub covered: bool,
+}
+
+/// How long a shape takes to be traced.
+const TRACE: Duration = Duration::from_millis(420);
+/// How long a caption's leader takes to reach its target.
+const LEADER: Duration = Duration::from_millis(160);
+const FADE_IN: Duration = Duration::from_millis(200);
+const FADE_OUT: Duration = Duration::from_millis(180);
+
+/// How much of an annotation is drawn at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stage {
+    /// How far the shape is traced, 0 to 1.
+    pub shape: f64,
+    pub leader: f64,
+    /// The caption's (and a badge's) opacity.
+    pub caption: f64,
+    /// Everything's opacity: below 1 while the annotation fades away.
+    pub opacity: f64,
+}
+
+fn ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ratio(elapsed: Duration, of: Duration) -> f64 {
+    (elapsed.as_secs_f64() / of.as_secs_f64().max(1e-6)).clamp(0.0, 1.0)
+}
+
+impl Item {
+    fn stroke(&self) -> f64 {
+        3.0 * self.scale
+    }
+
+    fn halo(&self) -> f64 {
+        1.25 * self.scale
+    }
+
+    /// When the caption starts to appear, after the annotation's own start.
+    fn caption_delay(&self) -> Duration {
+        match self.kind {
+            Kind::Caption => Duration::ZERO,
+            Kind::Badge => FADE_IN / 2,
+            _ => TRACE.mul_f64(0.6),
+        }
+    }
+
+    /// How long the whole draw-in takes.
+    pub fn draw_time(&self) -> Duration {
+        let shape = match self.kind {
+            Kind::Caption => Duration::ZERO,
+            Kind::Badge => FADE_IN,
+            _ => TRACE,
+        };
+        match self.caption {
+            Some(_) => shape.max(self.caption_delay() + LEADER + FADE_IN),
+            None => shape,
+        }
+    }
+
+    /// What to draw at `now`; None before its turn, while covered, and once
+    /// it has faded away. `instant` skips every animation (reduce motion).
+    pub fn stage(&self, now: Instant, instant: bool) -> Option<Stage> {
+        if self.covered {
+            return None;
+        }
+        let opacity = match self.removing {
+            None => 1.0,
+            Some(_) if instant => return None,
+            Some(since) => 1.0 - ratio(now.saturating_duration_since(since), FADE_OUT),
+        };
+        if opacity <= 0.0 {
+            return None;
+        }
+        if instant {
+            return Some(Stage { shape: 1.0, leader: 1.0, caption: 1.0, opacity });
+        }
+        let elapsed = now.checked_duration_since(self.start)?;
+        let shape = match self.kind {
+            Kind::Badge => ease(ratio(elapsed, FADE_IN)),
+            _ => ease(ratio(elapsed, TRACE)),
+        };
+        let since_caption = elapsed.saturating_sub(self.caption_delay());
+        let (leader, caption) = if elapsed < self.caption_delay() {
+            (0.0, 0.0)
+        } else {
+            (ease(ratio(since_caption, LEADER)), ratio(since_caption.saturating_sub(LEADER / 2), FADE_IN))
+        };
+        Some(Stage { shape, leader, caption, opacity })
+    }
+
+    /// Whether it is neither drawing in nor fading away.
+    fn settled(&self, now: Instant, instant: bool) -> bool {
+        if self.removing.is_some() {
+            return self.gone(now, instant);
+        }
+        instant || now.checked_duration_since(self.start).is_some_and(|elapsed| elapsed >= self.draw_time())
+    }
+
+    /// Whether its removal has finished.
+    fn gone(&self, now: Instant, instant: bool) -> bool {
+        self.removing.is_some_and(|since| instant || now.saturating_duration_since(since) >= FADE_OUT)
+    }
+
+    /// The rectangle its own mark fills, which its caption stays clear of.
+    pub fn mark(&self) -> Rect {
+        let s = self.scale;
+        match self.kind {
+            Kind::Highlight => {
+                if self.point {
+                    self.target.inflate(18.0 * s)
+                } else {
+                    self.target.inflate(4.0 * s)
+                }
+            }
+            Kind::Circle => {
+                let (cx, cy) = self.target.center();
+                let (rx, ry) = self.radii();
+                Rect::new(cx - rx, cy - ry, cx + rx, cy + ry)
+            }
+            Kind::Badge => {
+                let (cx, cy) = self.badge_center();
+                // The element the badge numbers stays readable too.
+                Rect::at(cx, cy).inflate(self.badge_radius()).union(&self.target)
+            }
+            Kind::Arrow => {
+                let (tail, _) = self.arrow_ends();
+                Rect::at(tail.0, tail.1).inflate(4.0 * s)
+            }
+            Kind::Caption => self.target.inflate(if self.point { 6.0 * s } else { 2.0 * s }),
+        }
+    }
+
+    /// A circle's semi-axes: around the whole element, or 20 px around a point.
+    fn radii(&self) -> (f64, f64) {
+        let s = self.scale;
+        if self.point {
+            return (20.0 * s, 20.0 * s);
+        }
+        let pad = 4.0 * s;
+        (
+            (self.target.width() / 2.0 * std::f64::consts::SQRT_2 + pad).max(14.0 * s),
+            (self.target.height() / 2.0 * std::f64::consts::SQRT_2 + pad).max(14.0 * s),
+        )
+    }
+
+    fn badge_radius(&self) -> f64 {
+        12.0 * self.scale
+    }
+
+    /// A badge sits on its point, or on the top-left corner of its element.
+    fn badge_center(&self) -> (f64, f64) {
+        (self.target.left, self.target.top)
+    }
+
+    /// An arrow's tail and tip: on the edge of an element (a little off it),
+    /// or the point itself.
+    fn arrow_ends(&self) -> ((f64, f64), (f64, f64)) {
+        let gap = 5.0 * self.scale;
+        let (head, head_is_point) = self.head.unwrap_or((self.target, true));
+        let (from_center, to_center) = (self.target.center(), head.center());
+        let end = |rect: &Rect, point: bool, toward: (f64, f64)| {
+            if point { rect.center() } else { rect.inflate(gap).edge_toward(toward.0, toward.1) }
+        };
+        let (tail, tip) = (end(&self.target, self.point, to_center), end(&head, head_is_point, from_center));
+        // Between neighbours there is no room for an arrow from edge to edge
+        // (and overlapping ones would turn it round): it runs from inside
+        // one to inside the other, clear of their middles.
+        let short = distance(tail, tip) < 40.0 * self.scale
+            || (tip.0 - tail.0) * (to_center.0 - from_center.0) + (tip.1 - tail.1) * (to_center.1 - from_center.1) <= 0.0;
+        if short && !(self.point && head_is_point) {
+            let inside = |center: (f64, f64), edge: (f64, f64)| {
+                (center.0 + (edge.0 - center.0) * 0.5, center.1 + (edge.1 - center.1) * 0.5)
+            };
+            let from = if self.point { tail } else { inside(from_center, self.target.edge_toward(to_center.0, to_center.1)) };
+            let to = if head_is_point { tip } else { inside(to_center, head.edge_toward(from_center.0, from_center.1)) };
+            return (from, to);
+        }
+        (tail, tip)
+    }
+
+    /// A caption's leader: from the caption's edge to the mark it describes.
+    /// None when they touch.
+    fn leader(&self) -> Option<((f64, f64), (f64, f64))> {
+        let caption = self.caption.as_ref()?;
+        let (cx, cy) = caption.rect.center();
+        let to = match self.kind {
+            Kind::Circle => {
+                let (ex, ey) = self.target.center();
+                let (rx, ry) = self.radii();
+                let (dx, dy) = (cx - ex, cy - ey);
+                let reach = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt().max(1e-6);
+                (ex + dx / reach, ey + dy / reach)
+            }
+            // From the disc on a bare point; from the numbered element's
+            // nearest edge otherwise, so the line does not cross the element.
+            Kind::Badge if self.point => {
+                let (bx, by) = self.badge_center();
+                let reach = distance((bx, by), (cx, cy)).max(1e-6);
+                let radius = self.badge_radius();
+                (bx + (cx - bx) / reach * radius, by + (cy - by) / reach * radius)
+            }
+            Kind::Badge => self.mark().nearest(cx, cy),
+            Kind::Arrow => self.arrow_ends().0,
+            Kind::Highlight => self.mark().nearest(cx, cy),
+            Kind::Caption => {
+                if self.point {
+                    self.target.center()
+                } else {
+                    self.target.inflate(3.0 * self.scale).nearest(cx, cy)
+                }
+            }
+        };
+        let from = caption.rect.nearest(to.0, to.1);
+        (distance(from, to) >= 4.0 * self.scale).then_some((from, to))
+    }
+
+    /// Everything it draws, for sizing the overlay.
+    pub fn bounds(&self) -> Rect {
+        let grow = self.stroke() / 2.0 + self.halo() + 2.0;
+        let mut bounds = match self.kind {
+            Kind::Arrow => {
+                let (tail, tip) = self.arrow_ends();
+                Rect::new(tail.0, tail.1, tip.0, tip.1).inflate(8.0 * self.scale)
+            }
+            Kind::Caption => {
+                let (x, y) = self.target.center();
+                Rect::at(x, y)
+            }
+            _ => self.mark(),
+        };
+        if let Some(caption) = &self.caption {
+            bounds = bounds.union(&caption.rect);
+        }
+        if let Some((from, to)) = self.leader() {
+            bounds = bounds.union(&Rect::new(from.0, from.1, to.0, to.1).inflate(6.0 * self.scale));
+        }
+        bounds.inflate(grow)
+    }
+
+    /// The shape and the caption's leader.
+    fn draw_marks(&self, canvas: &mut Canvas, stage: &Stage) {
+        let (s, width, halo) = (self.scale, self.stroke(), self.halo());
+        let outlined = |canvas: &mut Canvas, path: &[(f64, f64)], width: f64, fraction: f64, opacity: f64| {
+            canvas.stroke_path(path, width + 2.0 * halo, Color::BLACK, 0.6 * opacity, fraction);
+            canvas.stroke_path(path, width, self.color, opacity, fraction);
+        };
+        match self.kind {
+            Kind::Highlight => {
+                let mark = self.mark();
+                let radius = (7.0 * s).min(mark.width() / 2.0).min(mark.height() / 2.0);
+                canvas.fill_round_rect(mark, radius, self.color, 0.10 * stage.shape * stage.opacity);
+                outlined(canvas, &round_rect_path(mark, radius), width, stage.shape, stage.opacity);
+            }
+            Kind::Circle => {
+                let (cx, cy) = self.target.center();
+                let (rx, ry) = self.radii();
+                outlined(canvas, &ellipse_path(cx, cy, rx, ry), width, stage.shape, stage.opacity);
+            }
+            Kind::Arrow => {
+                let (tail, tip) = self.arrow_ends();
+                self.draw_arrow(canvas, tail, tip, width, stage.shape, stage.opacity);
+            }
+            Kind::Badge | Kind::Caption => {}
+        }
+        if let Some((from, to)) = self.leader()
+            && stage.leader > 0.0
+        {
+            let thin = 2.0 * s;
+            let opacity = stage.opacity;
+            if self.kind == Kind::Caption {
+                // A plain caption points at its target.
+                self.draw_arrow(canvas, from, to, thin, stage.leader, opacity);
+            } else {
+                canvas.stroke_path(&[from, to], thin + 2.0 * halo, Color::BLACK, 0.6 * opacity, stage.leader);
+                canvas.stroke_path(&[from, to], thin, self.color, opacity, stage.leader);
+                if stage.leader >= 1.0 {
+                    let dot = Rect::at(to.0, to.1);
+                    canvas.fill_round_rect(dot.inflate(3.5 * s + halo), 99.0 * s, Color::BLACK, 0.6 * opacity);
+                    canvas.fill_round_rect(dot.inflate(3.5 * s), 99.0 * s, self.color, opacity);
+                }
+            }
+        }
+    }
+
+    /// A line that grows from `tail` towards `tip`, with its head at the end
+    /// it has reached.
+    fn draw_arrow(&self, canvas: &mut Canvas, tail: (f64, f64), tip: (f64, f64), width: f64, grown: f64, opacity: f64) {
+        let length = distance(tail, tip);
+        if length < 1.0 || grown <= 0.0 {
+            return;
+        }
+        let halo = self.halo();
+        let (ux, uy) = ((tip.0 - tail.0) / length, (tip.1 - tail.1) / length);
+        let head = (width * 4.2).min(length * 0.6);
+        let reach = length * grown;
+        let end = (tail.0 + ux * reach, tail.1 + uy * reach);
+        // The line stops inside the head, so its blunt end never shows at the tip.
+        let shaft = (reach - head * 0.7).max(0.0);
+        let shaft_end = (tail.0 + ux * shaft, tail.1 + uy * shaft);
+        let triangle = |grow: f64| {
+            let (length, half) = (head + grow * 1.6, head * 0.55 + grow);
+            let back = (end.0 - ux * length + ux * grow * 0.6, end.1 - uy * length + uy * grow * 0.6);
+            let point = (end.0 + ux * grow, end.1 + uy * grow);
+            [point, (back.0 - uy * half, back.1 + ux * half), (back.0 + uy * half, back.1 - ux * half)]
+        };
+        if shaft > 0.5 {
+            canvas.stroke_path(&[tail, shaft_end], width + 2.0 * halo, Color::BLACK, 0.6 * opacity, 1.0);
+        }
+        canvas.fill_convex(&triangle(halo), Color::BLACK, 0.6 * opacity);
+        if shaft > 0.5 {
+            canvas.stroke_path(&[tail, shaft_end], width, self.color, opacity, 1.0);
+        }
+        canvas.fill_convex(&triangle(0.0), self.color, opacity);
+    }
+
+    /// The caption and the badge, drawn over every mark.
+    fn draw_labels(&self, canvas: &mut Canvas, stage: &Stage) {
+        let s = self.scale;
+        if let Some((_, digits)) = &self.badge {
+            let (cx, cy) = self.badge_center();
+            let opacity = stage.shape * stage.opacity;
+            // Pops in: from 60% of its size.
+            let radius = self.badge_radius() * (0.6 + 0.4 * stage.shape);
+            let disc = Rect::at(cx, cy);
+            canvas.fill_round_rect(disc.inflate(radius + 1.5 * s), 99.0 * s, self.color.ink(), 0.85 * opacity);
+            canvas.fill_round_rect(disc.inflate(radius), 99.0 * s, self.color, opacity);
+            canvas.blit_mask(
+                digits,
+                cx - digits.width as f64 / 2.0,
+                cy - digits.height as f64 / 2.0,
+                self.color.ink(),
+                opacity,
+            );
+        }
+        if let Some(caption) = &self.caption {
+            let opacity = stage.caption * stage.opacity;
+            if opacity <= 0.0 {
+                return;
+            }
+            let radius = (9.0 * s).min(caption.rect.height() / 2.0);
+            // The pointer's caption, inverted like the hand itself: a dark
+            // pill with a thin edge in the annotation's colour.
+            canvas.fill_round_rect(caption.rect.inflate(1.25 * s), radius + 1.25 * s, self.color, 0.9 * opacity);
+            canvas.fill_round_rect(caption.rect, radius, Color { r: 16, g: 16, b: 18 }, opacity);
+            let (pad_x, pad_y) = caption_padding(s);
+            canvas.blit_mask(&caption.mask, caption.rect.left + pad_x, caption.rect.top + pad_y, Color::WHITE, opacity);
+        }
+    }
+}
+
+/// The space between a caption's text and its edge.
+fn caption_padding(scale: f64) -> (f64, f64) {
+    ((10.0 * scale).round(), (6.0 * scale).round())
+}
+
+/// What `clear` matches: everything, or annotations by id or group.
+fn named_by(item: &Item, clear: &Clear) -> bool {
+    match clear {
+        Clear::Nothing => false,
+        Clear::All => true,
+        Clear::Named(names) => names.iter().any(|name| *name == item.id || item.group.as_deref() == Some(name.as_str())),
+    }
+}
+
+/// Every annotation on screen.
+#[derive(Default)]
+pub struct Scene {
+    pub items: Vec<Item>,
+    next_id: u64,
+    next_batch: u64,
+    /// Skip draw-in and fades: the system's reduce-motion setting is on.
+    pub instant: bool,
+}
+
+/// An annotation's target once the platform has found it on screen.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub rect: Rect,
+    pub point: bool,
+    pub window: Option<isize>,
+    /// How the result names it: e12, or (x, y).
+    pub name: String,
+}
+
+/// A request's annotation with everything the platform resolved for it.
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub spec: Spec,
+    pub place: Place,
+    pub head: Option<Place>,
+    pub scale: f64,
+    /// The work area of the display the target is on.
+    pub area: Rect,
+}
+
+/// What one annotate call did, for its result text.
+#[derive(Debug, Default, PartialEq)]
+pub struct Summary {
+    pub cleared: usize,
+    /// (id, what it is and what it is on) of each annotation added.
+    pub drawn: Vec<(String, String)>,
+    /// Ids whose caption found no free place.
+    pub crowded: Vec<String>,
+    pub on_screen: usize,
+    pub draw_in: Duration,
+    pub expire: Option<Duration>,
+}
+
+impl Scene {
+    /// The annotations that are up and staying.
+    pub fn live(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|item| item.removing.is_none())
+    }
+
+    /// Start removing what `clear` names. Returns how many that is.
+    pub fn clear(&mut self, clear: &Clear, now: Instant) -> usize {
+        let mut cleared = 0;
+        for item in self.items.iter_mut().filter(|item| item.removing.is_none()) {
+            if named_by(item, clear) {
+                item.removing = Some(now);
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    /// Start removing the annotations in `window` that an annotate call up to
+    /// `batch` added: its content moved under them. Returns how many.
+    pub fn remove_window(&mut self, window: isize, batch: u64, now: Instant) -> usize {
+        let mut removed = 0;
+        for item in self.items.iter_mut() {
+            if item.removing.is_none() && item.window == Some(window) && item.batch <= batch {
+                item.removing = Some(now);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Start removing what has reached its expiry. True when something did.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let mut any = false;
+        for item in self.items.iter_mut() {
+            if item.removing.is_none() && item.expires.is_some_and(|at| at <= now) {
+                item.removing = Some(now);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Forget what has finished fading away.
+    pub fn prune(&mut self, now: Instant) {
+        let instant = self.instant;
+        self.items.retain(|item| !item.gone(now, instant));
+    }
+
+    /// Whether a frame drawn at `now` differs from the next one.
+    pub fn animating(&self, now: Instant) -> bool {
+        self.items.iter().any(|item| !item.covered && !item.settled(now, self.instant))
+    }
+
+    /// When everything now drawing in will be drawn.
+    pub fn settles_at(&self) -> Option<Instant> {
+        self.live().map(|item| item.start + item.draw_time()).max()
+    }
+
+    /// The rectangle that holds everything drawn; None when nothing is up.
+    pub fn bounds(&self) -> Option<Rect> {
+        self.items.iter().map(Item::bounds).reduce(|all, next| all.union(&next))
+    }
+
+    pub fn render(&self, canvas: &mut Canvas, now: Instant) {
+        let stages: Vec<(&Item, Stage)> =
+            self.items.iter().filter_map(|item| item.stage(now, self.instant).map(|stage| (item, stage))).collect();
+        for (item, stage) in &stages {
+            item.draw_marks(canvas, stage);
+        }
+        for (item, stage) in &stages {
+            item.draw_labels(canvas, stage);
+        }
+    }
+
+    /// The number a badge gets when none is given: one more than the highest up.
+    fn next_badge(&self) -> u32 {
+        self.live().filter_map(|item| item.badge.as_ref().map(|(number, _)| *number)).max().map_or(1, |top| top + 1)
+    }
+
+    fn fresh_id(&mut self) -> String {
+        loop {
+            self.next_id += 1;
+            let id = format!("a{}", self.next_id);
+            if !self.live().any(|item| item.id == id) {
+                return id;
+            }
+        }
+    }
+
+    /// Apply one annotate call: clear what it names, then add its annotations
+    /// with their captions laid out around everything that stays. Nothing
+    /// changes when the call would put more than `MAX_ON_SCREEN` up.
+    ///
+    /// `content` is what else the app shows (its other controls and text):
+    /// captions go where they cover none of it when there is such a place.
+    pub fn apply(
+        &mut self,
+        request: &Request,
+        resolved: Vec<Resolved>,
+        text: &dyn TextEngine,
+        content: &[Rect],
+        now: Instant,
+    ) -> Result<Summary> {
+        let staying = self
+            .live()
+            .filter(|item| !named_by(item, &request.clear))
+            .filter(|item| !resolved.iter().any(|new| new.spec.id.as_deref() == Some(item.id.as_str())))
+            .count();
+        if staying + resolved.len() > MAX_ON_SCREEN {
+            return Err(err(format!(
+                "that would put {} annotations on screen and {MAX_ON_SCREEN} is the most — clear some first (clear: [\"all\"], or ids or a group); nothing was drawn or cleared",
+                staying + resolved.len()
+            )));
+        }
+        let cleared = self.clear(&request.clear, now);
+        if self.live().next().is_none() {
+            // An empty screen starts its automatic ids over.
+            self.next_id = 0;
+        }
+        self.next_batch += 1;
+        let batch = self.next_batch;
+        let mut summary = Summary { cleared, expire: request.expire, ..Summary::default() };
+        let mut next_badge = self.next_badge();
+        let mut added: Vec<Item> = Vec::with_capacity(resolved.len());
+        let mut asks: Vec<(usize, CaptionAsk, TextMask)> = Vec::new();
+        for (index, one) in resolved.into_iter().enumerate() {
+            let Resolved { spec, place, head, scale, area } = one;
+            // An annotation given the id of one that is up replaces it.
+            if let Some(id) = &spec.id {
+                self.items.retain(|item| item.id != *id);
+            }
+            let id = spec.id.clone().unwrap_or_else(|| self.fresh_id());
+            let badge = (spec.kind == Kind::Badge).then(|| {
+                let number = spec.number.unwrap_or(next_badge);
+                next_badge = next_badge.max(number + 1);
+                (number, text.render(&number.to_string(), 200.0 * scale, 15.0 * scale, true))
+            });
+            let item = Item {
+                id: id.clone(),
+                group: request.group.clone(),
+                kind: spec.kind,
+                target: place.rect,
+                point: place.point,
+                head: head.as_ref().map(|head| (head.rect, head.point)),
+                color: spec.color.unwrap_or(Color::WHITE),
+                scale,
+                badge,
+                caption: None,
+                window: place.window,
+                batch,
+                start: now + request.stagger * index as u32,
+                expires: request.expire.map(|after| now + after),
+                removing: None,
+                covered: false,
+            };
+            if let Some(words) = &spec.text {
+                let mask = text.render(words, 280.0 * scale, 15.0 * scale, false);
+                let (pad_x, pad_y) = caption_padding(scale);
+                let size = (mask.width as f64 + 2.0 * pad_x, mask.height as f64 + 2.0 * pad_y);
+                asks.push((added.len(), CaptionAsk { keep_clear: item.mark(), size, side: spec.side, area, scale }, mask));
+            }
+            let on = match &head {
+                Some(head) => format!("{} → {}", place.name, head.name),
+                None => place.name.clone(),
+            };
+            summary.drawn.push((id, format!("{} {on}", spec.kind.name())));
+            added.push(item);
+        }
+        // Captions keep clear of the captions that stay, and prefer not to
+        // cover what any annotation marks.
+        let taken: Vec<Rect> = self.live().filter_map(|item| item.caption.as_ref().map(|caption| caption.rect)).collect();
+        let marks: Vec<Rect> = self.live().chain(added.iter()).map(Item::mark).collect();
+        let just_asks: Vec<CaptionAsk> = asks.iter().map(|(_, ask, _)| *ask).collect();
+        let around = Surroundings { taken: &taken, marks: &marks, content };
+        for ((index, _, mask), spot) in asks.into_iter().zip(place_captions(&just_asks, around)) {
+            if !spot.clean {
+                summary.crowded.push(added[index].id.clone());
+            }
+            added[index].caption = Some(Caption { rect: spot.rect, mask });
+        }
+        summary.draw_in = if self.instant {
+            Duration::ZERO
+        } else {
+            added.iter().map(|item| (item.start + item.draw_time()).saturating_duration_since(now)).max().unwrap_or_default()
+        };
+        self.items.extend(added);
+        summary.on_screen = self.live().count();
+        Ok(summary)
+    }
+}
+
+impl Summary {
+    /// The tool's result text.
+    pub fn text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.cleared > 0 {
+            parts.push(format!("cleared {} annotation{}", self.cleared, if self.cleared == 1 { "" } else { "s" }));
+        }
+        if !self.drawn.is_empty() {
+            let list: Vec<String> = self.drawn.iter().map(|(id, what)| format!("{id} {what}")).collect();
+            let mut drew = format!(
+                "drew {} annotation{}: {}",
+                self.drawn.len(),
+                if self.drawn.len() == 1 { "" } else { "s" },
+                list.join(", ")
+            );
+            if self.draw_in > Duration::from_millis(50) {
+                drew.push_str(&format!(" (drawing in over {:.1}s)", self.draw_in.as_secs_f64()));
+            }
+            parts.push(drew);
+        }
+        if parts.is_empty() {
+            parts.push("nothing matched clear, so nothing was removed".to_string());
+        }
+        let mut text = format!("{} — {} on screen now; no input was sent.", parts.join("; "), self.on_screen);
+        if !self.drawn.is_empty() {
+            match self.expire {
+                Some(after) => {
+                    let seconds = format!("{:.1}", after.as_secs_f64());
+                    let seconds = seconds.strip_suffix(".0").unwrap_or(&seconds);
+                    text.push_str(&format!(" These remove themselves after {seconds}s."));
+                }
+                None => text.push_str(
+                    " They stay until annotate clears them (clear: [\"all\"], or ids or a group), and go by themselves when their window moves, is resized, minimized or closed, or its content scrolls.",
+                ),
+            }
+        }
+        if !self.crowded.is_empty() {
+            text.push_str(&format!(
+                " No free place was left for the caption of {}: it overlaps other annotations — clear some, shorten the text, or pass side.",
+                self.crowded.join(", ")
+            ));
+        }
+        text
+    }
+}
+
+// ------------------------------------------------------------------ canvas
+
+/// A closed path around a rounded rectangle, clockwise from its top-left.
+fn round_rect_path(rect: Rect, radius: f64) -> Vec<(f64, f64)> {
+    let radius = radius.max(0.0);
+    let corners = [
+        (rect.right - radius, rect.top + radius, -90.0_f64),
+        (rect.right - radius, rect.bottom - radius, 0.0),
+        (rect.left + radius, rect.bottom - radius, 90.0),
+        (rect.left + radius, rect.top + radius, 180.0),
+    ];
+    let mut path = vec![(rect.left + radius, rect.top)];
+    for (cx, cy, from) in corners {
+        for step in 0..=6 {
+            let angle = (from + 15.0 * f64::from(step)).to_radians();
+            path.push((cx + radius * angle.cos(), cy + radius * angle.sin()));
+        }
+    }
+    path.push((rect.left + radius, rect.top));
+    path
+}
+
+/// A closed path around an ellipse, clockwise from its upper left, the way a
+/// hand circles something.
+fn ellipse_path(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<(f64, f64)> {
+    let steps = (((rx + ry) * std::f64::consts::PI / 5.0) as usize).clamp(28, 180);
+    (0..=steps)
+        .map(|step| {
+            let angle = -0.75 * std::f64::consts::PI + std::f64::consts::TAU * step as f64 / steps as f64;
+            (cx + rx * angle.cos(), cy + ry * angle.sin())
+        })
+        .collect()
+}
+
+/// The first `fraction` of a path's length, as short segments.
+fn leading_segments(path: &[(f64, f64)], fraction: f64) -> Vec<((f64, f64), (f64, f64))> {
+    const LONGEST: f64 = 48.0;
+    let total: f64 = path.windows(2).map(|pair| distance(pair[0], pair[1])).sum();
+    let mut left = total * fraction.clamp(0.0, 1.0);
+    let mut out = Vec::new();
+    for pair in path.windows(2) {
+        if left <= 0.0 {
+            break;
+        }
+        let (from, to) = (pair[0], pair[1]);
+        let length = distance(from, to);
+        if length <= 0.0 {
+            continue;
+        }
+        let part = (left / length).min(1.0);
+        let end = (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
+        // Short pieces keep each one's pixel box small, however long the line.
+        let pieces = ((length * part / LONGEST).ceil() as usize).max(1);
+        for piece in 0..pieces {
+            let (a, b) = (piece as f64 / pieces as f64, (piece + 1) as f64 / pieces as f64);
+            out.push((
+                (from.0 + (end.0 - from.0) * a, from.1 + (end.1 - from.1) * a),
+                (from.0 + (end.0 - from.0) * b, from.1 + (end.1 - from.1) * b),
+            ));
+        }
+        left -= length;
+    }
+    out
+}
+
+fn distance_to_segment(point: (f64, f64), from: (f64, f64), to: (f64, f64)) -> f64 {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared <= 0.0 {
+        0.0
+    } else {
+        (((point.0 - from.0) * dx + (point.1 - from.1) * dy) / length_squared).clamp(0.0, 1.0)
+    };
+    distance(point, (from.0 + dx * t, from.1 + dy * t))
+}
+
+/// The overlay's pixels: premultiplied BGRA, top row first, with the screen
+/// position of its top-left pixel. Shapes are given in screen coordinates.
+pub struct Canvas<'a> {
+    pixels: &'a mut [u8],
+    width: i32,
+    height: i32,
+    left: f64,
+    top: f64,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u8], width: usize, height: usize, origin: (f64, f64)) -> Self {
+        assert!(pixels.len() >= width * height * 4, "canvas buffer too small");
+        Self { pixels, width: width as i32, height: height as i32, left: origin.0, top: origin.1 }
+    }
+
+    pub fn clear(&mut self) {
+        self.pixels.fill(0);
+    }
+
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, color: Color, alpha: f64) {
+        if alpha <= 0.0 || x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let alpha = alpha.min(1.0);
+        let keep = 1.0 - alpha;
+        let at = ((y * self.width + x) * 4) as usize;
+        let pixel = &mut self.pixels[at..at + 4];
+        pixel[0] = (f64::from(color.b) * alpha + f64::from(pixel[0]) * keep).round() as u8;
+        pixel[1] = (f64::from(color.g) * alpha + f64::from(pixel[1]) * keep).round() as u8;
+        pixel[2] = (f64::from(color.r) * alpha + f64::from(pixel[2]) * keep).round() as u8;
+        pixel[3] = (255.0 * alpha + f64::from(pixel[3]) * keep).round() as u8;
+    }
+
+    /// The canvas pixels a screen rectangle touches: (x0, y0, x1, y1), end exclusive.
+    fn pixel_box(&self, rect: Rect) -> Option<(i32, i32, i32, i32)> {
+        let x0 = ((rect.left - self.left).floor() as i32).max(0);
+        let y0 = ((rect.top - self.top).floor() as i32).max(0);
+        let x1 = ((rect.right - self.left).ceil() as i32).min(self.width);
+        let y1 = ((rect.bottom - self.top).ceil() as i32).min(self.height);
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    }
+
+    /// A filled rounded rectangle; a radius of half its height makes a pill
+    /// or a disc.
+    pub fn fill_round_rect(&mut self, rect: Rect, radius: f64, color: Color, opacity: f64) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.pixel_box(rect.inflate(1.0)) else { return };
+        let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+        let (cx, cy) = rect.center();
+        let (half_x, half_y) = (rect.width() / 2.0 - radius, rect.height() / 2.0 - radius);
+        for y in y0..y1 {
+            let py = f64::from(y) + 0.5 + self.top;
+            for x in x0..x1 {
+                let px = f64::from(x) + 0.5 + self.left;
+                let (qx, qy) = ((px - cx).abs() - half_x, (py - cy).abs() - half_y);
+                let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+                self.blend(x, y, color, (0.5 - outside).clamp(0.0, 1.0) * opacity);
+            }
+        }
+    }
+
+    /// The first `fraction` of a path, as a round-ended line `width` wide.
+    pub fn stroke_path(&mut self, path: &[(f64, f64)], width: f64, color: Color, opacity: f64, fraction: f64) {
+        if opacity <= 0.0 || fraction <= 0.0 || path.len() < 2 {
+            return;
+        }
+        let segments = leading_segments(path, fraction);
+        let half = width / 2.0;
+        let reach = half + 1.0;
+        let Some(all) = segments
+            .iter()
+            .map(|(from, to)| Rect::new(from.0, from.1, to.0, to.1))
+            .reduce(|all, next| all.union(&next))
+        else {
+            return;
+        };
+        let Some((x0, y0, x1, y1)) = self.pixel_box(all.inflate(reach)) else { return };
+        // Coverage is the most any piece gives a pixel, so joints are not
+        // blended twice; it is then laid down once.
+        let mask_width = (x1 - x0) as usize;
+        let mut mask = vec![0u8; mask_width * (y1 - y0) as usize];
+        let boxes: Vec<Option<(i32, i32, i32, i32)>> = segments
+            .iter()
+            .map(|(from, to)| self.pixel_box(Rect::new(from.0, from.1, to.0, to.1).inflate(reach)))
+            .collect();
+        for ((from, to), bounds) in segments.iter().zip(&boxes) {
+            let Some((sx0, sy0, sx1, sy1)) = *bounds else { continue };
+            for y in sy0..sy1 {
+                let py = f64::from(y) + 0.5 + self.top;
+                for x in sx0..sx1 {
+                    let px = f64::from(x) + 0.5 + self.left;
+                    let cover = (half + 0.5 - distance_to_segment((px, py), *from, *to)).clamp(0.0, 1.0);
+                    let slot = &mut mask[(y - y0) as usize * mask_width + (x - x0) as usize];
+                    *slot = (*slot).max((cover * 255.0).round() as u8);
+                }
+            }
+        }
+        for (sx0, sy0, sx1, sy1) in boxes.into_iter().flatten() {
+            for y in sy0..sy1 {
+                for x in sx0..sx1 {
+                    let slot = &mut mask[(y - y0) as usize * mask_width + (x - x0) as usize];
+                    if *slot > 0 {
+                        self.blend(x, y, color, f64::from(*slot) / 255.0 * opacity);
+                        // Taken: boxes overlap at joints.
+                        *slot = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A filled convex polygon (an arrowhead).
+    pub fn fill_convex(&mut self, corners: &[(f64, f64)], color: Color, opacity: f64) {
+        if opacity <= 0.0 || corners.len() < 3 {
+            return;
+        }
+        let Some(bounds) = corners.iter().map(|corner| Rect::at(corner.0, corner.1)).reduce(|all, next| all.union(&next))
+        else {
+            return;
+        };
+        let Some((x0, y0, x1, y1)) = self.pixel_box(bounds.inflate(1.0)) else { return };
+        // Which way round the corners go decides which side of an edge is inside.
+        let turn: f64 = (0..corners.len())
+            .map(|index| {
+                let (a, b) = (corners[index], corners[(index + 1) % corners.len()]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum();
+        let sign = if turn >= 0.0 { 1.0 } else { -1.0 };
+        for y in y0..y1 {
+            let py = f64::from(y) + 0.5 + self.top;
+            for x in x0..x1 {
+                let px = f64::from(x) + 0.5 + self.left;
+                let mut inside = f64::INFINITY;
+                for index in 0..corners.len() {
+                    let (a, b) = (corners[index], corners[(index + 1) % corners.len()]);
+                    let length = distance(a, b).max(1e-9);
+                    let depth = sign * ((b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0)) / length;
+                    inside = inside.min(depth);
+                }
+                self.blend(x, y, color, (inside + 0.5).clamp(0.0, 1.0) * opacity);
+            }
+        }
+    }
+
+    /// Text, with its top-left pixel at the screen point nearest (x, y).
+    pub fn blit_mask(&mut self, mask: &TextMask, x: f64, y: f64, color: Color, opacity: f64) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let (x0, y0) = ((x - self.left).round() as i32, (y - self.top).round() as i32);
+        for row in 0..mask.height {
+            for column in 0..mask.width {
+                let cover = mask.alpha[row * mask.width + column];
+                if cover > 0 {
+                    self.blend(x0 + column as i32, y0 + row as i32, color, f64::from(cover) / 255.0 * opacity);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Text 8 px a character and 18 px a line, wrapped at whole characters.
+    struct Monospace;
+
+    impl TextEngine for Monospace {
+        fn render(&self, text: &str, max_width: f64, _size: f64, _bold: bool) -> TextMask {
+            let per_line = ((max_width / 8.0) as usize).max(1);
+            let count = text.chars().count().max(1);
+            let (width, height) = (count.min(per_line) * 8, count.div_ceil(per_line) * 18);
+            TextMask { width, height, alpha: vec![255; width * height] }
+        }
+    }
+
+    const DISPLAY: Rect = Rect { left: 0.0, top: 0.0, right: 1920.0, bottom: 1040.0 };
+
+    fn resolved(spec: Spec, rect: Rect) -> Resolved {
+        let point = rect.width() == 0.0;
+        let head = match spec.head {
+            Some(Anchor::Point(x, y)) => {
+                Some(Place { rect: Rect::at(x, y), point: true, window: Some(7), name: format!("({x:.0}, {y:.0})") })
+            }
+            _ => None,
+        };
+        Resolved {
+            spec,
+            place: Place { rect, point, window: Some(7), name: "e1".into() },
+            head,
+            scale: 1.0,
+            area: DISPLAY,
+        }
+    }
+
+    fn request(value: Value) -> Request {
+        Request::parse(&value).expect("parses")
+    }
+
+    fn refusal(value: Value) -> String {
+        Request::parse(&value).expect_err("refused").to_string()
+    }
+
+    #[test]
+    fn annotations_are_parsed_with_their_targets() {
+        let parsed = request(json!({
+            "annotations": [
+                { "kind": "highlight", "element_id": "e12", "text": " Theme ", "color": "#ff9f0a", "side": "left", "id": "theme" },
+                { "kind": "circle", "x": 40, "y": 60.5 },
+                { "kind": "arrow", "x0": 10, "y0": 20, "x1": 110, "y1": 60, "to_element_id": "E7" },
+                { "kind": "badge", "element_id": 3, "number": 4 },
+                { "kind": "caption", "x": 5, "y": 6, "text": "Here" }
+            ],
+            "group": "page1",
+            "seconds": 30,
+            "stagger_ms": 0
+        }));
+        assert_eq!(parsed.specs.len(), 5);
+        let first = &parsed.specs[0];
+        assert_eq!((first.kind, first.anchor, first.side), (Kind::Highlight, Anchor::Element(12), Side::Left));
+        assert_eq!(first.text.as_deref(), Some("Theme"));
+        assert_eq!(first.color, Some(Color { r: 255, g: 159, b: 10 }));
+        assert_eq!(first.id.as_deref(), Some("theme"));
+        assert_eq!(parsed.specs[1].anchor, Anchor::Point(40.0, 60.5));
+        assert_eq!(parsed.specs[2].anchor, Anchor::Rect(Rect::new(10.0, 20.0, 110.0, 60.0)));
+        assert_eq!(parsed.specs[2].head, Some(Anchor::Element(7)));
+        assert_eq!((parsed.specs[3].anchor, parsed.specs[3].number), (Anchor::Element(3), Some(4)));
+        assert_eq!(parsed.group.as_deref(), Some("page1"));
+        assert_eq!(parsed.expire, Some(Duration::from_secs(30)));
+        assert_eq!(parsed.stagger, Duration::ZERO);
+        assert_eq!(parsed.clear, Clear::Nothing);
+        // Defaults: a 300 ms stagger, no expiry, automatic side and colour.
+        let plain = request(json!({ "annotations": [{ "kind": "circle", "element_id": "e1" }] }));
+        assert_eq!((plain.stagger, plain.expire), (Duration::from_millis(300), None));
+        assert_eq!((plain.specs[0].side, plain.specs[0].color), (Side::Auto, None));
+    }
+
+    #[test]
+    fn annotations_without_a_usable_target_or_kind_are_refused() {
+        let one = |annotation: Value| refusal(json!({ "annotations": [annotation] }));
+        assert!(one(json!({ "element_id": "e1" })).contains("kind must be caption, highlight, circle, arrow or badge"));
+        assert!(one(json!({ "kind": "sparkle", "element_id": "e1" })).contains("not 'sparkle'"));
+        assert!(one(json!({ "kind": "circle" })).contains("needs a target"));
+        assert!(one(json!({ "kind": "circle", "x": 4 })).contains("give both x and y"));
+        assert!(one(json!({ "kind": "circle", "x0": 1, "y0": 2, "x1": 3 })).contains("a rectangle needs all of x0, y0, x1, y1"));
+        assert!(one(json!({ "kind": "circle", "x0": 1, "y0": 2, "x1": 1, "y1": 9 })).contains("is empty"));
+        assert!(one(json!({ "kind": "circle", "element_id": "e1", "x": 1, "y": 2 })).contains("give one target only"));
+        assert!(one(json!({ "kind": "circle", "element_id": "twelve" })).contains("is not an element id"));
+        assert!(one(json!({ "kind": "circle", "x": "left", "y": 2 })).contains("x must be a number"));
+        assert!(one(json!({ "kind": "arrow", "element_id": "e1" })).contains("needs where it points"));
+        assert!(one(json!({ "kind": "circle", "element_id": "e1", "to_x": 1, "to_y": 2 })).contains("belong to an arrow"));
+        assert!(one(json!({ "kind": "caption", "element_id": "e1", "text": "  " })).contains("needs text"));
+        assert!(one(json!({ "kind": "circle", "element_id": "e1", "side": "diagonal" })).contains("side must be"));
+        assert!(one(json!({ "kind": "circle", "element_id": "e1", "color": "mauve-ish" })).contains("is not a colour"));
+        assert!(one(json!({ "kind": "badge", "element_id": "e1", "number": 1000 })).contains("from 0 to 999"));
+        assert!(one(json!({ "kind": "circle", "element_id": "e1", "id": "all" })).contains("cannot be an id"));
+        assert!(one(json!("circle")).contains("must be an object"));
+    }
+
+    #[test]
+    fn a_call_is_refused_when_it_asks_for_nothing_or_too_much() {
+        assert!(refusal(json!({})).contains("nothing to draw"));
+        assert!(refusal(json!({ "annotations": [] })).contains("nothing to draw"));
+        assert!(refusal(json!({ "annotations": "circle e1" })).contains("must be a list"));
+        let many: Vec<Value> = (0..21).map(|n| json!({ "kind": "circle", "x": n, "y": 1 })).collect();
+        assert!(refusal(json!({ "annotations": many })).contains("more than the 20 one call may add"));
+        let twins = json!({ "annotations": [
+            { "kind": "circle", "x": 1, "y": 1, "id": "a" }, { "kind": "circle", "x": 2, "y": 2, "id": "a" }
+        ] });
+        assert!(refusal(twins).contains("have the id 'a'"));
+        let circle = json!([{ "kind": "circle", "x": 1, "y": 1 }]);
+        assert!(refusal(json!({ "annotations": circle, "seconds": 0 })).contains("seconds must be a positive number"));
+        assert!(refusal(json!({ "annotations": circle, "stagger_ms": 5000 })).contains("from 0 to 2000"));
+        assert!(refusal(json!({ "annotations": circle, "group": "all" })).contains("group must be a name"));
+        assert!(refusal(json!({ "clear": 3 })).contains("clear must list"));
+    }
+
+    #[test]
+    fn clear_takes_everything_or_names() {
+        assert_eq!(request(json!({ "clear": true })).clear, Clear::All);
+        assert_eq!(request(json!({ "clear": "all" })).clear, Clear::All);
+        assert_eq!(request(json!({ "clear": ["a1", "ALL"] })).clear, Clear::All);
+        assert_eq!(request(json!({ "clear": ["a1", " page1 "] })).clear, Clear::Named(vec!["a1".into(), "page1".into()]));
+        assert_eq!(request(json!({ "clear": "a2" })).clear, Clear::Named(vec!["a2".into()]));
+    }
+
+    #[test]
+    fn long_captions_are_cut_at_the_limit() {
+        let long = "x".repeat(TEXT_MAX + 40);
+        let parsed = request(json!({ "annotations": [{ "kind": "caption", "x": 1, "y": 1, "text": long }] }));
+        let text = parsed.specs[0].text.as_deref().unwrap();
+        assert_eq!(text.chars().count(), TEXT_MAX);
+        assert!(text.ends_with('…'));
+        // Well past point_at's 80.
+        let fits = "y".repeat(TEXT_MAX);
+        let parsed = request(json!({ "annotations": [{ "kind": "caption", "x": 1, "y": 1, "text": fits }] }));
+        assert_eq!(parsed.specs[0].text.as_deref().unwrap().chars().count(), TEXT_MAX);
+    }
+
+    #[test]
+    fn colours_are_names_or_hex() {
+        assert_eq!(Color::parse("Blue").unwrap(), Color { r: 10, g: 132, b: 255 });
+        assert_eq!(Color::parse("#fff").unwrap(), Color::WHITE);
+        assert_eq!(Color::parse("1e90ff").unwrap(), Color { r: 30, g: 144, b: 255 });
+        assert!(Color::parse("#12345").is_err());
+        assert_eq!(Color::WHITE.ink(), Color::BLACK);
+        assert_eq!(Color::parse("purple").unwrap().ink(), Color::WHITE);
+    }
+
+    fn assert_laid_out(asks: &[CaptionAsk], placed: &[Placed], taken: &[Rect]) {
+        for (index, (ask, spot)) in asks.iter().zip(placed).enumerate() {
+            assert!(spot.clean, "caption {index} found no free place");
+            assert!(ask.area.holds(&spot.rect), "caption {index} leaves its display: {:?}", spot.rect);
+            assert_eq!(spot.rect.overlap(&ask.keep_clear), 0.0, "caption {index} covers what it describes");
+            assert_eq!((spot.rect.width(), spot.rect.height()), ask.size);
+            for (other_index, other) in placed.iter().enumerate().skip(index + 1) {
+                assert_eq!(spot.rect.overlap(&other.rect), 0.0, "captions {index} and {other_index} overlap");
+            }
+            for other in taken {
+                assert_eq!(spot.rect.overlap(other), 0.0, "caption {index} covers one that was there");
+            }
+        }
+    }
+
+    fn ask(target: Rect, size: (f64, f64), side: Side) -> CaptionAsk {
+        CaptionAsk { keep_clear: target, size, side, area: DISPLAY, scale: 1.0 }
+    }
+
+    #[test]
+    fn captions_for_a_column_of_settings_do_not_overlap() {
+        // Eight rows 44 px apart with tall captions: side by side they would collide.
+        let targets: Vec<Rect> = (0..8).map(|row| Rect::sized(500.0, 120.0 + 44.0 * f64::from(row), 520.0, 36.0)).collect();
+        let asks: Vec<CaptionAsk> = targets.iter().map(|target| ask(*target, (296.0, 66.0), Side::Auto)).collect();
+        let placed = place_captions(&asks, Surroundings { marks: &targets, ..Surroundings::default() });
+        assert_laid_out(&asks, &placed, &[]);
+        // With room on the right, that is where a caption goes.
+        assert!(placed[0].rect.left >= targets[0].right, "{:?}", placed[0]);
+        // None is slid far from its row to stay on that side: they use both
+        // sides, and every caption is within reach of what it describes.
+        for (target, spot) in targets.iter().zip(&placed) {
+            assert!(spot.rect.gap_to(target) <= 60.0, "{:?} is far from {target:?}", spot.rect);
+        }
+    }
+
+    #[test]
+    fn captions_in_a_crowded_grid_do_not_overlap() {
+        // A calculator's keypad: 4 × 5 buttons with 4 px between them.
+        let mut targets = Vec::new();
+        for row in 0..5 {
+            for column in 0..4 {
+                targets.push(Rect::sized(800.0 + 82.0 * f64::from(column), 400.0 + 54.0 * f64::from(row), 78.0, 50.0));
+            }
+        }
+        let asks: Vec<CaptionAsk> = targets.iter().map(|target| ask(*target, (150.0, 30.0), Side::Auto)).collect();
+        let placed = place_captions(&asks, Surroundings { marks: &targets, ..Surroundings::default() });
+        assert_laid_out(&asks, &placed, &[]);
+    }
+
+    #[test]
+    fn captions_go_where_they_cover_none_of_the_apps_controls() {
+        // The same keypad, with three keys explained: beside each key is
+        // another key, so their captions go outside the keypad.
+        let mut keys = Vec::new();
+        for row in 0..5 {
+            for column in 0..4 {
+                keys.push(Rect::sized(800.0 + 82.0 * f64::from(column), 400.0 + 54.0 * f64::from(row), 78.0, 50.0));
+            }
+        }
+        let keypad = keys.iter().fold(keys[0], |all, key| all.union(key));
+        let explained = [keys[5], keys[10], keys[19]];
+        let asks: Vec<CaptionAsk> = explained.iter().map(|target| ask(*target, (150.0, 30.0), Side::Auto)).collect();
+        let around = Surroundings { marks: &explained, content: &keys, ..Surroundings::default() };
+        let placed = place_captions(&asks, around);
+        assert_laid_out(&asks, &placed, &[]);
+        for spot in &placed {
+            assert_eq!(spot.rect.overlap(&keypad), 0.0, "{:?} covers keys", spot.rect);
+        }
+        // With no way out (the keypad fills its display), a caption still
+        // finds a place, over keys that are not being explained.
+        let cramped = CaptionAsk { area: keypad, ..asks[0] };
+        let placed = place_captions(&[cramped], around);
+        assert!(placed[0].clean && keypad.holds(&placed[0].rect));
+        assert!(explained.iter().all(|target| placed[0].rect.overlap(target) == 0.0), "{:?}", placed[0]);
+    }
+
+    #[test]
+    fn captions_keep_clear_of_the_ones_already_up_and_stay_on_the_display() {
+        // A target at the right edge of the display, one in its bottom-left corner.
+        let targets = [Rect::sized(1800.0, 500.0, 100.0, 30.0), Rect::sized(10.0, 990.0, 90.0, 40.0)];
+        let earlier = [Rect::sized(1480.0, 495.0, 300.0, 40.0)];
+        let asks: Vec<CaptionAsk> = targets.iter().map(|target| ask(*target, (300.0, 48.0), Side::Auto)).collect();
+        let placed = place_captions(&asks, Surroundings { taken: &earlier, marks: &targets, ..Surroundings::default() });
+        assert_laid_out(&asks, &placed, &earlier);
+        // A second display left of the first: the caption stays on it.
+        let left_display = Rect::new(-1920.0, 0.0, 0.0, 1040.0);
+        let there = CaptionAsk { area: left_display, ..ask(Rect::sized(-200.0, 300.0, 150.0, 30.0), (300.0, 48.0), Side::Auto) };
+        let placed = place_captions(&[there], Surroundings::default());
+        assert!(placed[0].clean && left_display.holds(&placed[0].rect), "{:?}", placed[0]);
+    }
+
+    #[test]
+    fn a_caption_goes_on_the_side_asked_for() {
+        let target = Rect::sized(900.0, 500.0, 120.0, 40.0);
+        let side_of = |side| place_captions(&[ask(target, (200.0, 40.0), side)], Surroundings::default())[0].rect;
+        assert!(side_of(Side::Left).right <= target.left);
+        assert!(side_of(Side::Right).left >= target.right);
+        assert!(side_of(Side::Above).bottom <= target.top);
+        assert!(side_of(Side::Below).top >= target.bottom);
+        // No room on that side: another side, rather than off the display.
+        let at_edge = Rect::sized(1850.0, 500.0, 60.0, 40.0);
+        let placed = place_captions(&[ask(at_edge, (200.0, 40.0), Side::Right)], Surroundings::default());
+        assert!(placed[0].clean && DISPLAY.holds(&placed[0].rect) && placed[0].rect.overlap(&at_edge) == 0.0);
+    }
+
+    #[test]
+    fn a_caption_with_nowhere_to_go_says_so() {
+        let tiny = Rect::new(0.0, 0.0, 220.0, 60.0);
+        let crowded = CaptionAsk { area: tiny, ..ask(Rect::sized(60.0, 10.0, 100.0, 40.0), (200.0, 40.0), Side::Auto) };
+        let placed = place_captions(&[crowded], Surroundings::default());
+        assert!(!placed[0].clean);
+        assert!(tiny.holds(&placed[0].rect));
+    }
+
+    fn spec(kind: &str, extra: Value) -> Spec {
+        let mut item = json!({ "kind": kind, "x": 1, "y": 1 });
+        for (key, value) in extra.as_object().unwrap() {
+            item[key] = value.clone();
+        }
+        Spec::parse(&item, 1).expect("spec")
+    }
+
+    fn add(scene: &mut Scene, args: Value, specs: Vec<(Spec, Rect)>, now: Instant) -> Summary {
+        let mut args = args;
+        if args.get("annotations").is_none() && !specs.is_empty() {
+            // The request only carries the call's own options here.
+            args["annotations"] = json!([{ "kind": "circle", "x": 1, "y": 1 }]);
+        }
+        let request = Request::parse(&args).expect("request");
+        let resolved = specs.into_iter().map(|(spec, rect)| resolved(spec, rect)).collect();
+        scene.apply(&request, resolved, &Monospace, &[], now).expect("applies")
+    }
+
+    fn row(index: u32) -> Rect {
+        Rect::sized(300.0, 100.0 + 60.0 * f64::from(index), 400.0, 40.0)
+    }
+
+    #[test]
+    fn annotations_add_up_across_calls_and_get_ids() {
+        let now = Instant::now();
+        let mut scene = Scene::default();
+        let first = add(
+            &mut scene,
+            json!({}),
+            vec![
+                (spec("highlight", json!({ "text": "The theme" })), row(0)),
+                (spec("badge", json!({})), row(1)),
+                (spec("badge", json!({})), row(2)),
+            ],
+            now,
+        );
+        assert_eq!(first.drawn.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a1", "a2", "a3"]);
+        assert_eq!(first.on_screen, 3);
+        let second = add(&mut scene, json!({ "group": "more" }), vec![(spec("badge", json!({})), row(3))], now);
+        assert_eq!((second.drawn[0].0.as_str(), second.on_screen, second.cleared), ("a4", 4, 0));
+        // Badges count on from the highest one up.
+        let numbers: Vec<u32> = scene.items.iter().filter_map(|item| item.badge.as_ref().map(|badge| badge.0)).collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        // The captions of both calls keep clear of each other.
+        add(&mut scene, json!({}), vec![(spec("circle", json!({ "text": "Another one" })), row(0))], now);
+        let captions: Vec<Rect> = scene.items.iter().filter_map(|item| item.caption.as_ref().map(|caption| caption.rect)).collect();
+        assert_eq!(captions.len(), 2);
+        assert_eq!(captions[0].overlap(&captions[1]), 0.0);
+        let text = first.text();
+        assert!(text.starts_with("drew 3 annotations: a1 highlight e1, a2 badge e1, a3 badge e1"), "{text}");
+        assert!(text.contains("3 on screen now; no input was sent"), "{text}");
+        assert!(text.contains("stay until annotate clears them"), "{text}");
+    }
+
+    #[test]
+    fn clear_removes_all_one_id_or_a_group() {
+        let start = Instant::now();
+        let mut scene = Scene::default();
+        add(&mut scene, json!({ "group": "page1" }), vec![(spec("circle", json!({})), row(0)), (spec("circle", json!({})), row(1))], start);
+        add(&mut scene, json!({}), vec![(spec("circle", json!({ "id": "keep" })), row(2)), (spec("circle", json!({})), row(3))], start);
+        assert_eq!(scene.live().count(), 4);
+        // One by id.
+        let summary = add(&mut scene, json!({ "clear": ["a3"] }), vec![], start);
+        assert_eq!((summary.cleared, summary.on_screen), (1, 3));
+        assert!(summary.text().starts_with("cleared 1 annotation — 3 on screen now"), "{}", summary.text());
+        // A group.
+        let summary = add(&mut scene, json!({ "clear": ["page1"] }), vec![], start);
+        assert_eq!((summary.cleared, summary.on_screen), (2, 1));
+        assert_eq!(scene.live().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["keep"]);
+        // A name nothing has.
+        let summary = add(&mut scene, json!({ "clear": ["nope"] }), vec![], start);
+        assert_eq!(summary.cleared, 0);
+        assert!(summary.text().starts_with("nothing matched clear"), "{}", summary.text());
+        // Everything, and new ones in the same call.
+        let summary = add(&mut scene, json!({ "clear": ["all"] }), vec![(spec("circle", json!({})), row(0))], start);
+        assert_eq!((summary.cleared, summary.on_screen), (1, 1));
+        // What was cleared fades, then is forgotten; ids start over on an empty screen.
+        assert_eq!(scene.items.len(), 5);
+        scene.prune(start + Duration::from_secs(1));
+        assert_eq!(scene.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["a1"]);
+    }
+
+    #[test]
+    fn an_annotation_with_an_id_that_is_up_replaces_it() {
+        let now = Instant::now();
+        let mut scene = Scene::default();
+        add(&mut scene, json!({}), vec![(spec("circle", json!({ "id": "focus" })), row(0))], now);
+        let summary = add(&mut scene, json!({}), vec![(spec("highlight", json!({ "id": "focus" })), row(4))], now);
+        assert_eq!(summary.on_screen, 1);
+        assert_eq!((scene.items[0].kind, scene.items[0].target), (Kind::Highlight, row(4)));
+    }
+
+    #[test]
+    fn annotations_expire_and_leave_with_their_window() {
+        let start = Instant::now();
+        let mut scene = Scene::default();
+        add(&mut scene, json!({ "seconds": 5 }), vec![(spec("circle", json!({})), row(0))], start);
+        add(&mut scene, json!({}), vec![(spec("circle", json!({})), row(1))], start);
+        assert!(!scene.expire(start + Duration::from_secs(4)));
+        assert!(scene.expire(start + Duration::from_secs(5)));
+        assert_eq!(scene.live().count(), 1);
+        // Content scrolled under the first call's annotations: a later call's stay.
+        add(&mut scene, json!({}), vec![(spec("circle", json!({})), row(2))], start);
+        let (older, newer) = (scene.items[1].batch, scene.items[2].batch);
+        assert!(newer > older);
+        assert_eq!(scene.remove_window(7, older, start), 1);
+        assert_eq!(scene.live().map(|item| item.batch).collect::<Vec<_>>(), [newer]);
+        assert_eq!(scene.remove_window(8, newer, start), 0, "another window's annotations stay");
+        assert_eq!(scene.remove_window(7, newer, start), 1);
+        assert!(scene.live().next().is_none());
+    }
+
+    #[test]
+    fn no_more_than_the_limit_is_ever_on_screen() {
+        let now = Instant::now();
+        let mut scene = Scene::default();
+        for _ in 0..3 {
+            add(&mut scene, json!({}), (0..20).map(|n| (spec("circle", json!({})), row(n))).collect(), now);
+        }
+        assert_eq!(scene.live().count(), MAX_ON_SCREEN);
+        let request = request(json!({ "annotations": [{ "kind": "circle", "x": 1, "y": 1 }] }));
+        let one_more = vec![resolved(spec("circle", json!({})), row(0))];
+        let refused = scene.apply(&request, one_more.clone(), &Monospace, &[], now).expect_err("refused").to_string();
+        assert!(refused.contains("61 annotations on screen and 60 is the most"), "{refused}");
+        assert_eq!(scene.live().count(), MAX_ON_SCREEN, "nothing changed");
+        // Clearing in the same call makes room.
+        let request = Request::parse(&json!({ "clear": ["all"], "annotations": [{ "kind": "circle", "x": 1, "y": 1 }] })).unwrap();
+        assert_eq!(scene.apply(&request, one_more, &Monospace, &[], now).unwrap().on_screen, 1);
+    }
+
+    #[test]
+    fn annotations_draw_in_one_after_another() {
+        let start = Instant::now();
+        let mut scene = Scene::default();
+        let summary = add(
+            &mut scene,
+            json!({ "stagger_ms": 300 }),
+            vec![(spec("circle", json!({})), row(0)), (spec("highlight", json!({ "text": "Second" })), row(1))],
+            start,
+        );
+        let (first, second) = (&scene.items[0], &scene.items[1]);
+        assert_eq!(second.start - first.start, Duration::from_millis(300));
+        // The second waits its turn while the first is half traced.
+        let early = start + Duration::from_millis(150);
+        let stage = first.stage(early, false).expect("the first has started");
+        assert!(stage.shape > 0.0 && stage.shape < 1.0, "{stage:?}");
+        assert_eq!(second.stage(early, false), None);
+        // Its caption comes after its outline is under way: leader first, then the text.
+        let mid = second.start + Duration::from_millis(300);
+        let stage = second.stage(mid, false).unwrap();
+        assert!(stage.shape > 0.5 && stage.leader > 0.0 && stage.caption < 1.0, "{stage:?}");
+        assert!(scene.animating(mid));
+        let done = start + summary.draw_in;
+        assert_eq!(second.stage(done, false), Some(Stage { shape: 1.0, leader: 1.0, caption: 1.0, opacity: 1.0 }));
+        assert!(!scene.animating(done));
+        assert_eq!(scene.settles_at(), Some(done));
+        assert!(summary.text().contains("(drawing in over 0.9s)"), "{}", summary.text());
+    }
+
+    #[test]
+    fn reduce_motion_draws_everything_at_once() {
+        let start = Instant::now();
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let summary = add(
+            &mut scene,
+            json!({}),
+            vec![(spec("circle", json!({})), row(0)), (spec("arrow", json!({ "to_x": 900, "to_y": 600 })), row(1))],
+            start,
+        );
+        assert_eq!(summary.draw_in, Duration::ZERO);
+        for item in &scene.items {
+            assert_eq!(item.stage(start, true), Some(Stage { shape: 1.0, leader: 1.0, caption: 1.0, opacity: 1.0 }));
+        }
+        assert!(!scene.animating(start));
+        // And removes without a fade.
+        scene.clear(&Clear::All, start);
+        assert!(scene.items.iter().all(|item| item.stage(start, true).is_none()));
+        scene.prune(start);
+        assert!(scene.items.is_empty());
+    }
+
+    #[test]
+    fn a_covered_annotation_is_not_drawn() {
+        let now = Instant::now();
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        add(&mut scene, json!({}), vec![(spec("circle", json!({})), row(0))], now);
+        scene.items[0].covered = true;
+        assert_eq!(scene.items[0].stage(now, true), None);
+        assert!(!scene.animating(now));
+    }
+
+    fn painted(scene: &Scene, bounds: Rect, now: Instant) -> (Vec<u8>, usize, usize) {
+        let (width, height) = (bounds.width().ceil() as usize, bounds.height().ceil() as usize);
+        let mut pixels = vec![0u8; width * height * 4];
+        scene.render(&mut Canvas::new(&mut pixels, width, height, (bounds.left, bounds.top)), now);
+        (pixels, width, height)
+    }
+
+    #[test]
+    fn every_kind_draws_inside_its_bounds() {
+        let now = Instant::now();
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        add(
+            &mut scene,
+            json!({}),
+            vec![
+                (spec("highlight", json!({ "text": "An outline with a caption beside it" })), Rect::sized(300.0, 200.0, 240.0, 40.0)),
+                (spec("circle", json!({ "color": "red", "text": "Circled" })), Rect::sized(300.0, 320.0, 80.0, 30.0)),
+                (spec("arrow", json!({ "to_x": 760, "to_y": 520, "color": "blue" })), Rect::at(420.0, 430.0)),
+                (spec("badge", json!({ "color": "green", "text": "Step one" })), Rect::sized(300.0, 560.0, 200.0, 30.0)),
+                (spec("caption", json!({ "text": "Just a caption" })), Rect::at(900.0, 300.0)),
+            ],
+            now,
+        );
+        let bounds = scene.bounds().expect("bounds");
+        // Drawn on a canvas a good deal larger than the bounds: nothing lands outside them.
+        let wide = bounds.inflate(60.0);
+        let (pixels, width, _) = painted(&scene, wide, now);
+        let mut inked = 0;
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            if pixel[3] == 0 {
+                continue;
+            }
+            inked += 1;
+            let (x, y) = ((index % width) as f64 + wide.left, (index / width) as f64 + wide.top);
+            assert!(bounds.inflate(0.5).holds(&Rect::new(x, y, x + 1.0, y + 1.0)), "ink at ({x}, {y}) outside {bounds:?}");
+            // Premultiplied: no channel exceeds alpha.
+            assert!(pixel[0] <= pixel[3] && pixel[1] <= pixel[3] && pixel[2] <= pixel[3], "{pixel:?}");
+        }
+        assert!(inked > 2000, "only {inked} pixels drawn");
+        // Each annotation left ink of its own colour.
+        let has = |color: Color| pixels.chunks_exact(4).any(|pixel| pixel == [color.b, color.g, color.r, 255]);
+        for name in ["white", "red", "blue", "green"] {
+            assert!(has(Color::parse(name).unwrap()), "no {name} ink");
+        }
+        // The middle of the highlighted element stays see-through enough to read.
+        let at = |x: f64, y: f64| {
+            let index = ((y - wide.top) as usize * width + (x - wide.left) as usize) * 4;
+            pixels[index + 3]
+        };
+        assert!(at(420.0, 220.0) < 40, "the highlight hides its element: alpha {}", at(420.0, 220.0));
+        assert_eq!(at(302.0, 196.5), 255, "the outline is solid");
+    }
+
+    #[test]
+    fn annotations_are_sized_by_their_display() {
+        let now = Instant::now();
+        let build = |scale: f64| {
+            let mut scene = Scene { instant: true, ..Scene::default() };
+            let request = request(json!({ "annotations": [{ "kind": "circle", "x": 1, "y": 1 }] }));
+            let items = vec![
+                (spec("highlight", json!({ "text": "Twice the size on a display scaled to 200%" })), Rect::sized(600.0, 400.0, 300.0, 60.0)),
+                (spec("badge", json!({})), Rect::sized(600.0, 600.0, 300.0, 60.0)),
+            ];
+            let resolved = items.into_iter().map(|(spec, rect)| Resolved { scale, ..resolved(spec, rect) }).collect();
+            scene.apply(&request, resolved, &Monospace, &[], now).unwrap();
+            scene
+        };
+        let (plain, doubled) = (build(1.0), build(2.0));
+        // The outline stands twice as far off its element, the badge is twice
+        // as large and the lines twice as thick; the element is where it was.
+        assert_eq!(plain.items[0].mark(), Rect::sized(596.0, 396.0, 308.0, 68.0));
+        assert_eq!(doubled.items[0].mark(), Rect::sized(592.0, 392.0, 316.0, 76.0));
+        assert_eq!((plain.items[1].badge_radius(), doubled.items[1].badge_radius()), (12.0, 24.0));
+        assert_eq!((plain.items[0].stroke(), doubled.items[0].stroke()), (3.0, 6.0));
+        // The caption's padding and its distance from the outline double too.
+        let gap = |scene: &Scene| scene.items[0].caption.as_ref().unwrap().rect.gap_to(&scene.items[0].mark());
+        assert_eq!((gap(&plain), gap(&doubled)), (12.0, 24.0));
+        let padded = |scene: &Scene| {
+            let caption = scene.items[0].caption.as_ref().unwrap();
+            caption.rect.width() - caption.mask.width as f64
+        };
+        assert_eq!((padded(&plain), padded(&doubled)), (20.0, 40.0));
+        // And everything still lands inside the bounds the overlay is sized by.
+        let bounds = doubled.bounds().unwrap();
+        let wide = bounds.inflate(40.0);
+        let (pixels, width, _) = painted(&doubled, wide, now);
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let (x, y) = ((index % width) as f64 + wide.left, (index / width) as f64 + wide.top);
+            assert!(pixel[3] == 0 || bounds.inflate(0.5).holds(&Rect::new(x, y, x + 1.0, y + 1.0)), "ink at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_shape_is_traced_bit_by_bit() {
+        let start = Instant::now();
+        let mut scene = Scene::default();
+        add(&mut scene, json!({}), vec![(spec("circle", json!({})), Rect::sized(300.0, 300.0, 200.0, 60.0))], start);
+        let bounds = scene.bounds().unwrap();
+        let ink = |at: Instant| painted(&scene, bounds, at).0.chunks_exact(4).filter(|pixel| pixel[3] > 0).count();
+        let (before, early, half, done) = (
+            ink(start - Duration::from_millis(1)),
+            ink(start + Duration::from_millis(40)),
+            ink(start + Duration::from_millis(150)),
+            ink(start + Duration::from_millis(600)),
+        );
+        assert_eq!(before, 0);
+        assert!(early > 0 && early < half && half < done, "{early} {half} {done}");
+        // And fades away when cleared.
+        scene.clear(&Clear::All, start + Duration::from_secs(2));
+        let fading = start + Duration::from_millis(2090);
+        assert!(scene.animating(fading));
+        let strongest = |at: Instant| painted(&scene, bounds, at).0.chunks_exact(4).map(|pixel| pixel[3]).max().unwrap();
+        assert!(strongest(fading) < 200 && strongest(fading) > 0);
+        assert_eq!(strongest(start + Duration::from_secs(3)), 0);
+    }
+
+    #[test]
+    fn an_arrow_runs_between_the_edges_of_its_elements() {
+        let now = Instant::now();
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        let (from, to) = (Rect::sized(100.0, 100.0, 100.0, 40.0), Rect::sized(500.0, 100.0, 100.0, 40.0));
+        let request = request(json!({ "annotations": [{ "kind": "arrow", "element_id": "e1", "to_element_id": "e2" }] }));
+        let mut one = resolved(request.specs[0].clone(), from);
+        one.head = Some(Place { rect: to, point: false, window: Some(7), name: "e2".into() });
+        let summary = scene.apply(&request, vec![one], &Monospace, &[], now).unwrap();
+        assert_eq!(summary.drawn[0].1, "arrow e1 → e2");
+        let (tail, tip) = scene.items[0].arrow_ends();
+        assert_eq!((tail, tip), ((205.0, 120.0), (495.0, 120.0)));
+        // Between neighbours it runs from inside one to inside the other,
+        // long enough to read, and still the right way round.
+        let below = Item { head: Some((Rect::sized(100.0, 144.0, 100.0, 40.0), false)), ..scene.items[0].clone() };
+        assert_eq!(below.arrow_ends(), ((150.0, 130.0), (150.0, 154.0)));
+        // Neither element is drawn over.
+        let bounds = scene.bounds().unwrap();
+        let (pixels, width, _) = painted(&scene, bounds, now);
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let x = (index % width) as f64 + bounds.left;
+            assert!(pixel[3] == 0 || (x >= 200.0 && x <= 500.0), "ink over an element at x {x}");
+        }
+    }
+
+    #[test]
+    fn rectangles_measure_and_meet() {
+        let rect = Rect::new(110.0, 60.0, 10.0, 20.0);
+        assert_eq!(rect, Rect { left: 10.0, top: 20.0, right: 110.0, bottom: 60.0 });
+        assert_eq!((rect.width(), rect.height(), rect.center()), (100.0, 40.0, (60.0, 40.0)));
+        assert_eq!(rect.overlap(&Rect::new(100.0, 50.0, 200.0, 200.0)), 100.0);
+        assert_eq!(rect.overlap(&Rect::new(110.0, 20.0, 200.0, 60.0)), 0.0, "touching is not overlapping");
+        assert_eq!(rect.nearest(0.0, 100.0), (10.0, 60.0));
+        assert_eq!(rect.gap_to(&Rect::new(113.0, 64.0, 200.0, 90.0)), 5.0);
+        assert_eq!(rect.gap_to(&Rect::new(50.0, 30.0, 300.0, 35.0)), 0.0);
+        assert_eq!(rect.edge_toward(1000.0, 40.0), (110.0, 40.0));
+        assert_eq!(rect.edge_toward(60.0, -500.0), (60.0, 20.0));
+        assert_eq!(rect.edge_toward(60.0, 40.0), (60.0, 40.0));
+    }
+}
+

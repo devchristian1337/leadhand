@@ -12,6 +12,7 @@
 // The tool list is one `json!` literal (see tools.rs); it outgrew the default.
 #![recursion_limit = "512"]
 
+mod annotate;
 mod apps;
 mod bridge_diag;
 mod browser;
@@ -301,6 +302,9 @@ fn main() {
 
     #[cfg(any(windows, target_os = "linux"))]
     platform::agent_cursor::AgentCursor::shared().hide();
+    // The diagram goes with the server that drew it.
+    #[cfg(windows)]
+    platform::annotate_overlay::clear_all();
 }
 
 /// Echo the client's protocol version when it is a legacy one we speak, else fall back.
@@ -1030,6 +1034,7 @@ fn display_screenshot(args: &Value) -> Option<Value> {
     let Ok(index) = usize::try_from(display) else {
         return Some(text_result("error: display index must be zero or greater", true));
     };
+    let annotated = wants_annotations(args);
     if args.get("live").and_then(Value::as_bool) == Some(true) {
         let request = live::LiveRequest {
             display: index,
@@ -1041,9 +1046,9 @@ fn display_screenshot(args: &Value) -> Option<Value> {
                 .clamp(0, i64::from(live::MAX_WAIT_MS)) as u32,
             pointer: args.get("cursor").and_then(Value::as_bool) == Some(true),
         };
-        match live::frame(&request) {
+        match capture::with_annotations(annotated, || live::frame(&request)) {
             Ok(live::LiveFrame::Changed { capture, seq }) => {
-                let text = capture::caption(&capture, &format!("display {index}"));
+                let text = capture::caption(&capture, &format!("display {index}")) + &annotations_note(annotated);
                 let mut result = image_result(capture.bytes, format.mime_type(), text);
                 if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
                     content.push(json!({ "type": "text", "text": live::live_line(seq, true) }));
@@ -1059,13 +1064,40 @@ fn display_screenshot(args: &Value) -> Option<Value> {
             Err(live::LiveError::Unsupported) => {}
         }
     }
-    Some(match capture::capture_display(index, max_width, format) {
+    Some(match capture::with_annotations(annotated, || capture::capture_display(index, max_width, format)) {
         Ok(capture) => {
-            let text = capture::caption(&capture, &format!("display {index}"));
+            let text = capture::caption(&capture, &format!("display {index}")) + &annotations_note(annotated);
             with_cursor(image_result(capture.bytes, format.mime_type(), text), args)
         }
         Err(error) => text_result(format!("error: {error}"), true),
     })
+}
+
+/// screenshot's `annotations`: show what annotate drew in the capture.
+fn wants_annotations(args: &Value) -> bool {
+    args.get("annotations").and_then(Value::as_bool) == Some(true)
+}
+
+/// What a capture taken with `annotations` adds to its text: how many
+/// annotations are in it.
+fn annotations_note(annotated: bool) -> String {
+    if !annotated {
+        return String::new();
+    }
+    #[cfg(windows)]
+    {
+        match platform::annotate_overlay::on_screen() {
+            (0, _) => "\nannotations: none are on screen".to_string(),
+            (count, 0) => format!("\nannotations: {count} on screen, shown in this capture"),
+            (count, hidden) => format!(
+                "\nannotations: {count} on screen, {hidden} of them hidden while another app's window covers what they mark"
+            ),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "\nannotations: annotate draws on Windows only so far, so there are none".to_string()
+    }
 }
 
 fn zoom_region(args: &Value) -> Result<Value, DesktopError> {
@@ -1581,6 +1613,23 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
     }
 }
 
+/// annotate: draw a labelled diagram over the screen, or clear it. The
+/// arguments are checked the same way everywhere; only Windows draws so far.
+fn annotate_screen(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopError> {
+    let request = annotate::Request::parse(args).map_err(|error| DesktopError::new(format!("{error}; nothing was drawn")))?;
+    #[cfg(windows)]
+    {
+        platform::annotate_overlay::run(&request, desktop)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (request, desktop);
+        Err(DesktopError::new(
+            "annotate draws on Windows only so far, so nothing was drawn — show one place at a time with point_at and a label instead",
+        ))
+    }
+}
+
 /// What point_at with wait read answers when the person pressed the target
 /// themselves while its caption was up. An error, so a run_steps list stops
 /// before the step that would press it a second time.
@@ -1697,6 +1746,7 @@ fn run_desktop_tool(
         }
         "hover" => desktop.hover(point_from(args, "element_id", "x", "y")?)?,
         "point_at" => point_at(args, desktop)?,
+        "annotate" => annotate_screen(args, desktop)?,
         "activate_app" => {
             let app = arg_str(args, "app")
                 .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
@@ -1856,8 +1906,9 @@ fn run_desktop_tool(
                 let index = usize::try_from(display).map_err(|_| {
                     DesktopError::new("display index must be zero or greater")
                 })?;
-                let capture = capture::capture_display(index, max_width, format)?;
-                let text = capture::caption(&capture, &format!("display {index}"));
+                let annotated = wants_annotations(args);
+                let capture = capture::with_annotations(annotated, || capture::capture_display(index, max_width, format))?;
+                let text = capture::caption(&capture, &format!("display {index}")) + &annotations_note(annotated);
                 return Ok(with_cursor(image_result(capture.bytes, format.mime_type(), text), args));
             }
             let app = arg_str(args, "app").ok_or_else(|| {
@@ -1866,6 +1917,17 @@ fn run_desktop_tool(
             let app = resolve_app_query(app)?;
             check_app_policy(desktop, &app)?;
             let pid = desktop.resolve_pid(&app)?;
+            if wants_annotations(args) {
+                // A window's own pixels never hold the overlay: read the
+                // screen where the window is instead.
+                let (frame, title) = capture::app_window_frame(pid)?;
+                let capture = capture::with_annotations(true, || {
+                    capture::capture_region(frame.x, frame.y, frame.x + frame.width, frame.y + frame.height, max_width, format)
+                })?;
+                let label = format!("window of {app} \"{title}\" as it shows on screen");
+                let text = capture::caption(&capture, &label) + &annotations_note(true);
+                return Ok(image_result(capture.bytes, format.mime_type(), text));
+            }
             let (capture, title) = capture::capture_app_window(pid, max_width, format)?;
             let text = capture::caption(&capture, &format!("window of {app} \"{title}\""));
             return Ok(image_result(capture.bytes, format.mime_type(), text));
@@ -1998,6 +2060,33 @@ mod tests {
         assert!(filtered.contains("Window \"Confirm\" in window 0"), "{filtered}");
         assert!(filtered.contains("── window 0: \"Doc - Google Chrome\"  window_id=7 — dialog \"Confirm\""), "{filtered}");
         assert!(filtered.ends_with("(no elements match; drop the query or scroll the content into view)"), "{filtered}");
+    }
+
+    #[test]
+    fn annotate_checks_its_arguments_before_anything_is_drawn() {
+        let mut desktop = FakeDesktop::default();
+        let mut refused = |args: serde_json::Value| super::run_desktop_tool("annotate", &args, &mut desktop).unwrap_err().0;
+        let error = refused(json!({}));
+        assert!(error.starts_with("nothing to draw") && error.ends_with("; nothing was drawn"), "{error}");
+        let error = refused(json!({ "annotations": [{ "kind": "arrow", "element_id": "e1" }] }));
+        assert!(error.contains("annotation 1 (arrow): needs where it points") && error.ends_with("; nothing was drawn"), "{error}");
+        // A target that cannot be found stops the call the same way: this
+        // backend has no elements to place (and only Windows draws).
+        let error = refused(json!({ "annotations": [{ "kind": "circle", "element_id": "e1", "text": "Here" }] }));
+        assert!(error.contains("annotate"), "{error}");
+        // It draws, so it is not one of the tools that still run after the
+        // person pressed Escape twice.
+        assert!(!crate::tools::is_read_only("annotate"));
+        // A run_steps list takes it as a step, and stops at it when it fails.
+        let mut browser = crate::browser::BrowserBridge::new();
+        let result = super::run_steps(
+            &json!({ "steps": [{ "tool": "annotate", "args": { "annotations": "all of it" } }, { "tool": "wait", "args": { "ms": 1 } }] }),
+            Some(&mut desktop),
+            &mut browser,
+        );
+        let text = text_of(&result);
+        assert!(text.starts_with("stopped at step 1 of 2: annotate failed, so step 2 did not run"), "{text}");
+        assert!(text.contains("1. annotate: error: annotations must be a list of annotation objects; nothing was drawn"), "{text}");
     }
 
     // #33: window_id routes to activate_window, which only Windows implements.

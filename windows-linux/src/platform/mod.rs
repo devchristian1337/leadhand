@@ -16,6 +16,9 @@ pub mod linux;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod agent_cursor;
 #[cfg(windows)]
+#[path = "annotate_windows.rs"]
+pub mod annotate_overlay;
+#[cfg(windows)]
 mod ocr;
 // OCR exists only on Windows; Linux uses the rest, macOS builds only test it.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -73,6 +76,20 @@ pub enum Point {
     /// Absolute screen coordinates: physical pixels on Windows and X11, the
     /// space screenshot and zoom report their frames in.
     Screen(f64, f64),
+}
+
+/// Reads where an element is now: its screen rectangle (left, top, right,
+/// bottom), or None once it is gone. Called from a watcher thread.
+pub type Follow = Box<dyn FnMut() -> Option<(f64, f64, f64, f64)> + Send>;
+
+/// Where an element is on screen, for drawing beside it (annotate).
+pub struct ElementPlace {
+    /// Left, top, right, bottom; empty (left = right) for text read by OCR,
+    /// which is known by its centre only.
+    pub rect: (f64, f64, f64, f64),
+    /// The top-level native window it is in.
+    pub window: Option<isize>,
+    pub follow: Option<Follow>,
 }
 
 /// Scroll axis and sign, already normalised away from the tool's string enum.
@@ -290,6 +307,19 @@ pub trait Desktop {
     fn locate_bounds(&mut self, target: Point) -> Option<(f64, f64, f64, f64)> {
         let _ = target;
         None
+    }
+    /// Where an element is, for drawing beside it (annotate): read from its
+    /// bounds alone. Nothing is pressed, so unlike `locate` there is no hit
+    /// test, and what answers at the element's centre does not matter.
+    fn element_place(&mut self, id: u32) -> Result<ElementPlace> {
+        let _ = id;
+        Err(DesktopError::new("annotate is not available on this platform"))
+    }
+    /// The screen rectangles (left, top, right, bottom) of the elements the
+    /// last get_app_state listed, as they were then and without asking the
+    /// app again: what annotate's captions try not to cover.
+    fn element_rects(&mut self) -> Vec<(f64, f64, f64, f64)> {
+        Vec::new()
     }
     fn drag(&mut self, from: Point, to: Point) -> Result<String>;
     /// A click with a button other than left, or with modifier keys held

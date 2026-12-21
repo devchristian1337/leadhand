@@ -167,6 +167,8 @@ pub fn start() {
                 );
                 #[cfg(any(windows, target_os = "linux"))]
                 crate::platform::agent_cursor::AgentCursor::shared().hide();
+                #[cfg(windows)]
+                crate::platform::annotate_overlay::clear_all();
                 // A speech still playing stops with the agent.
                 crate::voice::stop_speaking();
             }

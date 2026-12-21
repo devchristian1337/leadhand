@@ -26,7 +26,7 @@
 
 **Leadhand** is an open-source [MCP](https://modelcontextprotocol.io) server — a computer-use agent (CUA) backend — that lets any coding agent use your computer the way a person does. It reads the screen through accessibility trees, clicks and types **in the background** so your mouse stays yours, shows an agent pointer where it is working, zooms in on small text, and drives tabs in your signed-in Chrome — on **macOS, Windows and Linux**.
 
-It is built to be fast. On Windows 11, Leadhand 0.20.1 reads a File Explorer window in **44 ms** (~2.1K tokens) from 100 to 20,000 files, clicks Calculator buttons by element id in **4–5 ms** per click (`20.5 ms` for five clicks), starts an already-running app check in **3 ms**, and captures a live display frame in **15 ms** (vs 26 ms one-shot) ([Speed](#speed), [Benchmarks](#benchmarks)). It can watch the screen live, point out where to click with a caption, teach a task by demonstrating it or by guiding your own clicks, and stop the moment you press Escape twice. It also chooses menu items by path, runs an element's own accessibility actions, waits for an element instead of sleeping, manages windows, quits apps, clicks with any button and modifier, and in Chrome scrolls, drags, goes back and forward, and reads the console and network.
+It is built to be fast. On Windows 11, Leadhand 0.20.1 reads a File Explorer window in **44 ms** (~2.1K tokens) from 100 to 20,000 files, clicks Calculator buttons by element id in **4–5 ms** per click (`20.5 ms` for five clicks), starts an already-running app check in **3 ms**, and captures a live display frame in **15 ms** (vs 26 ms one-shot) ([Speed](#speed), [Benchmarks](#benchmarks)). It can watch the screen live, point out where to click with a caption, annotate a whole screen like a labelled diagram (on Windows), teach a task by demonstrating it or by guiding your own clicks, and stop the moment you press Escape twice. It also chooses menu items by path, runs an element's own accessibility actions, waits for an element instead of sleeping, manages windows, quits apps, clicks with any button and modifier, and in Chrome scrolls, drags, goes back and forward, and reads the console and network.
 
 **Works with Claude Code, Codex and Cursor**, or any other MCP client, with any model — no vision model is required for interaction.
 
@@ -42,7 +42,7 @@ It is built to be fast. On Windows 11, Leadhand 0.20.1 reads a File Explorer win
 - [Apps and sites the agent may use](#apps-and-sites-the-agent-may-use)
 - [Speed](#speed)
 - [Showing the user, and handing back control](#showing-the-user-and-handing-back-control)
-- [Tools](#tools-60)
+- [Tools](#tools-61)
 - [Repository layout](#repository-layout)
 - [Environment flags](#environment-flags)
 - [Embedding in an app](#embedding-in-an-app)
@@ -254,16 +254,37 @@ On macOS the menu bar shows the screen-recording indicator while the capture run
 
 The server's instructions tell the agent to offer the two when asked to show or teach. Guiding is not available on Linux, where the server does not read the mouse yet. The macOS side is written to match the Windows one but has not been compiled or run.
 
+**Explain a screen.** When someone asks what a screen is for rather than how to do one thing on it, `annotate` turns the screen into a labelled diagram: several annotations in one call, each anchored to an element from the latest `get_app_state` (or to screen coordinates or a rectangle), all staying up together until they are cleared, where `point_at` shows one caption at a time.
+
+```json
+{"annotations": [
+  {"kind": "highlight", "element_id": "e4", "color": "blue", "text": "The settings pages: each entry opens a section"},
+  {"kind": "badge", "element_id": "e65", "text": "Interface language: follows the computer's"},
+  {"kind": "circle", "element_id": "e76", "color": "red", "text": "Escape stops the agent"},
+  {"kind": "arrow", "element_id": "e62", "to_element_id": "e63"},
+  {"kind": "caption", "x": 1180, "y": 420, "text": "Changes here apply at once"}
+], "group": "page1"}
+```
+
+- **Kinds**: `highlight` (a rounded outline), `circle` (an ellipse), `badge` (a numbered disc on the target's corner, counting up across calls), `arrow` (from one target to another) and `caption` (text with an arrow to its target). Any kind can carry `text`, which becomes a caption beside it joined by a leader line. Colours are names or hex; the default is the agent pointer's white with a dark outline, which reads on light and dark apps alike.
+- **Captions lay themselves out**: beside the target on the first of right, left, below and above where they cover neither another caption nor what they describe, and none of the app's other controls when such a place exists, even outside the window; `side` picks one. They wrap at about 280 px and take up to 200 characters.
+- **They add up and draw in**: a later call adds to what is up, so a diagram is built step by step, and within a call each annotation is traced after the one before (`stagger_ms`): an outline or circle is drawn round, an arrow grows, a caption follows its leader. With Windows' animation effects turned off they appear at once.
+- **They go when they stop being true**: `clear` removes all (`["all"]`), ids or a `group`, and `seconds` makes a call's annotations expire. They also remove themselves when their window moves, is resized, minimized or closed, and when its content scrolls (an annotated element found more than 3 px from where it was drawn takes that window's annotations with it, within about a quarter of a second); they are hidden while another app's window covers what they mark, and end with the server or when you press Escape twice. At most 20 a call and 60 on screen.
+- **They only draw**: the overlay is a click-through window that takes no input and never moves anybody's pointer, so the app underneath works as usual. An element is placed by its bounds alone, with no hit test, so one that `click` would refuse as covered can still be annotated. Sizes follow each display's scaling (`COMPUTER_USE_ANNOTATION_SCALE` makes them larger for a projector or a recording).
+- **Captures leave them out**: `screenshot`, `zoom`, OCR and recordings do not show the diagram, so the agent reads the app and not its own notes; `screenshot` with `annotations: true` waits for the drawing to finish and includes it, to check the result. The overlay is taken out of capture only for the moment Leadhand captures (Windows 10 version 2004 or later), so your own screen recording or share shows it.
+
+To explain a whole page the agent annotates what is visible, scrolls the page or list to its end with `scroll` and its `element_id`, and after each scroll reads the app again and annotates that screenful; the server's instructions say so. `annotate` is a `run_steps` step like any other, so drawing, `speak` and `wait` can alternate in one call. It draws on Windows only so far: on macOS and Linux it returns an error that says to use `point_at`.
+
 **Escape twice stops the agent.** When you press Escape twice within 0.7 s while an agent is working (a tool call in the last 20 seconds), every action that is not read-only is refused with `stopped_by_user`, telling the agent to stop and ask you what to do next. A `wait` or `run_steps` in progress ends at once. Reads still work, and the stop ends by itself once the agent has made no call for 15 seconds, so your next request starts normally. The key is read from the hardware key state, without an event tap, so it never delays or swallows your typing, and an Escape the agent sends to an app does not count. `COMPUTER_USE_ESCAPE_STOP=0` turns it off.
 
-## Tools (60)
+## Tools (61)
 
 | Area    | Tools                                                                                                                                                                                                      |
 | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | See     | `list_apps`, `get_app_state` (with `query`), `wait_for`, `screenshot` (one-shot or `live`), `zoom`, `list_displays`, `list_windows`                                                                         |
 | Act     | `click` (any button, with modifiers), `right_click`, `hover`, `drag`, `scroll`, `type_text`, `set_value`, `select_text`, `press_key` (with `repeat`), `perform_action`, `invoke_menu`, `wait` (seconds or `ms`), `run_steps` |
 | Apps and windows | `activate_app`, `launch_app` (with files, URLs, arguments and `return_state`), `quit_app`, `set_window` (move, resize, minimize, maximize, close)                                                          |
-| Show and talk | `point_at` (the agent pointer with a caption, no input; `wait` for a read or for the person's own click), `speak`, `listen`                                                                                                                                                    |
+| Show and talk | `point_at` (the agent pointer with a caption, no input; `wait` for a read or for the person's own click), `annotate` (a labelled diagram over the screen: outlines, circles, arrows, numbered badges and captions that stay until cleared; Windows), `speak`, `listen`                                                                                                                                                    |
 | Scripts and recordings | `run_script` (sandboxed JavaScript over the tools), `start_recording`, `stop_recording` (steps, screenshots and a replayable `run_steps` list) |
 | Clipboard | `clipboard_read`, `clipboard_write` (plain text)                                                                                                                                                         |
 | Browser | `browser_open_tab`, `browser_list_tabs`, `browser_use_tab`, `browser_release_tab`, `browser_select_tab`, `browser_navigate` (url, back, forward, reload), `browser_snapshot` (with `query`), `browser_read`, `browser_screenshot` (view, full page or one element), `browser_page_errors`, `browser_console`, `browser_network`, `browser_evaluate` (opt-in), `browser_click` (double, right, middle), `browser_hover`, `browser_scroll`, `browser_drag`, `browser_type`, `browser_fill`, `browser_select_option`, `browser_upload_file`, `browser_download`, `browser_list_downloads`, `browser_request_credentials`, `browser_press_key`, `browser_handle_dialog`, `browser_close_tab`, `browser_close_all_tabs` |
@@ -449,6 +470,7 @@ Some agents run their commands in a sandbox: a restricted or low-integrity token
 | `COMPUTER_USE_BROWSER=0`                   | Hide the `browser_*` tools                                      |
 | `COMPUTER_USE_AGENT_CURSOR=0`              | Do not draw the agent pointer                                   |
 | `COMPUTER_USE_AGENT_CURSOR_TASK_FADE_SECS` | How long the pointer stays after the last tool call (default 8) |
+| `COMPUTER_USE_ANNOTATION_SCALE`            | Windows: draw `annotate`'s annotations this much larger or smaller than the display's scaling makes them, from 0.5 to 3 (default 1) |
 | `COMPUTER_USE_ALLOW_SECURE_FIELD_INPUT=1`  | Allow typing into password fields (refused by default)          |
 | `COMPUTER_USE_REMOTE_CONTROL=1`            | Remote-desktop mode: input takes over the real pointer          |
 | `COMPUTER_USE_AX_TYPING=0`                 | macOS: type every `type_text` as keys, never as an accessibility insert |
@@ -509,7 +531,7 @@ Each of `supportDir`, `bridgeSocket`, `envPrefix`, `agentCursorName`, `agentCurs
 
 ## Prompting your agent
 
-Look → act → verify. Start an app with `launch_app` and `return_state: true` to get its ids with the launch, or `get_app_state` for an app that is open; act by id with `return_state: true` to see the result in the same call, a whole known flow in one `run_steps`, and `screenshot` when the tree cannot show it. Read pages with `browser_read`, and let the user type passwords through `browser_request_credentials`. Use `zoom` for small text, `hover` for menus that appear on mouse-over, `wait` after loads, keyboard shortcuts for stubborn widgets, `screenshot` with `live: true` and `after` to watch for a change instead of polling, and `point_at` to show the user where something is, with `wait: "read"` before a step you perform or `wait: "click"` for one they do themselves. If a call fails with `stopped_by_user`, the user pressed Escape twice: stop and ask. The system-prompt text MT Code gives its agents lives in [`CodexDeveloperInstructions.ts`](https://github.com/munimtechnologies/mtcode/blob/main/apps/server/src/provider/CodexDeveloperInstructions.ts) and is a good starting point.
+Look → act → verify. Start an app with `launch_app` and `return_state: true` to get its ids with the launch, or `get_app_state` for an app that is open; act by id with `return_state: true` to see the result in the same call, a whole known flow in one `run_steps`, and `screenshot` when the tree cannot show it. Read pages with `browser_read`, and let the user type passwords through `browser_request_credentials`. Use `zoom` for small text, `hover` for menus that appear on mouse-over, `wait` after loads, keyboard shortcuts for stubborn widgets, `screenshot` with `live: true` and `after` to watch for a change instead of polling, and `point_at` to show the user where something is, with `wait: "read"` before a step you perform or `wait: "click"` for one they do themselves. To explain a screen rather than a task, `annotate` everything worth explaining on it in one call, then scroll and annotate each further screenful. If a call fails with `stopped_by_user`, the user pressed Escape twice: stop and ask. The system-prompt text MT Code gives its agents lives in [`CodexDeveloperInstructions.ts`](https://github.com/munimtechnologies/mtcode/blob/main/apps/server/src/provider/CodexDeveloperInstructions.ts) and is a good starting point.
 
 ## Contributing
 

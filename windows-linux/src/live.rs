@@ -146,6 +146,9 @@ mod duplication {
     }
 
     pub fn frame(request: &LiveRequest) -> Result<LiveFrame, LiveError> {
+        // The stream stays open for 5 s after the last live call; annotations
+        // stay out of it that long.
+        crate::capture::before_screen_read(Duration::from_secs(6));
         STATE.with(|state| state.borrow_mut().serve(request))
     }
 

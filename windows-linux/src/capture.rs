@@ -304,6 +304,42 @@ pub(crate) fn finish(image: RgbaImage, frame: CaptureFrame, max_width: u32, form
     Ok(Capture { bytes: encode_image(image, 0, format)?, frame, pixel_width, pixel_height, solid })
 }
 
+/// Whether the capture being taken shows what annotate drew (screenshot's
+/// `annotations`). Captures leave the diagram out otherwise, so the agent
+/// sees the app it is working on, not its own notes over it.
+static WITH_ANNOTATIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Take `capture` with the annotations in it (`include`) or out of it.
+pub fn with_annotations<T>(include: bool, capture: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering;
+    let before = WITH_ANNOTATIONS.swap(include, Ordering::SeqCst);
+    let taken = capture();
+    WITH_ANNOTATIONS.store(before, Ordering::SeqCst);
+    taken
+}
+
+/// Before the screen is read: take the annotation overlay out of what a
+/// capture sees, for this capture and any other within `hold`, or (inside
+/// `with_annotations(true, …)`) wait until it is fully drawn and in.
+pub(crate) fn before_screen_read(hold: std::time::Duration) {
+    #[cfg(windows)]
+    {
+        if WITH_ANNOTATIONS.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::platform::annotate_overlay::show_in_capture();
+        } else {
+            crate::platform::annotate_overlay::hide_from_capture(hold);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hold;
+    }
+}
+
+/// How long the overlay stays out of captures after a one-off capture: long
+/// enough that a burst of them does not flick it in and out.
+const ANNOTATIONS_OUT: std::time::Duration = std::time::Duration::from_millis(600);
+
 pub fn capture_display(index: usize, max_width: u32, format: CaptureFormat) -> Result<Capture> {
     guarded("display capture", || capture_display_inner(index, max_width, format))
 }
@@ -318,6 +354,7 @@ fn capture_display_inner(index: usize, max_width: u32, format: CaptureFormat) ->
         ))
     })?;
     let frame = display_frames(&monitors)[index];
+    before_screen_read(ANNOTATIONS_OUT);
     let image = monitor
         .capture_image()
         .map_err(|error| DesktopError::new(format!("failed to capture display: {error}")))?;
@@ -361,6 +398,7 @@ fn capture_region_inner(
         .or_else(|| monitors.first().zip(frames.first().copied()))
         .ok_or_else(|| DesktopError::new("no display contains that region — call list_displays"))?;
     let (mx, my) = (display.x, display.y);
+    before_screen_read(ANNOTATIONS_OUT);
     let image = monitor
         .capture_image()
         .map_err(|error| DesktopError::new(format!("failed to capture display: {error}")))?;
@@ -402,6 +440,23 @@ fn capture_app_window_inner(pid: u32, max_width: u32, format: CaptureFormat) -> 
     let title = window.title().unwrap_or_default();
     let (image, frame) = window_pixels(window)?;
     Ok((finish(image, frame, max_width, format)?, title))
+}
+
+/// Where the window `capture_app_window` would capture sits on screen, and
+/// its title: for capturing it as it shows on screen, annotations included.
+pub fn app_window_frame(pid: u32) -> Result<(CaptureFrame, String)> {
+    guarded("window lookup", || {
+        let windows = Window::all()
+            .map_err(|error| DesktopError::new(format!("failed to enumerate windows: {error}")))?;
+        let window = pick_window(&windows, pid, None)?;
+        let frame = CaptureFrame {
+            x: f64::from(window.x().unwrap_or(0)),
+            y: f64::from(window.y().unwrap_or(0)),
+            width: f64::from(window.width().unwrap_or(0)),
+            height: f64::from(window.height().unwrap_or(0)),
+        };
+        Ok((frame, window.title().unwrap_or_default()))
+    })
 }
 
 /// The raw pixels of one of `pid`'s windows and where it sits on screen, for

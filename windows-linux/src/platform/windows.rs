@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use uiautomation::UIAutomation;
 use uiautomation::UIElement;
-use uiautomation::core::{UICacheRequest, UICondition};
+use uiautomation::core::{UICacheRequest, UICondition, UITreeWalker};
 use uiautomation::inputs::{Mouse, MouseButton};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UIRangeValuePattern, UIScrollItemPattern, UIScrollPattern,
@@ -21,7 +21,7 @@ use uiautomation::variants::Variant;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
@@ -36,7 +36,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, MOUSEINPUT, MapVirtualKeyW, SendInput, SetKeyboardState, VIRTUAL_KEY, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, EnumWindows, GW_OWNER, GetClassNameW,
+    ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, EnumThreadWindows, EnumWindows, GW_OWNER, GetClassNameW,
+    GetClientRect,
     GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible,
@@ -365,7 +366,7 @@ impl WindowsDesktop {
                 // scroll itself into view once, then measure again.
                 let on_screen = Self::check_on_screen(id, *window, x, y);
                 let visible = on_screen.is_ok();
-                let mut placed = on_screen.and_then(|()| self.check_hit(id, element, x, y));
+                let mut placed = on_screen.and_then(|()| self.check_hit(id, element, *window, x, y));
                 // On screen, yet something else answers at its centre: a page
                 // that is still sliding in puts its controls where they will
                 // be a moment before they are there (Settings' colour page
@@ -378,7 +379,7 @@ impl WindowsDesktop {
                     if let Ok(now) = Self::center(element) {
                         (x, y) = now;
                     }
-                    placed = Self::check_on_screen(id, *window, x, y).and_then(|()| self.check_hit(id, element, x, y));
+                    placed = Self::check_on_screen(id, *window, x, y).and_then(|()| self.check_hit(id, element, *window, x, y));
                 }
                 if let Err(error) = placed {
                     let scrolled = element
@@ -390,7 +391,7 @@ impl WindowsDesktop {
                     }
                     (x, y) = Self::await_scrolled(id, *window, element, (x, y))?;
                     Self::check_on_screen(id, *window, x, y)?;
-                    self.check_hit(id, element, x, y)?;
+                    self.check_hit(id, element, *window, x, y)?;
                 }
                 (x, y, *window)
             }
@@ -433,19 +434,24 @@ impl WindowsDesktop {
     /// covers the point (the element, whose centre it is, would), and after
     /// 25 steps. Without the cached requests or runtime ids it falls back to
     /// `check_hit_live`.
-    fn check_hit(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
+    ///
+    /// One answer is not believed: a childless element that spans the whole
+    /// window (`hit_is_empty_layer`). An app can keep such a layer on top of
+    /// its content for dialogs it is not showing, and its hit test then
+    /// answers with the layer at every point of the window.
+    fn check_hit(&self, id: u32, element: &UIElement, window: HWND, x: f64, y: f64) -> Result<()> {
         let Some(requests) = self.batch.as_ref().and_then(|batch| batch.hit.as_ref()) else {
-            return self.check_hit_live(id, element, x, y);
+            return self.check_hit_live(id, element, window, x, y);
         };
         let Ok(target) = element.get_runtime_id() else {
-            return self.check_hit_live(id, element, x, y);
+            return self.check_hit_live(id, element, window, x, y);
         };
         let point = UIPoint::new(x.round() as i32, y.round() as i32);
         let Ok(hit) = self.automation.element_from_point_build_cache(point, &requests.at_point) else {
             return Ok(());
         };
         let Some(hit_id) = cached_runtime_id(&hit) else {
-            return self.check_hit_live(id, element, x, y);
+            return self.check_hit_live(id, element, window, x, y);
         };
         if hit_id == target {
             return Ok(());
@@ -484,9 +490,33 @@ impl WindowsDesktop {
             }
             at = parent;
         }
+        if Self::hit_is_empty_layer(&walker, &hit, bounds_of(hit.get_cached_bounding_rectangle()), window) {
+            return Ok(());
+        }
         let kind = hit.get_cached_localized_control_type().unwrap_or_default();
         let name = hit.get_cached_name().unwrap_or_default();
         Err(Self::covered_error(id, x, y, kind, name))
+    }
+
+    /// Whether what the hit test answered with is an empty layer over the
+    /// whole window (see `outline::empty_window_layer`), which says nothing
+    /// about what is at the point.
+    fn hit_is_empty_layer(walker: &UITreeWalker, hit: &UIElement, bounds: Option<Bounds>, window: HWND) -> bool {
+        let Some(bounds) = bounds else { return false };
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        let measured = unsafe { GetClientRect(window, &mut client).is_ok() && ClientToScreen(window, &mut origin).as_bool() };
+        if !measured {
+            return false;
+        }
+        let client = Bounds::new(
+            f64::from(origin.x),
+            f64::from(origin.y),
+            f64::from(client.right - client.left),
+            f64::from(client.bottom - client.top),
+        );
+        // The size first: looking for a child is a call into the app.
+        outline::empty_window_layer(&bounds, true, &client) && walker.get_first_child(hit).is_err()
     }
 
     fn covered_error(id: u32, x: f64, y: f64, kind: String, name: String) -> DesktopError {
@@ -502,7 +532,7 @@ impl WindowsDesktop {
     }
 
     /// `check_hit` through live calls, one per property per step.
-    fn check_hit_live(&self, id: u32, element: &UIElement, x: f64, y: f64) -> Result<()> {
+    fn check_hit_live(&self, id: u32, element: &UIElement, window: HWND, x: f64, y: f64) -> Result<()> {
         let Ok(hit) = self.automation.element_from_point(UIPoint::new(x.round() as i32, y.round() as i32)) else {
             return Ok(());
         };
@@ -533,6 +563,9 @@ impl WindowsDesktop {
                 break;
             }
             at = walker.get_parent(&node).ok();
+        }
+        if Self::hit_is_empty_layer(&walker, &hit, bounds_of(hit.get_bounding_rectangle()), window) {
+            return Ok(());
         }
         let kind = hit.get_localized_control_type().unwrap_or_default();
         let name = hit.get_name().unwrap_or_default();
@@ -609,7 +642,7 @@ impl WindowsDesktop {
     /// click-through overlays (another agent's pointer, a recorder's frame)
     /// and windows DWM keeps cloaked (apps on another virtual desktop,
     /// suspended Store apps). Below one, the answer is a top-level window.
-    fn window_at(point: POINT) -> Option<HWND> {
+    pub(crate) fn window_at(point: POINT) -> Option<HWND> {
         let at = unsafe { WindowFromPoint(point) };
         if at.0.is_null() {
             return None;
@@ -737,7 +770,7 @@ impl WindowsDesktop {
     /// Whether DWM keeps the window off screen: on another virtual desktop,
     /// or a suspended or not yet shown UWP frame. It is visible to Win32 but
     /// shows nothing and takes no input.
-    fn is_cloaked(hwnd: HWND) -> bool {
+    pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
         let mut cloaked = 0u32;
         unsafe {
             DwmGetWindowAttribute(
@@ -895,7 +928,7 @@ impl WindowsDesktop {
 
     /// Top-level window under a screen point, unless it is one of ours (the
     /// agent pointer overlay).
-    fn root_at(x: f64, y: f64) -> Option<HWND> {
+    pub(crate) fn root_at(x: f64, y: f64) -> Option<HWND> {
         let at = Self::window_at(POINT { x: x.round() as i32, y: y.round() as i32 })?;
         let root = unsafe { GetAncestor(at, GA_ROOT) };
         let mut pid = 0u32;
@@ -1447,7 +1480,24 @@ impl WindowsDesktop {
             return false;
         };
         if !Self::accepts_posted_mouse(hwnd) {
-            return false;
+            // A winit window (GPUI-style and other Rust apps) scrolls what is
+            // under the pointer position it last heard of, not the point the
+            // wheel message carries: tell it the pointer is on the target
+            // first. Both are posted, so the person's pointer stays put.
+            if !mods.is_empty() || !Self::is_winit_window(hwnd) {
+                return false;
+            }
+            let mut client = POINT { x: sx, y: sy };
+            if !unsafe { ScreenToClient(hwnd, &mut client) }.as_bool() {
+                return false;
+            }
+            let client = message_point(hwnd, client);
+            let moved = unsafe {
+                PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), Self::pack_client_lparam(client.x, client.y))
+            };
+            if moved.is_err() {
+                return false;
+            }
         }
         let lparam = Self::pack_client_lparam(sx, sy);
         let (message, delta) = if horizontal != 0 {
@@ -1465,6 +1515,27 @@ impl WindowsDesktop {
         (0..delta.unsigned_abs()).all(|_| {
             unsafe { PostMessageW(Some(hwnd), message, WPARAM((notch << 16) | mk), lparam) }.is_ok()
         })
+    }
+
+    /// Whether `hwnd` is a winit window: its class is winit's, and its
+    /// thread owns winit's event target window.
+    fn is_winit_window(hwnd: HWND) -> bool {
+        unsafe extern "system" fn find_event_target(hwnd: HWND, found: LPARAM) -> BOOL {
+            if WindowsDesktop::class_name(hwnd) == "Winit Thread Event Target" {
+                unsafe { *(found.0 as *mut bool) = true };
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        if Self::class_name(hwnd) != "Window Class" {
+            return false;
+        }
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        let mut found = false;
+        unsafe {
+            let _ = EnumThreadWindows(thread, Some(find_event_target), LPARAM(&mut found as *mut bool as isize));
+        }
+        found
     }
 
     fn scroll_wheel(horizontal: bool, notches: i32) -> Result<()> {
@@ -3317,6 +3388,70 @@ impl Desktop for WindowsDesktop {
         self.point_coordinates(target)
     }
 
+    fn element_place(&mut self, id: u32) -> Result<super::ElementPlace> {
+        let (element, window) = match self.resolve(id)? {
+            Target::Ocr { x, y, window } => {
+                return Ok(super::ElementPlace { rect: (x, y, x, y), window: Some(window.0 as isize), follow: None });
+            }
+            Target::Element { minimized: true, .. } => return Err(outline::minimized_error(id)),
+            Target::Element { element, window, .. } => (element, window),
+        };
+        let edges = |element: &UIElement| {
+            let rect = element.get_bounding_rectangle().ok()?;
+            Some((
+                f64::from(rect.get_left()),
+                f64::from(rect.get_top()),
+                f64::from(rect.get_right()),
+                f64::from(rect.get_bottom()),
+            ))
+        };
+        let out_of_view = || {
+            DesktopError::new(format!(
+                "e{id} is not on screen (scrolled out of view, or collapsed), so there is nothing to draw beside — \
+                 scroll it into view and call get_app_state again"
+            ))
+        };
+        let (left, top, right, bottom) = edges(&element).ok_or_else(out_of_view)?;
+        // What shows of it inside its window: an element half scrolled away
+        // is marked where it can be seen.
+        let mut frame = RECT::default();
+        if unsafe { GetWindowRect(window, &mut frame) }.is_err() {
+            return Err(out_of_view());
+        }
+        let (left, top) = (left.max(f64::from(frame.left)), top.max(f64::from(frame.top)));
+        let (right, bottom) = (right.min(f64::from(frame.right)), bottom.min(f64::from(frame.bottom)));
+        if right - left < 1.0 || bottom - top < 1.0 {
+            return Err(out_of_view());
+        }
+        // UI Automation elements are free-threaded proxies in this process's
+        // multithreaded apartment, so the watcher thread may ask this one
+        // where it is.
+        struct Followed(UIElement);
+        unsafe impl Send for Followed {}
+        let followed = Followed(element);
+        let follow: super::Follow = Box::new(move || {
+            let followed = &followed;
+            let (l, t, r, b) = edges(&followed.0)?;
+            // Clipped the same way, so a window edge does not read as movement.
+            Some((l.max(f64::from(frame.left)), t.max(f64::from(frame.top)), r.min(f64::from(frame.right)), b.min(f64::from(frame.bottom))))
+        });
+        Ok(super::ElementPlace { rect: (left, top, right, bottom), window: Some(window.0 as isize), follow: Some(follow) })
+    }
+
+    fn element_rects(&mut self) -> Vec<(f64, f64, f64, f64)> {
+        // From the properties the read fetched with each element: no call
+        // into the app, and nothing where the read had to go without them.
+        self.registry
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::Element { element, .. } => bounds_of(element.get_cached_bounding_rectangle()),
+                Entry::Ocr { .. } => None,
+            })
+            .filter(Bounds::has_area)
+            .map(|bounds| (bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height))
+            .collect()
+    }
+
     fn locate_bounds(&mut self, target: Point) -> Option<(f64, f64, f64, f64)> {
         let Point::Element(id) = target else { return None };
         let Ok(Target::Element { element, .. }) = self.resolve(id) else { return None };
@@ -3837,16 +3972,22 @@ impl Desktop for WindowsDesktop {
                 return Ok(format!("{label} in background"));
             }
             // Last resort: the wheel goes to whatever is under the real
-            // pointer, so the pointer has to move there.
+            // pointer, so the pointer has to move there, and goes back.
             let (x, y) = point?;
+            let borrowed = Self::borrow_pointer();
             Self::jump_cursor(x, y)?;
-            if horizontal != 0 {
-                Self::scroll_wheel(true, horizontal)?;
-            }
-            if vertical != 0 {
-                Self::scroll_wheel(false, vertical)?;
-            }
-            return Ok(format!("{label} via cursor"));
+            let wheeled = (|| {
+                if horizontal != 0 {
+                    Self::scroll_wheel(true, horizontal)?;
+                }
+                if vertical != 0 {
+                    Self::scroll_wheel(false, vertical)?;
+                }
+                Ok(())
+            })();
+            let back = Self::return_pointer(borrowed);
+            wheeled?;
+            return Ok(format!("{label} via cursor{back}"));
         }
         // No element: scroll whatever is under the pointer where it already is.
         if horizontal != 0 {
