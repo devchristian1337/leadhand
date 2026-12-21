@@ -413,6 +413,34 @@ impl LinuxDesktop {
             .is_some_and(|state| state.contains(State::Focused))
     }
 
+    /// Whether keys pressed now go to this element: it has the focus, and its
+    /// app is the one in front.
+    fn takes_keys(&self, element: &ElementRef) -> bool {
+        let (front, pid) = (Self::front_pid(), self.pid_for_bus(&element.bus));
+        (front == 0 || pid == 0 || front == pid) && self.has_focus(element)
+    }
+
+    /// `takes_keys`, given the moment a window needs to come forward.
+    fn soon_takes_keys(&self, element: &ElementRef) -> bool {
+        (0..16).any(|look| {
+            if look > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            self.takes_keys(element)
+        })
+    }
+
+    /// For a toolkit or window manager that gives an element the focus inside
+    /// a window it leaves behind: raise the window, then ask again.
+    fn raise_and_focus(&self, element: &ElementRef) -> bool {
+        let pid = self.pid_for_bus(&element.bus);
+        if pid != 0 {
+            let _ = self.raise_x11_window(pid);
+        }
+        let _ = self.grab_focus(element);
+        self.soon_takes_keys(element)
+    }
+
     /// The pid of the app in front; 0 when the window manager does not say.
     fn front_pid() -> u32 {
         apps::list_apps().ok().and_then(|apps| apps.into_iter().find(|app| app.frontmost)).map_or(0, |app| app.pid)
@@ -423,36 +451,19 @@ impl LinuxDesktop {
     /// wrong window can send or confirm something there, so the field has to
     /// say it has it before any is sent.
     fn focus_for_keys(&self, id: u32, element: &ElementRef) -> Result<()> {
-        let pid = self.pid_for_bus(&element.bus);
-        let ready = || {
-            let front = Self::front_pid();
-            (front == 0 || pid == 0 || front == pid) && self.has_focus(element)
-        };
-        if ready() {
+        if self.takes_keys(element) {
             return Ok(());
         }
         crate::policy::check_foreground("type a line break as the Return key, which only reaches the window in front")?;
         // Taking the focus selects all of a GTK entry's text, and the first
         // key would then replace it: put the caret back afterwards.
         let caret = self.caret_offset(element).ok();
-        let settled = || {
-            (0..15).any(|_| {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                ready()
-            })
-        };
         let _ = self.grab_focus(element);
-        if !settled() {
-            if pid != 0 {
-                let _ = self.raise_x11_window(pid);
-            }
-            let _ = self.grab_focus(element);
-            if !settled() {
-                return Err(DesktopError::new(format!(
-                    "e{id} did not take the keyboard focus, so nothing was typed: the text has a line break, which is \
-                     typed as Return — click the field first, or use set_value"
-                )));
-            }
+        if !self.soon_takes_keys(element) && !self.raise_and_focus(element) {
+            return Err(DesktopError::new(format!(
+                "e{id} did not take the keyboard focus, so nothing was typed: the text has a line break, which is \
+                 typed as Return — click the field first, or use set_value"
+            )));
         }
         if let Some(caret) = caret
             && let Ok(text) = self.text_proxy(element)
@@ -1773,7 +1784,18 @@ impl Desktop for LinuxDesktop {
                 if let Ok((x, y)) = self.center(&reference) {
                     AgentCursor::shared().press(x, y);
                 }
-                return Ok(format!("focused e{id}"));
+                // The focus inside a window that stays behind brings no keys:
+                // they would go to the window the person is in.
+                let behind = !crate::capture::on_wayland()
+                    && !self.soon_takes_keys(&reference)
+                    && !(crate::policy::check_foreground("bring the field's window to the front for typing").is_ok()
+                        && self.raise_and_focus(&reference));
+                let note = if behind {
+                    " in its window, which is not in front: keys go elsewhere until activate_app brings it forward"
+                } else {
+                    ""
+                };
+                return Ok(format!("focused e{id}{note}"));
             }
             if click_count <= 1 && !cell {
                 // Wait for the agent pointer to land before invoking, matching Win/Mac.

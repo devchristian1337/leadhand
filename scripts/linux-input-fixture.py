@@ -23,7 +23,10 @@ def field(widget, name):
 
 
 if kind == "other":
-    field(Gtk.Entry(), "Other")
+    entry = field(Gtk.Entry(), "Other")
+    held = Gtk.Label(label="other: ")
+    box.pack_start(held, False, False, 0)
+    entry.connect("changed", lambda e: held.set_text("other: " + e.get_text()))
 else:
     query = field(Gtk.Entry(), "Query")
     sent = Gtk.Label(label="sent: nothing")
@@ -32,7 +35,10 @@ else:
     box.pack_start(held, False, False, 0)
     query.connect("changed", lambda entry: held.set_text("query: " + entry.get_text()))
     query.connect("activate", lambda entry: sent.set_text("sent: " + entry.get_text()))
-    field(Gtk.Entry(visibility=False), "Secret")
+    secret = field(Gtk.Entry(visibility=False), "Secret")
+    length = Gtk.Label(label="secret length 0")
+    box.pack_start(length, False, False, 0)
+    secret.connect("changed", lambda entry: length.set_text(f"secret length {len(entry.get_text())}"))
     notes = field(Gtk.TextView(), "Notes")
     lines = Gtk.Label(label="notes: ")
     box.pack_start(lines, False, False, 0)

@@ -58,7 +58,7 @@ const checks = [
     await sleep(300);
     const after = await state();
     assert.match(after, /sent: perché/);
-    assert.doesNotMatch((await call("get_app_state", { app: String(other.pid) })).text, /perch/, "nothing went to the person's window");
+    assert.doesNotMatch((await call("get_app_state", { app: String(other.pid) })).text, /other: [^"]/, "nothing went to the person's window");
   }],
   ["what the field held is kept, not replaced", async () => {
     await type("Query", "one ");
@@ -95,11 +95,22 @@ const checks = [
     const kept = execFileSync("xmodmap", ["-pke"], { encoding: "utf8" });
     assert.equal(kept, layout, "the keyboard is as it was");
   }],
+  ["a click on a field in a window behind brings the keys there", async () => {
+    await userIsElsewhere();
+    const clicked = await call("click", { element_id: idOf(await state(), "Query") });
+    assert.match(clicked.text, /^focused e\d+$/);
+    await call("type_text", { text: "mine\n" });
+    await sleep(300);
+    assert.match(await state(), /sent: mine/);
+    assert.match((await call("get_app_state", { app: String(other.pid) })).text, /other: "/, "nothing went to the person's window");
+  }],
   ["a focused password field is left alone", async () => {
+    await userIsElsewhere();
     await call("click", { element_id: idOf(await state(), "Secret") });
     await sleep(300);
     const typed = await call("type_text", { text: "hunter2\n" });
     assert.match(typed.text, /password field, so nothing was typed/);
+    assert.match(await state(), /secret length 0/);
   }],
 ];
 
@@ -111,13 +122,16 @@ for (const [name, run] of checks) {
     let ready = false;
     for (let tries = 0; tries < 50 && !ready; tries++) {
       await sleep(200);
-      ready = /"Query"/.test(await state()) && !(await call("get_app_state", { app: String(other.pid) })).error;
+      // Both on screen, not only in the accessibility tree: a window mapped
+      // later takes the focus from whatever has it.
+      const { text } = await call("list_windows");
+      ready = /"LHMain"/.test(text) && /"LHOther"/.test(text) && /"Query"/.test(await state());
     }
     await run();
     console.log(`ok   ${name}`);
   } catch (error) {
     failed += 1;
-    console.error(`FAIL ${name}\n     ${error.message.replace(/\n/g, "\n     ")}\n     state: ${(await state()).replace(/\n/g, "\n     ")}`);
+    console.error(`FAIL ${name}\n     ${error.message.replace(/\n/g, "\n     ")}\n     state: ${(await state()).replace(/\n/g, "\n     ")}\n     other: ${(await call("get_app_state", { app: String(other.pid) })).text.replace(/\n/g, "\n     ")}\n     windows: ${(await call("list_windows")).text}`);
   } finally {
     main.kill();
     other.kill();
