@@ -13,6 +13,7 @@
 mod audio;
 mod eyes;
 mod gemini;
+mod glass;
 mod hands;
 mod indicator;
 mod key;

@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
     DT_CALCRECT, DT_EDITCONTROL, DT_LEFT, DT_NOPREFIX, DT_TOP, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
-    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+    OUT_DEFAULT_PRECIS, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -586,6 +586,21 @@ impl Surface {
     /// The pixels as `Canvas` draws them: premultiplied BGRA, top row first.
     pub(crate) fn pixels(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height * 4) as usize) }
+    }
+
+    /// Take the pixels from the screen instead, from (left, top) on. Windows
+    /// left out of captures are not in them.
+    pub(crate) unsafe fn grab(&mut self, left: i32, top: i32) -> bool {
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return false;
+            }
+            let taken = BitBlt(self.hdc, 0, 0, self.width, self.height, Some(screen), left, top, SRCCOPY).is_ok();
+            let _ = GdiFlush();
+            ReleaseDC(None, screen);
+            taken
+        }
     }
 
     /// Put the pixels on screen as `hwnd`, with its top left corner at (left, top).

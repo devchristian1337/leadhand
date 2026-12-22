@@ -3,6 +3,11 @@
 //! listening, thinking, speaking, working or off. It has two buttons
 //! (microphone, close), can be dragged elsewhere, and never takes the keyboard
 //! from the app the person is in.
+//!
+//! It is made of glass (`glass`): what is behind it shows through. To see
+//! that, the pill itself has to stay out of every screen capture, so neither
+//! screenshots nor recordings show it. With Windows' transparency effects
+//! turned off it is solid, and captures show it again.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,28 +19,37 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    GetWindowDisplayAffinity, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, w};
 
+use super::glass::{self, Glass, SOFT_INK, Tone};
 use super::lock;
 use crate::annotate::{Canvas, Color, Rect, TextEngine, TextMask};
 use crate::platform::annotate_overlay::{GdiText, Surface, display_at, reduce_motion, shapes};
 
 const FRAME_MS: u32 = 33;
-/// How often the pill puts itself back on top of other topmost windows.
+/// How often the pill puts itself back on top of other topmost windows, and
+/// looks whether it may be see-through.
 const RAISE_FRAMES: u64 = 60;
 
+/// Once nothing behind the pill has changed for this many frames, it looks
+/// there only every few, until something does.
+const CALM_FRAMES: u32 = 30;
+const CALM_EVERY: u32 = 3;
+
 /// The window at 96 dpi: the pill, and room around it for its shadow.
-const WIDTH: f64 = 420.0;
-const HEIGHT: f64 = 84.0;
-const MARGIN: f64 = 10.0;
+const WIDTH: f64 = 428.0;
+const HEIGHT: f64 = 92.0;
+const MARGIN: f64 = 14.0;
 /// Between the pill and the edges of the work area.
 const GAP: f64 = 14.0;
 
@@ -124,18 +138,22 @@ fn work(tool: &str, italian: bool) -> &'static str {
     if italian { translated } else { english }
 }
 
-fn color(mood: &Mood) -> Color {
+/// The disc of a mood, dark enough for a white sign on it. None while nothing
+/// goes on: its disc is plain glass.
+fn color(mood: &Mood) -> Option<Color> {
     let (r, g, b) = match mood {
-        Mood::Listening => (52, 199, 137),
-        Mood::Hearing => (64, 226, 130),
-        Mood::Thinking | Mood::Connecting => (240, 178, 61),
-        Mood::Speaking => (124, 140, 255),
-        Mood::Working(_) => (72, 178, 255),
-        Mood::Stopped | Mood::Muted => (138, 142, 156),
-        Mood::Failed => (255, 96, 92),
+        Mood::Listening => (0, 152, 136),
+        Mood::Hearing => (22, 162, 72),
+        Mood::Thinking | Mood::Connecting => (204, 122, 0),
+        Mood::Speaking => (98, 92, 235),
+        Mood::Working(_) => (10, 128, 250),
+        Mood::Stopped | Mood::Muted => return None,
+        Mood::Failed => ALARM,
     };
-    Color { r, g, b }
+    Some(Color { r, g, b })
 }
+
+const ALARM: (u8, u8, u8) = (240, 52, 46);
 
 // ----------------------------------------------------------------- drawing
 
@@ -229,9 +247,11 @@ impl Layout {
     }
 }
 
-/// One frame of the pill. `time` is in seconds and only moves things.
+/// What stands on the glass, in one frame. `ink` is the colour that can be
+/// read on it; `time` is in seconds and only moves things.
 fn draw(
     canvas: &mut Canvas,
+    ink: Color,
     layout: &Layout,
     status: &Status,
     (mic, out): (f64, f64),
@@ -243,26 +263,13 @@ fn draw(
     let scale = layout.scale;
     let pill = layout.pill();
     let middle = pill.center().1;
-    let radius = pill.height() / 2.0;
-    let accent = color(&status.mood);
-    canvas.clear();
-    for step in 1..=5 {
-        let soft = pill.inflate(f64::from(step) * 1.6 * scale);
-        let lower = Rect::new(soft.left, soft.top + 2.0 * scale, soft.right, soft.bottom + 2.0 * scale);
-        canvas.fill_round_rect(lower, radius + f64::from(step) * 1.6 * scale, Color::BLACK, 0.07);
-    }
-    canvas.fill_round_rect(pill, radius, Color { r: 66, g: 68, b: 80 }, 1.0);
-    canvas.fill_round_rect(pill.inflate(-1.0 * scale), radius - scale, Color { r: 20, g: 21, b: 27 }, 1.0);
-
     let center = (pill.left + 34.0 * scale, middle);
-    sign(canvas, center, scale, &status.mood, accent, (mic, out), time);
+    sign(canvas, center, scale, &status.mood, ink, (mic, out), time);
 
     let left = pill.left + 66.0 * scale;
     let room = layout.button(Press::Mute).0 - 22.0 * scale - left;
     let (title, hint) = words(&status.mood, italian);
     let caption = if status.caption.trim().is_empty() { hint } else { status.caption.as_str() };
-    let bright = Color { r: 245, g: 246, b: 250 };
-    let soft = Color { r: 178, g: 182, b: 196 };
     if status.mood == Mood::Failed && !caption.is_empty() {
         // What went wrong and what to do about it needs the room more than a
         // title does; the disc says that something is wrong.
@@ -274,36 +281,39 @@ fn draw(
             shown = format!("{}…", shown.chars().take(kept).collect::<String>().trim_end_matches('…'));
             mask = GdiText.render(&shown, room, size, false);
         }
-        canvas.blit_mask(&mask, left, middle - mask.height as f64 / 2.0, bright, 1.0);
+        canvas.blit_mask(&mask, left, middle - mask.height as f64 / 2.0, ink, 1.0);
     } else if caption.is_empty() {
         let mask = texts.line(title, 15.0 * scale, true);
-        canvas.blit_mask(mask, left, middle - mask.height as f64 / 2.0, bright, 1.0);
+        canvas.blit_mask(mask, left, middle - mask.height as f64 / 2.0, ink, 1.0);
     } else {
         let mask = texts.line(title, 15.0 * scale, true);
-        canvas.blit_mask(mask, left, middle - 21.0 * scale, bright, 1.0);
+        canvas.blit_mask(mask, left, middle - 21.0 * scale, ink, 1.0);
         let shown = texts.fit(caption, 13.0 * scale, room);
         let mask = texts.line(&shown, 13.0 * scale, false);
-        canvas.blit_mask(mask, left, middle + 1.0 * scale, soft, 1.0);
+        canvas.blit_mask(mask, left, middle + 1.0 * scale, ink, SOFT_INK);
     }
 
     for press in [Press::Mute, Press::Close] {
         let (x, y) = layout.button(press);
-        let disc = Rect::at(x, y).inflate(17.0 * scale);
-        let fill = if hover == Some(press) { 0.18 } else { 0.08 };
-        canvas.fill_round_rect(disc, 17.0 * scale, Color::WHITE, fill);
+        let off = press == Press::Mute && status.muted;
+        let (fill, opacity) = match hover == Some(press) {
+            hovered if off => (Color::WHITE, if hovered { 1.0 } else { 0.92 }),
+            hovered => (ink, if hovered { 0.24 } else { 0.12 }),
+        };
+        glass::bead(canvas, (x, y), 17.0 * scale, scale, fill, opacity);
         match press {
             Press::Close => {
                 let reach = 5.0 * scale;
-                canvas.stroke_path(&[(x - reach, y - reach), (x + reach, y + reach)], 1.8 * scale, bright, 1.0, 1.0);
-                canvas.stroke_path(&[(x - reach, y + reach), (x + reach, y - reach)], 1.8 * scale, bright, 1.0, 1.0);
+                canvas.stroke_path(&[(x - reach, y - reach), (x + reach, y + reach)], 1.8 * scale, ink, 1.0, 1.0);
+                canvas.stroke_path(&[(x - reach, y + reach), (x + reach, y - reach)], 1.8 * scale, ink, 1.0, 1.0);
             }
-            Press::Mute => microphone(canvas, (x, y), scale, status.muted),
+            Press::Mute => microphone(canvas, (x, y), scale, ink, status.muted),
         }
     }
 }
 
-fn microphone(canvas: &mut Canvas, (x, y): (f64, f64), scale: f64, off: bool) {
-    let ink = if off { color(&Mood::Failed) } else { Color { r: 245, g: 246, b: 250 } };
+fn microphone(canvas: &mut Canvas, (x, y): (f64, f64), scale: f64, ink: Color, off: bool) {
+    let ink = if off { Color { r: ALARM.0, g: ALARM.1, b: ALARM.2 } } else { ink };
     let at = |dx: f64, dy: f64| (x + dx * scale, y + dy * scale);
     let body = Rect::new(x - 2.8 * scale, y - 8.0 * scale, x + 2.8 * scale, y + 1.8 * scale);
     canvas.fill_round_rect(body, 2.8 * scale, ink, 1.0);
@@ -316,15 +326,19 @@ fn microphone(canvas: &mut Canvas, (x, y): (f64, f64), scale: f64, off: bool) {
     canvas.stroke_path(&cradle, 1.5 * scale, ink, 1.0, 1.0);
     canvas.stroke_path(&[at(0.0, 4.8), at(0.0, 7.6)], 1.5 * scale, ink, 1.0, 1.0);
     if off {
-        canvas.stroke_path(&[at(-7.5, -7.5), at(7.5, 7.5)], 4.2 * scale, Color { r: 34, g: 35, b: 42 }, 1.0, 1.0);
+        canvas.stroke_path(&[at(-7.5, -7.5), at(7.5, 7.5)], 4.2 * scale, Color::WHITE, 1.0, 1.0);
         canvas.stroke_path(&[at(-7.5, -7.5), at(7.5, 7.5)], 1.8 * scale, ink, 1.0, 1.0);
     }
 }
 
 /// The disc on the left: what the assistant is doing, without reading.
-fn sign(canvas: &mut Canvas, (x, y): (f64, f64), scale: f64, mood: &Mood, accent: Color, levels: (f64, f64), time: f64) {
+fn sign(canvas: &mut Canvas, (x, y): (f64, f64), scale: f64, mood: &Mood, ink: Color, levels: (f64, f64), time: f64) {
     let radius = 21.0 * scale;
-    canvas.fill_round_rect(Rect::at(x, y).inflate(radius), radius, accent, 0.2);
+    let (fill, opacity, accent) = match color(mood) {
+        Some(fill) => (fill, 0.94, Color::WHITE),
+        None => (ink, 0.14, ink),
+    };
+    glass::bead(canvas, (x, y), radius, scale, fill, opacity);
     let bar = |canvas: &mut Canvas, dx: f64, half: f64, width: f64| {
         let rect = Rect::new(x + (dx - width / 2.0) * scale, y - half * scale, x + (dx + width / 2.0) * scale, y + half * scale);
         canvas.fill_round_rect(rect, width / 2.0 * scale, accent, 1.0);
@@ -390,6 +404,9 @@ struct Pill {
     levels: Levels,
     press: Box<dyn Fn(Press) + Send>,
     surface: Option<Surface>,
+    /// The glass it is made of, and whether one sees through it.
+    pane: Option<Pane>,
+    clear: bool,
     texts: Texts,
     scale: f64,
     left: i32,
@@ -411,6 +428,96 @@ struct Pill {
     drawn: Option<(Status, Option<Press>)>,
     still: bool,
     italian: bool,
+}
+
+/// The glass as last drawn, and what is behind it.
+struct Pane {
+    lens: Glass,
+    /// Takes the picture of what is behind the pill.
+    behind: Surface,
+    /// That picture as it was in the last frame.
+    seen: Vec<u8>,
+    drawn: Vec<u8>,
+    tone: Option<Tone>,
+    /// Nothing would change if it were drawn again.
+    settled: bool,
+    /// Where it last looked, and for how many frames nothing changed there.
+    place: (i32, i32),
+    calm: u32,
+}
+
+impl Pane {
+    fn new(width: i32, height: i32, scale: f64) -> Option<Self> {
+        let behind = unsafe { Surface::new(width, height) }?;
+        let lens = Glass::new(width as usize, height as usize, Layout { scale }.pill(), scale);
+        let size = (width * height * 4) as usize;
+        Some(Self { lens, behind, seen: Vec::new(), drawn: vec![0; size], tone: None, settled: false, place: (0, 0), calm: 0 })
+    }
+
+    /// Look behind the pill at (left, top), and draw the glass if that or
+    /// its tone changed. Returns the colour to write on it with.
+    fn draw(&mut self, place: (i32, i32), clear: bool, at_once: bool) -> Color {
+        self.calm = if place == self.place { self.calm.saturating_add(1) } else { 0 };
+        self.place = place;
+        if self.settled && self.calm > CALM_FRAMES && !self.calm.is_multiple_of(CALM_EVERY) {
+            return self.ink();
+        }
+        // A picture that fails (a locked screen) leaves the last one.
+        if !clear || (!unsafe { self.behind.grab(place.0, place.1) } && self.seen.is_empty()) {
+            let Color { r, g, b } = glass::SOLID;
+            self.behind.pixels().chunks_exact_mut(4).for_each(|pixel| pixel.copy_from_slice(&[b, g, r, 0]));
+        }
+        let behind = self.behind.pixels();
+        let same = self.seen == behind;
+        if !same {
+            self.seen.clear();
+            self.seen.extend_from_slice(behind);
+            self.calm = 0;
+        }
+        if !same || !self.settled {
+            let tone = self.lens.render(&self.seen, self.tone, at_once, &mut self.drawn);
+            self.settled = same && self.tone == Some(tone);
+            self.tone = Some(tone);
+        }
+        self.ink()
+    }
+
+    fn ink(&self) -> Color {
+        self.tone.map_or(Color::WHITE, |tone| tone.ink())
+    }
+}
+
+/// Whether the person has Windows' transparency effects on (Settings ›
+/// Personalization › Colors).
+fn transparency() -> bool {
+    let (mut on, mut size) = (1u32, 4u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut on as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_err() || on != 0
+}
+
+/// Leave the window out of screen captures, so that what is behind it can be
+/// seen, or put it back. Returns whether it is left out: Windows before 10
+/// 2004 would show a black window instead.
+fn leave_out(hwnd: HWND, out: bool) -> bool {
+    let mut now = 0;
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, if out { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        let left_out = GetWindowDisplayAffinity(hwnd, &mut now).is_ok() && now == WDA_EXCLUDEFROMCAPTURE.0;
+        if out && !left_out {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+        left_out
+    }
 }
 
 thread_local! {
@@ -440,6 +547,8 @@ pub fn start(status: Arc<Mutex<Status>>, levels: Levels, press: impl Fn(Press) +
                 levels,
                 press: Box::new(press),
                 surface: None,
+                pane: None,
+                clear: false,
                 texts: Texts::default(),
                 scale: 1.0,
                 left: 0,
@@ -496,6 +605,7 @@ unsafe fn message_loop() {
         let _ = GetCursorPos(&mut pointer);
         with(|pill| {
             pill.settle(f64::from(pointer.x), f64::from(pointer.y));
+            pill.clear = transparency() && leave_out(hwnd, true);
             pill.frame(hwnd);
         });
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -518,10 +628,9 @@ impl Pill {
     /// point is on: the lower middle is where chats and prompts are typed.
     fn settle(&mut self, x: f64, y: f64) {
         let Some((scale, area)) = display_at(x, y).or_else(|| display_at(0.0, 0.0)) else { return };
-        if scale != self.scale
-            && let Some(surface) = self.surface.take()
-        {
-            unsafe { surface.free() };
+        if scale != self.scale {
+            let pane = self.pane.take().map(|pane| pane.behind);
+            self.surface.take().into_iter().chain(pane).for_each(|surface| unsafe { surface.free() });
         }
         self.scale = scale;
         self.area = area;
@@ -556,6 +665,10 @@ impl Pill {
         self.frames += 1;
         if self.frames.is_multiple_of(RAISE_FRAMES) {
             let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+            let clear = transparency();
+            if clear != self.clear {
+                self.clear = leave_out(hwnd, clear);
+            }
         }
         self.make_way();
         let status = lock(&self.status).clone();
@@ -567,18 +680,23 @@ impl Pill {
         self.shown = (follow(self.shown.0, mic), follow(self.shown.1, out));
         let quiet = matches!(status.mood, Mood::Muted | Mood::Stopped | Mood::Failed);
         let now = (status, hover);
-        if quiet && self.drawn.as_ref() == Some(&now) {
-            return;
-        }
         let (width, height) = ((WIDTH * self.scale).round() as i32, (HEIGHT * self.scale).round() as i32);
         if self.surface.is_none() {
             self.surface = unsafe { Surface::new(width, height) };
         }
-        let Some(surface) = self.surface.as_mut() else { return };
+        if self.pane.is_none() {
+            self.pane = Pane::new(width, height, self.scale);
+        }
+        let (Some(surface), Some(pane)) = (self.surface.as_mut(), self.pane.as_mut()) else { return };
+        let ink = pane.draw((self.left, self.top), self.clear, self.still);
+        if quiet && pane.settled && self.drawn.as_ref() == Some(&now) {
+            return;
+        }
+        surface.pixels().copy_from_slice(&pane.drawn);
         let layout = Layout { scale: self.scale };
         let time = if self.still { 0.0 } else { self.began.elapsed().as_secs_f64() };
         let mut canvas = Canvas::new(surface.pixels(), width as usize, height as usize, (0.0, 0.0));
-        draw(&mut canvas, &layout, &now.0, self.shown, hover, time, &mut self.texts, self.italian);
+        draw(&mut canvas, ink, &layout, &now.0, self.shown, hover, time, &mut self.texts, self.italian);
         unsafe { surface.present(hwnd, self.left, self.top) };
         let (left, top) = (f64::from(self.left), f64::from(self.top));
         let pill = layout.pill();
@@ -670,6 +788,8 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+
     use super::*;
 
     fn moods() -> Vec<Mood> {
@@ -686,44 +806,122 @@ mod tests {
         ]
     }
 
-    /// Every mood drawn one under the other. `LEADHAND_PILL_PNG` keeps the
-    /// picture, to look at after changing how the pill is drawn.
+    /// Things a pill may stand over: a wallpaper, a white page of text and
+    /// dark code. BGRA, as the screen is read.
+    fn scenes(width: usize, height: usize, scale: f64) -> [Vec<u8>; 3] {
+        let paint = |color: &dyn Fn(f64, f64) -> [f64; 3]| -> Vec<u8> {
+            let at = |index: usize| ((index % width) as f64 / scale, (index / width) as f64 / scale);
+            let pixels = (0..width * height).map(|index| color(at(index).0, at(index).1));
+            pixels.flat_map(|[r, g, b]| [b as u8, g as u8, r as u8, 0]).collect()
+        };
+        let line = |x: f64, y: f64| y % 18.0 < 9.0 && (x * 0.9 + (y / 18.0).floor() * 31.0) % 46.0 < 37.0 && x % 7.0 < 4.0;
+        [
+            paint(&|x, y| {
+                let wave = ((x + y * 1.6) / 42.0).sin() * 0.5 + 0.5;
+                let sun = (1.0 - (x - 330.0).hypot(y - 30.0) / 90.0).max(0.0);
+                [20.0 + 60.0 * wave + 170.0 * sun, 80.0 + 110.0 * wave + 50.0 * sun, 215.0 - 60.0 * wave - 90.0 * sun]
+            }),
+            paint(&|x, y| if line(x, y) { [60.0; 3] } else { [252.0; 3] }),
+            paint(&|x, y| match line(x, y) {
+                true if (y / 18.0) as i32 % 2 == 0 => [230.0, 150.0, 90.0],
+                true => [120.0, 190.0, 240.0],
+                false => [24.0, 25.0, 30.0],
+            }),
+        ]
+    }
+
+    /// Every mood drawn one under the other, over each of the scenes.
+    /// `LEADHAND_PILL_PNG` keeps the pictures, to look at after changing how
+    /// the pill is drawn.
     #[test]
     fn every_mood_is_drawn_and_looks_different() {
         for (scale, name) in [(1.0, "1x"), (1.5, "150")] {
             let layout = Layout { scale };
             let (width, height) = ((WIDTH * scale) as usize, (HEIGHT * scale) as usize);
+            let lens = Glass::new(width, height, layout.pill(), scale);
             let mut texts = Texts::default();
-            let mut sheet: Vec<u8> = Vec::new();
-            let mut seen: Vec<Vec<u8>> = Vec::new();
-            for mood in moods() {
-                let caption = match mood {
-                    Mood::Hearing => "Come faccio a cambiare la lingua di questo programma senza perdere le impostazioni che ho",
-                    Mood::Speaking => "Certo: apri le impostazioni in alto a destra.",
-                    Mood::Failed => "nessun microfono: controlla che sia collegato e che Windows permetta di usarlo",
-                    _ => "",
-                };
-                let status = Status { muted: mood == Mood::Muted, mood, caption: caption.into() };
-                let mut pixels = vec![0u8; width * height * 4];
-                let mut canvas = Canvas::new(&mut pixels, width, height, (0.0, 0.0));
-                let hover = (status.mood == Mood::Listening).then_some(Press::Close);
-                draw(&mut canvas, &layout, &status, (0.12, 0.12), hover, 1.3, &mut texts, true);
-                assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 255), "{:?} drew nothing", status.mood);
-                assert!(!seen.contains(&pixels), "{:?} looks like another mood", status.mood);
-                sheet.extend(&pixels);
-                seen.push(pixels);
-            }
-            if let Ok(folder) = std::env::var("LEADHAND_PILL_PNG") {
-                // Over a mid grey, in RGB order.
-                let rgba = sheet.chunks_exact(4).flat_map(|p| {
-                    let over = |c: u8| (f64::from(c) + 150.0 * (1.0 - f64::from(p[3]) / 255.0)).min(255.0) as u8;
-                    [over(p[2]), over(p[1]), over(p[0]), 255]
-                });
-                let image =
-                    image::RgbaImage::from_raw(width as u32, (height * seen.len()) as u32, rgba.collect()).unwrap();
-                image.save(format!("{folder}/pill-{name}.png")).unwrap();
+            for (scene, behind) in scenes(width, height, scale).into_iter().enumerate() {
+                let mut glass = vec![0u8; width * height * 4];
+                let ink = lens.render(&behind, None, true, &mut glass).ink();
+                let mut sheet: Vec<u8> = Vec::new();
+                let mut seen: Vec<Vec<u8>> = Vec::new();
+                for mood in moods() {
+                    let caption = match mood {
+                        Mood::Hearing => "Come faccio a cambiare la lingua di questo programma senza perdere le impostazioni che ho",
+                        Mood::Speaking => "Certo: apri le impostazioni in alto a destra.",
+                        Mood::Failed => "nessun microfono: controlla che sia collegato e che Windows permetta di usarlo",
+                        _ => "",
+                    };
+                    let status = Status { muted: mood == Mood::Muted, mood, caption: caption.into() };
+                    let mut pixels = glass.clone();
+                    let mut canvas = Canvas::new(&mut pixels, width, height, (0.0, 0.0));
+                    let hover = (status.mood == Mood::Listening).then_some(Press::Close);
+                    draw(&mut canvas, ink, &layout, &status, (0.12, 0.12), hover, 1.3, &mut texts, true);
+                    assert!(pixels != glass, "{:?} drew nothing", status.mood);
+                    assert!(!seen.contains(&pixels), "{:?} looks like another mood", status.mood);
+                    // Over the scene, in RGB order.
+                    sheet.extend(pixels.chunks_exact(4).zip(behind.chunks_exact(4)).flat_map(|(p, under)| {
+                        let over = |i: usize| (u32::from(p[i]) + u32::from(under[i]) * (255 - u32::from(p[3])) / 255) as u8;
+                        [over(2), over(1), over(0), 255]
+                    }));
+                    seen.push(pixels);
+                }
+                if let Ok(folder) = std::env::var("LEADHAND_PILL_PNG") {
+                    let image = image::RgbaImage::from_raw(width as u32, (height * seen.len()) as u32, sheet).unwrap();
+                    image.save(format!("{folder}/pill-{name}-{scene}.png")).unwrap();
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_white_sign_can_be_seen_on_every_disc() {
+        let light = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        for mood in moods() {
+            let Some(disc) = color(&mood) else { continue };
+            let contrast = 1.05 / (0.2126 * light(disc.r) + 0.7152 * light(disc.g) + 0.0722 * light(disc.b) + 0.05);
+            assert!(contrast >= 3.0, "{mood:?}: {contrast}");
+        }
+    }
+
+    /// The real pill on the real screen, for two seconds. By hand:
+    /// `LEADHAND_PILL_PNG=folder cargo test --release on_the_real_screen -- --ignored --nocapture`
+    /// keeps what a capture shows there, and what the person sees.
+    #[test]
+    #[ignore = "opens a window on this screen"]
+    fn on_the_real_screen() {
+        let status = Arc::new(Mutex::new(Status { mood: Mood::Listening, ..Default::default() }));
+        start(Arc::clone(&status), Box::new(|| (0.1, 0.1)), |_| {});
+        thread::sleep(std::time::Duration::from_millis(1500));
+        let place = place().expect("the pill is up");
+        let class = class_name();
+        let window = unsafe { FindWindowW(PCWSTR(class.as_ptr()), None) }.expect("its window");
+        let mut affinity = 0;
+        unsafe { GetWindowDisplayAffinity(window, &mut affinity) }.unwrap();
+        assert_eq!(affinity == WDA_EXCLUDEFROMCAPTURE.0, transparency(), "see-through only when left out of captures");
+        let (width, height) = (place.width() as i32 + 80, place.height() as i32 + 60);
+        let mut shot = unsafe { Surface::new(width, height) }.unwrap();
+        let began = Instant::now();
+        (0..30).for_each(|_| assert!(unsafe { shot.grab(place.left as i32 - 40, place.top as i32 - 30) }));
+        println!("place {place:?}; one look behind it takes {:?}", began.elapsed() / 30);
+        let Ok(folder) = std::env::var("LEADHAND_PILL_PNG") else { return };
+        let mut keep = |name: &str| {
+            assert!(unsafe { shot.grab(place.left as i32 - 40, place.top as i32 - 30) });
+            let rgba = shot.pixels().chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba).unwrap();
+            image.save(format!("{folder}/{name}.png")).unwrap();
+        };
+        keep("captured");
+        // Let into captures only until the next frame that looks behind it.
+        unsafe {
+            let _ = SetWindowDisplayAffinity(window, WDA_NONE);
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        }
+        keep("seen");
     }
 
     #[test]

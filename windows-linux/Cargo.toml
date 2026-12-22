@@ -88,6 +88,8 @@ windows = { version = "0.62.2", features = [
   "Win32_Security_Credentials",
   "Win32_System_Console",
   "Win32_Globalization",
+  # Whether the person wants see-through windows (voice_live/indicator.rs).
+  "Win32_System_Registry",
   # On-screen text for apps that expose little to UI Automation (platform/ocr.rs).
   "Foundation",
   "Graphics_Imaging",
