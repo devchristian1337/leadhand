@@ -57,8 +57,8 @@ const HANDS: &[Hand] = &[
     Hand { name: "list_windows", about: "List the open windows.", params: &[], acts: false, state: false },
     Hand {
         name: "launch_app",
-        about: "Open an app (or files and web addresses with it) and read its window.",
-        params: &[("app", "string!", "App name"), ("open", "strings", "Files or URLs to open in it")],
+        about: "Open an app (or files with it) and read its window. For a web page or a search use browser_open_tab, which opens Chrome too.",
+        params: &[("app", "string!", "App name"), ("open", "strings", "Files to open in it")],
         acts: true,
         state: true,
     },
@@ -206,7 +206,7 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "browser_open_tab",
-        about: "Open a web address in a new Chrome tab of yours. It opens behind the tab the person is looking at: they see it only after browser_show_tab.",
+        about: "Open a web address in a new Chrome tab of yours; Chrome is started first if it is closed. It opens behind the tab the person is looking at: they see it only after browser_show_tab.",
         params: &[("url", "string", "Address")],
         acts: true,
         state: false,
@@ -309,6 +309,27 @@ fn show_tab(tab: i64, mut tool: impl FnMut(&str, Value) -> Result<String, String
     let done = select(&mut tool);
     let _ = tool("browser_release_tab", json!({ "tab_id": tab }));
     done
+}
+
+/// How long a Chrome that was just started has to answer.
+const CHROME_WITHIN: Duration = Duration::from_secs(12);
+
+/// Open a tab, starting Chrome first when it is closed. The assistant used to
+/// be told to start it, then that it was not connected yet, and tried until
+/// the person had several windows.
+fn open_tab(args: &Value, mut tool: impl FnMut(&str, Value) -> Result<String, String>) -> Result<String, String> {
+    let unreachable = |answer: &Result<String, String>| answer.as_ref().is_err_and(|error| error.contains("could not reach Chrome"));
+    let mut answer = tool("browser_open_tab", args.clone());
+    if unreachable(&answer) {
+        // Says it is running already when it is.
+        tool("launch_app", json!({ "app": "Google Chrome" }))?;
+        let until = Instant::now() + CHROME_WITHIN;
+        while unreachable(&answer) && Instant::now() < until && !crate::user_stop::stopped() {
+            thread::sleep(Duration::from_millis(250));
+            answer = tool("browser_open_tab", args.clone());
+        }
+    }
+    answer
 }
 
 fn hands(look_only: bool, browser: bool) -> impl Iterator<Item = &'static Hand> {
@@ -655,6 +676,12 @@ fn work(
                 }
                 return Some(done);
             }
+            if call.name == "browser_open_tab" && !look_only {
+                return Some(open_tab(&call.args, |name, arguments| {
+                    let params = json!({ "name": name, "arguments": arguments });
+                    read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
+                }));
+            }
             if !hands(look_only, true).any(|hand| hand.name == call.name) {
                 return Some(Err(format!("there is no tool '{}'", call.name)));
             }
@@ -912,6 +939,48 @@ mod tests {
         let list = tool("browser_list_tabs", all).unwrap();
         println!("{list}");
         tool("browser_close_tab", json!({ "tab_id": ours })).unwrap();
+    }
+
+    #[test]
+    fn opening_a_page_starts_chrome_once_and_waits_for_it() {
+        let run = |ready_after: usize| {
+            let (mut tries, mut started) = (0, 0);
+            let done = open_tab(&json!({ "url": "https://x.example" }), |name, args| {
+                if name == "launch_app" {
+                    started += 1;
+                    return Ok("launched".into());
+                }
+                assert_eq!((name, args["url"].as_str()), ("browser_open_tab", Some("https://x.example")));
+                tries += 1;
+                if tries > ready_after { Ok("opened".into()) } else { Err("error: browser_open_tab could not reach Chrome: …".into()) }
+            });
+            (done, started)
+        };
+        assert_eq!(run(0), (Ok("opened".into()), 0), "Chrome is there");
+        assert_eq!(run(3), (Ok("opened".into()), 1), "however often it has to ask");
+        // Any other answer is final.
+        let refused = open_tab(&json!({}), |name, _| {
+            assert_eq!(name, "browser_open_tab");
+            Err("error: blocked by the user's rules".into())
+        });
+        assert!(refused.unwrap_err().contains("blocked"));
+    }
+
+    /// With Chrome closed on this PC, opens a page and counts Chrome's windows:
+    /// cargo test -- --ignored a_closed_chrome --nocapture
+    #[test]
+    #[ignore]
+    fn a_page_opens_in_a_closed_chrome_in_one_window() {
+        let mut browser = crate::browser::BrowserBridge::new();
+        let mut tool = |name: &str, args: Value| {
+            read_result(&crate::call_tool(&json!({ "name": name, "arguments": args }), None, &mut browser))
+        };
+        assert!(tool("browser_list_tabs", json!({})).is_err(), "close Chrome first");
+        let began = Instant::now();
+        println!("{:?} after {:?}", open_tab(&json!({ "url": "https://example.com/" }), &mut tool), began.elapsed());
+        println!("{}", tool("browser_list_tabs", json!({ "all": true })).unwrap());
+        let windows = crate::desktop_extra::list_windows(Some("Google Chrome")).unwrap();
+        assert_eq!(windows.lines().count(), 1, "{windows}");
     }
 
     // ChatGPT's window, asked to mark its update button: the assistant marked
