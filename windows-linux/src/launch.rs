@@ -430,11 +430,17 @@ fn is_shortcut(app: &Installed) -> bool {
 /// which handles desktop programs and packaged apps alike.
 #[cfg(windows)]
 fn start(app: &Installed, extra: &[String]) -> Result<()> {
-    if !extra.is_empty() || is_shortcut(app) {
+    use std::os::windows::process::CommandExt as _;
+    if !extra.is_empty() {
         return shell_execute(app, extra);
     }
-    std::process::Command::new("explorer.exe")
-        .arg(format!("shell:AppsFolder\\{}", app.id))
+    // Explorer starts it, so the app is Explorer's child and not this
+    // server's: started from here, Visual Studio Code wrote its log into the
+    // terminal `leadhand voice` runs in. Quoted, as a path may hold a comma,
+    // which Explorer would read as the end of it.
+    let item = if is_shortcut(app) { format!("\"{}\"", app.id) } else { format!("shell:AppsFolder\\{}", app.id) };
+    let mut command = std::process::Command::new("explorer.exe");
+    if is_shortcut(app) { command.raw_arg(item) } else { command.arg(item) }
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -446,7 +452,7 @@ fn start(app: &Installed, extra: &[String]) -> Result<()> {
 /// Start the Start menu entry with arguments: ShellExecuteEx on its
 /// `shell:AppsFolder` item passes them on, to a desktop program's command line
 /// or a packaged app's activation alike. (explorer.exe would drop them.) A
-/// shortcut is opened itself, with or without them.
+/// shortcut is opened itself.
 #[cfg(windows)]
 fn shell_execute(app: &Installed, extra: &[String]) -> Result<()> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
