@@ -2100,7 +2100,8 @@ fn reach_to(point: (f64, f64), rect: &Rect) -> f64 {
 /// A circle shrinks towards its target first (down to the circle through the
 /// target's corners); one that still has no room is drawn as the rounded
 /// outline instead. A rounded outline loses padding on the edge that faces a
-/// neighbour, two of them sharing what is between their targets, so that
+/// neighbour, and as much on the edge across from it so that its target stays
+/// in its middle, two of them sharing what is between their targets, so that
 /// `OUTLINE_GAP` stays clear between outlines and `CONTROL_GAP` between an
 /// outline and a control. Annotations whose targets themselves overlap (one
 /// inside or across another) are left as they are and reported. One that was
@@ -2215,6 +2216,14 @@ pub fn fit_outlines(items: &mut [&mut Item], content: &[Rect]) -> Fitting {
             for side in 0..4 {
                 pad[side] = pad[side].min(before[side]);
             }
+        }
+        // The edge across from a neighbour gives up as much, or the target
+        // sits off the middle of its outline: seen at once on a small icon.
+        // Not past its own edge, which nothing stands against.
+        for (one, other) in [(0, 2), (1, 3)] {
+            let (a, b) = (pad[one], pad[other]);
+            pad[one] = a.min(b.max(0.0));
+            pad[other] = b.min(a.max(0.0));
         }
         fit[i] = Some(Outline::Rounded(pad));
     }
@@ -3433,9 +3442,11 @@ mod tests {
         assert_eq!(a.mark().overlap(&b.mark()), 0.0);
         assert!(apart_by(a, b) >= BETWEEN_OUTLINES - 1e-9, "{}", apart_by(a, b));
         assert!(a.mark().holds(&icon) && b.mark().holds(&toggle));
-        // Only the facing edges gave up their padding.
-        assert_eq!((a.mark().left, a.mark().top, a.mark().bottom), (996.0, 198.0, 226.0));
-        assert_eq!((b.mark().right, b.mark().top, b.mark().bottom), (1078.0, 196.0, 228.0));
+        // The facing edges gave up their padding, and the ones across from
+        // them as much: each target is still in the middle.
+        assert_eq!((a.mark().left, a.mark().top, a.mark().bottom), (999.75, 198.0, 226.0));
+        assert_eq!((b.mark().right, b.mark().top, b.mark().bottom), (1074.25, 196.0, 228.0));
+        assert_eq!((a.mark().center(), b.mark().center()), (icon.center(), toggle.center()));
         assert!(summary.drawn[0].1.ends_with(NO_ROOM) && summary.drawn[1].1.ends_with(NO_ROOM), "{:?}", summary.drawn);
         // On screen: clear pixels between the two outlines, ink on each.
         let bounds = scene.bounds().unwrap();
@@ -3457,6 +3468,29 @@ mod tests {
         assert_eq!(scene.items[1].circle_radius(), Some(44.0_f64.hypot(24.0) / 2.0 + 4.0));
     }
 
+    // ChatGPT's sidebar: a round update button, another 4 px to its right, a
+    // row 3 px above it. Its outline kept its padding on the left and below
+    // only, and the button sat visibly off its middle.
+    #[test]
+    fn an_outline_squeezed_on_one_side_keeps_its_target_in_the_middle() {
+        let update = Rect::new(174.0, 943.0, 210.0, 979.0);
+        let around = [
+            Rect::new(8.0, 910.0, 240.0, 940.0),
+            Rect::new(8.0, 945.0, 166.0, 977.0),
+            Rect::new(214.0, 943.0, 250.0, 979.0),
+            Rect::new(14.0, 988.0, 244.0, 1020.0),
+        ];
+        let content: Vec<Rect> = around.iter().copied().chain([update]).collect();
+        for kind in ["circle", "highlight"] {
+            let mut scene = Scene { instant: true, ..Scene::default() };
+            add_among(&mut scene, vec![(spec(kind, json!({ "text": "Aggiorna l'applicazione." })), update)], &content, Instant::now());
+            let mark = scene.items[0].mark();
+            assert_eq!(mark.center(), update.center(), "{kind}: {mark:?}");
+            assert!(mark.holds(&update), "{kind}: {mark:?}");
+            assert!(around.iter().all(|control| mark.overlap(control) == 0.0));
+        }
+    }
+
     // Zeron's Plugins page: a toggle with a settings icon just left of it.
     // The toggle's circle spilled over the icon, which was not annotated.
     #[test]
@@ -3475,15 +3509,15 @@ mod tests {
         assert!(radius < 44.0_f64.hypot(24.0) / 2.0 + 4.0 && radius >= 44.0_f64.hypot(24.0) / 2.0, "{radius}");
         assert!(reach_to(toggle.center(), &icon) - radius >= 2.0 + 2.75 - 1e-9);
         assert_eq!(summary.drawn[0].1, "circle e1");
-        // 4 px away no circle fits: the outline, with no padding on that side.
+        // 4 px away no circle fits: the outline, with no padding on that side, nor across from it.
         let close = Rect::sized(1006.0, 202.0, 20.0, 20.0);
         let (item, summary) = beside("circle", close);
         assert_eq!(item.circle_radius(), None);
-        assert_eq!(item.mark(), Rect::new(1030.0, 196.0, 1078.0, 228.0));
+        assert_eq!(item.mark(), Rect::new(1030.0, 196.0, 1074.0, 228.0));
         assert_eq!(item.mark().overlap(&close), 0.0);
         assert!(summary.drawn[0].1.ends_with(NO_ROOM), "{:?}", summary.drawn);
         // A highlight gives up the same padding.
-        assert_eq!(beside("highlight", close).0.mark(), Rect::new(1030.0, 196.0, 1078.0, 228.0));
+        assert_eq!(beside("highlight", close).0.mark(), Rect::new(1030.0, 196.0, 1074.0, 228.0));
         // What the target sits in, and what sits in it, are not neighbours.
         let (row, knob) = (Rect::sized(600.0, 190.0, 500.0, 44.0), Rect::sized(1056.0, 204.0, 16.0, 16.0));
         let mut scene = Scene { instant: true, ..Scene::default() };
@@ -3504,9 +3538,9 @@ mod tests {
         let (a, b) = (scene.items[0].mark(), scene.items[1].mark());
         assert_eq!(a.overlap(&b), 0.0);
         assert!((b.top - a.bottom - BETWEEN_OUTLINES).abs() < 1e-9, "{a:?} {b:?}");
-        // Every other edge keeps its 4 px.
-        assert_eq!((a.left, a.top, a.right), (496.0, 96.0, 604.0));
-        assert_eq!((b.left, b.right, b.bottom), (476.0, 684.0, 440.0));
+        // The edges across from them hug their targets too; the sides keep their 4 px.
+        assert_eq!((a.left, a.top, a.right), (496.0, 100.0, 604.0));
+        assert_eq!((b.left, b.right, b.bottom), (476.0, 684.0, 436.0));
         assert!(summary.notes.is_empty(), "{:?}", summary.notes);
         // 30 px apart neither is touched.
         let mut scene = Scene { instant: true, ..Scene::default() };
