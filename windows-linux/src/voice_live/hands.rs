@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect
 use super::gemini::Call;
 use super::{eyes, lock};
 use crate::annotate::Rect;
+use crate::platform::{Desktop, Point};
 use crate::platform::windows::WindowsDesktop;
 use crate::capture::CaptureFrame;
 
@@ -37,7 +38,7 @@ struct Hand {
 
 const ELEMENT: (&str, &str, &str) = ("element_id", "string", "Element id such as e12, from the latest state");
 const X: (&str, &str, &str) =
-    ("x", "number", "Only without an element_id: position in the video image, 0 (left) to 1000 (right)");
+    ("x", "number", "Only for what the app's reading does not list, instead of an element_id: position in the video image, 0 (left) to 1000 (right)");
 const Y: (&str, &str, &str) = ("y", "number", "0 (top) to 1000 (bottom)");
 const TAB: (&str, &str, &str) = ("tab_id", "integer!", "Tab id");
 
@@ -174,14 +175,14 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "point_at",
-        about: "Show the person one thing on screen: your pointer goes there with a short caption. Presses nothing.",
+        about: "Show the person where one thing is: your pointer goes there for a few seconds, with a short caption. It presses nothing and draws nothing: for an annotation, a mark, a circle or an arrow use annotate.",
         params: &[ELEMENT, X, Y, ("label", "string", "Caption of a few words, in the person's language")],
         acts: false,
         state: false,
     },
     Hand {
         name: "annotate",
-        about: "Draw on the person's screen, on up to 20 things in one call: outlines, circles and arrows, each with a caption that explains it. The drawings stay until cleared or until their page scrolls.",
+        about: "Draw on the person's screen, on one thing or up to 20 in one call: outlines, circles and arrows, each with a caption that explains it. This is what they mean by an annotation, a mark or a circle, also on a single thing. The drawings stay until cleared or until their page scrolls.",
         params: &[
             ("annotations", "annotations", "What to draw"),
             ("clear", "strings", "Remove earlier ones first: [\"all\"]"),
@@ -336,7 +337,7 @@ fn annotation() -> Value {
             "kind": field("STRING", "highlight (outline), circle (small controls), arrow, badge (a number) or caption"),
             "element_id": field("STRING", "What it marks, from the latest state"),
             "to_element_id": field("STRING", "For an arrow: what it points at"),
-            "x": field("NUMBER", "Without an element: 0 to 1000 in the video image"),
+            "x": field("NUMBER", "Only for what the app's reading does not list, instead of an element_id: 0 to 1000 in the video image"),
             "y": field("NUMBER", "0 to 1000"),
             "text": field("STRING", "Caption, in the person's language: what the thing does or changes, in one plain sentence, not just its name"),
             "color": field("STRING", "Colour name")
@@ -390,6 +391,120 @@ fn uses_ids(value: &Value) -> bool {
     }
 }
 
+/// The places on screen a call would act at by position alone. None for a
+/// call that names a control, or one whose place may be anywhere (a scroll, a drag).
+fn places(name: &str, args: &Value) -> Vec<(f64, f64)> {
+    if !matches!(name, "click" | "right_click" | "point_at" | "annotate") || uses_ids(args) {
+        return Vec::new();
+    }
+    let place = |value: &Value| Some((value["x"].as_f64()?, value["y"].as_f64()?));
+    let drawn = args["annotations"].as_array().into_iter().flatten();
+    std::iter::once(args).chain(drawn).filter_map(place).collect()
+}
+
+/// A control the app lists: its line in the reading (without the id), and where it is.
+struct Listed {
+    id: u32,
+    line: String,
+    rect: Rect,
+}
+
+/// How far from a place a control still counts as beside it, in 96-dpi pixels.
+/// The model's eye was seen to be 45 off, a whole button.
+const BESIDE: f64 = 130.0;
+
+/// The controls beside a place, nearest first, each with where it is from there.
+fn beside(controls: &[Listed], (x, y): (f64, f64), scale: f64, most: usize) -> Vec<String> {
+    let spot = Rect::at(x, y);
+    let mut near: Vec<(f64, &Listed)> = controls
+        .iter()
+        // A page or a whole panel is around the place, not at it.
+        .filter(|control| control.rect.width() < 700.0 * scale && control.rect.height() < 160.0 * scale)
+        .map(|control| (control.rect.gap_to(&spot), control))
+        .filter(|(gap, _)| *gap <= BESIDE * scale)
+        .collect();
+    let area = |control: &Listed| control.rect.width() * control.rect.height();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(area(a.1).total_cmp(&area(b.1))));
+    near.truncate(most);
+    near.iter()
+        .map(|(gap, control)| {
+            let (cx, cy) = control.rect.center();
+            let from = match (cx - x, cy - y) {
+                _ if *gap == 0.0 => "right there".to_string(),
+                (dx, dy) if dy.abs() > dx.abs() => format!("{:.0} px {}", dy.abs(), if dy < 0.0 { "above" } else { "below" }),
+                (dx, _) => format!("{:.0} px to the {}", dx.abs(), if dx < 0.0 { "left" } else { "right" }),
+            };
+            format!("e{} {} ({from})", control.id, control.line)
+        })
+        .collect()
+}
+
+/// The controls a reading lists, with where each is.
+fn listed(outline: &str, desktop: &mut (dyn Desktop + '_)) -> Vec<Listed> {
+    let until = Instant::now() + Duration::from_millis(900);
+    outline
+        .lines()
+        .filter_map(|line| {
+            let (id, rest) = line.trim_start().strip_prefix("[e")?.split_once("] ")?;
+            Some((id.parse::<u32>().ok()?, rest))
+        })
+        .map_while(|(id, rest)| (Instant::now() < until).then_some((id, rest)))
+        .filter_map(|(id, rest)| {
+            let (left, top, right, bottom) = desktop.locate_bounds(Point::Element(id))?;
+            let line: String = rest.chars().take(90).collect();
+            Some(Listed { id, line, rect: Rect::new(left, top, right, bottom) })
+        })
+        .collect()
+}
+
+/// Places the model was asked about, and when.
+type Asked = Option<(Vec<(f64, f64)>, Instant)>;
+
+/// Whether these are the places it was just asked about: it looked at the
+/// controls there and means none of them.
+fn insists(asked: &Asked, places: &[(f64, f64)]) -> bool {
+    asked.as_ref().is_some_and(|(before, at)| {
+        let same = |place: &(f64, f64)| before.iter().any(|old| (old.0 - place.0).hypot(old.1 - place.1) <= 40.0);
+        at.elapsed() < Duration::from_secs(30) && places.iter().all(same)
+    })
+}
+
+/// A place judged by eye is often the control beside the one that is meant:
+/// asked to mark an app's update button, the assistant three times marked what
+/// was next to it, while the app listed a button called "Aggiorna". So before
+/// it acts at a place where the app lists controls, it is told which, and
+/// chooses by name. None when there are none, and the place is all there is.
+fn name_it(places: &[(f64, f64)], read: impl FnOnce(u32) -> Vec<Listed>) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let owner = |place: &(f64, f64)| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(WindowsDesktop::root_at(place.0, place.1)?, Some(&mut pid)) };
+        (pid != 0).then_some(pid)
+    };
+    let pid = places.iter().find_map(owner)?;
+    let controls = read(pid);
+    let most = if places.len() > 1 { 4 } else { 8 };
+    let near: Vec<String> = places
+        .iter()
+        .enumerate()
+        .filter(|(_, place)| owner(place) == Some(pid))
+        .filter_map(|(index, place)| {
+            let scale = crate::platform::annotate_overlay::display_at(place.0, place.1).map_or(1.0, |(scale, _)| scale);
+            let near = beside(&controls, *place, scale, most);
+            let which = if places.len() > 1 { format!("At place {}:\n", index + 1) } else { String::new() };
+            (!near.is_empty()).then(|| which + &near.join("\n"))
+        })
+        .collect();
+    (!near.is_empty()).then(|| {
+        format!(
+            "not done yet, choose first: a place judged by eye is often the control beside the right one. The app lists \
+these there, with new ids:\n{}\nCall again with the element_id of the one that is meant, by its name. Only if it is none \
+of them, call again with the same x and y",
+            near.join("\n")
+        )
+    })
+}
+
 /// Calls the model asked for together.
 #[derive(Debug)]
 pub struct Job {
@@ -419,7 +534,8 @@ controls. Take the ids from the latest state";
 fn run_together(
     job: Job,
     reading: &mut u64,
-    mut one: impl FnMut(&Call, bool) -> Option<Result<String, String>>,
+    // Runs one call; `true` for the last. It counts a reading it takes itself.
+    mut one: impl FnMut(&Call, bool, &mut u64) -> Option<Result<String, String>>,
 ) -> Vec<(Call, Result<String, String>)> {
     let count = job.calls.len();
     let mut failed = false;
@@ -431,7 +547,7 @@ fn run_together(
         } else if uses_ids(&call.args) && job.reading != *reading {
             Some(Err(STALE.to_string()))
         } else {
-            let outcome = one(&call, last);
+            let outcome = one(&call, last, reading);
             let reads = matches!(call.name.as_str(), "get_app_state" | "wait_for" | "browser_snapshot");
             if outcome.is_some() && (reads || last && HANDS.iter().any(|hand| hand.name == call.name && hand.state)) {
                 *reading += 1;
@@ -478,9 +594,10 @@ fn work(
     };
     crate::launch::warm();
     let mut reading = 0;
+    let mut asked: Asked = None;
     while let Ok(job) = jobs.recv() {
         let link = job.link;
-        let outcomes = run_together(job, &mut reading, |call, last| {
+        let outcomes = run_together(job, &mut reading, |call, last, reading| {
             if lock(withdrawn).remove(&call.id) {
                 return None;
             }
@@ -497,6 +614,22 @@ fn work(
             Some(prepare(call, *lock(seen), last).and_then(|mut args| {
                 let _pointer = crate::DesktopToolGuard::enter();
                 let _stop = crate::StopCallGuard::enter();
+                let places = places(&call.name, &args);
+                if !places.is_empty() && !crate::user_stop::stopped() && !insists(&asked.take(), &places) {
+                    let choose = name_it(&places, |pid| {
+                        let params = json!({ "name": "get_app_state", "arguments": { "app": pid.to_string() } });
+                        let outline = read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser));
+                        *reading += 1;
+                        match (outline, desktop.as_deref_mut()) {
+                            (Ok(outline), Some(desktop)) => listed(&outline, desktop),
+                            _ => Vec::new(),
+                        }
+                    });
+                    if let Some(choose) = choose {
+                        asked = Some((places, Instant::now()));
+                        return Err(choose);
+                    }
+                }
                 let scrolled = (call.name == "scroll").then(|| scroll_area(&mut args, desktop.as_deref_mut())).flatten();
                 let before = scrolled.and_then(eyes::glance);
                 let params = json!({ "name": call.name, "arguments": args });
@@ -648,7 +781,7 @@ mod tests {
         let mut reading = 4;
         let mut ran = Vec::new();
         let job = Job { calls: vec![press("e1"), press("e2"), press("e3")], link: 1, reading: 4 };
-        let outcomes = run_together(job, &mut reading, |call, last| {
+        let outcomes = run_together(job, &mut reading, |call, last, _| {
             ran.push((call.args["element_id"].clone(), last));
             Some(Ok("pressed".into()))
         });
@@ -659,18 +792,71 @@ mod tests {
 
         // Asked before that last reading reached the model: its ids are old.
         let old = Job { calls: vec![press("e9")], link: 1, reading: 4 };
-        let outcomes = run_together(old, &mut reading, |_, _| panic!("pressed something else"));
+        let outcomes = run_together(old, &mut reading, |_, _, _| panic!("pressed something else"));
         assert!(outcomes[0].1.as_ref().unwrap_err().contains("latest state"));
         // What names no control is not affected.
         let typed = Job { calls: vec![call("press_key", json!({ "key": "return" }))], link: 1, reading: 4 };
-        assert!(run_together(typed, &mut reading, |_, _| Some(Ok("sent".into())))[0].1.is_ok());
+        assert!(run_together(typed, &mut reading, |_, _, _| Some(Ok("sent".into())))[0].1.is_ok());
+    }
+
+    // ChatGPT's window, asked to mark its update button: the assistant marked
+    // the "Invita i membri" button under it, by eye.
+    #[test]
+    fn a_place_judged_by_eye_is_answered_with_the_controls_there() {
+        let listed = |id, line: &str, x, y, width, height| Listed { id, line: line.into(), rect: Rect::sized(x, y, width, height) };
+        let controls = [
+            listed(1, "Document \"ChatGPT\"", 0.0, 0.0, 1920.0, 1032.0),
+            listed(36, "Button \"Apri menu del profilo\"", 8.0, 944.0, 160.0, 36.0),
+            listed(37, "Button \"Aggiorna\"", 178.0, 948.0, 28.0, 28.0),
+            listed(39, "Button \"Invita i membri del team\"", 14.0, 990.0, 230.0, 30.0),
+            listed(48, "Edit \"Chiedi qualsiasi cosa\"", 730.0, 930.0, 700.0, 30.0),
+        ];
+        let near = beside(&controls, (205.0, 1005.0), 1.0, 8);
+        assert_eq!(near[0], "e39 Button \"Invita i membri del team\" (right there)");
+        assert_eq!(near[1], "e37 Button \"Aggiorna\" (43 px above)");
+        assert_eq!(near.len(), 3, "neither the page nor what is far away: {near:?}");
+        assert!(beside(&controls, (1000.0, 400.0), 1.0, 8).is_empty(), "a picture in the page has no control there");
+    }
+
+    #[test]
+    fn only_a_place_without_an_element_is_asked_about_and_only_once() {
+        assert_eq!(places("click", &json!({ "x": 5, "y": 6 })), [(5.0, 6.0)]);
+        assert!(places("click", &json!({ "element_id": "e3" })).is_empty());
+        assert!(places("scroll", &json!({ "x": 5, "y": 6 })).is_empty());
+        let drawn = json!({ "annotations": [{ "kind": "circle", "x": 1, "y": 2 }, { "kind": "circle", "x": 300, "y": 4 }] });
+        let two = places("annotate", &drawn);
+        assert_eq!(two, [(1.0, 2.0), (300.0, 4.0)]);
+        // With an id among them the app was read, and the rest is what it does not list.
+        assert!(places("annotate", &json!({ "annotations": [{ "element_id": "e1" }, { "x": 1, "y": 2 }] })).is_empty());
+        let asked = Some((two.clone(), Instant::now()));
+        assert!(insists(&asked, &two) && insists(&asked, &[(10.0, 12.0)]));
+        assert!(!insists(&asked, &[(150.0, 4.0)]) && !insists(&None, &two));
+    }
+
+    /// Asks about a place in the window in front of this PC:
+    /// cargo test -- --ignored the_controls_at_a_real_place --nocapture
+    #[test]
+    #[ignore]
+    fn the_controls_at_a_real_place_are_named() {
+        let at = std::env::var("PLACE").unwrap_or("205,1005".into());
+        let (x, y) = at.split_once(',').unwrap();
+        let place = (x.parse().unwrap(), y.parse().unwrap());
+        let mut desktop = crate::platform::backend().unwrap();
+        let mut browser = crate::browser::BrowserBridge::inert();
+        let began = Instant::now();
+        let choose = name_it(&[place], |pid| {
+            let params = json!({ "name": "get_app_state", "arguments": { "app": pid.to_string() } });
+            let outline = read_result(&crate::call_tool(&params, Some(&mut *desktop), &mut browser)).unwrap();
+            listed(&outline, &mut *desktop)
+        });
+        println!("{:?}\n{}", began.elapsed(), choose.as_deref().unwrap_or("nothing there"));
     }
 
     #[test]
     fn a_failed_step_stops_the_ones_after_it() {
         let calls = vec![call("launch_app", json!({ "app": "x" })), call("type_text", json!({ "text": "secret" }))];
         let mut count = 0;
-        let outcomes = run_together(Job { calls, link: 1, reading: 0 }, &mut 0, |_, _| {
+        let outcomes = run_together(Job { calls, link: 1, reading: 0 }, &mut 0, |_, _, _| {
             count += 1;
             Some(Err("no such app".into()))
         });
