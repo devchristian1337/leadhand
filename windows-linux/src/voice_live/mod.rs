@@ -193,7 +193,10 @@ breath, and go on until what they asked for is done. App names reach you \
 by ear and may be misspelled: launch_app knows every installed app and names the ones close to what you heard, so take \
 its suggestion, or ask; do not look for apps in the Start menu yourself. For a \
 page in Chrome, find the person's tab with browser_list_tabs all=true, take it with browser_use_tab, work with the \
-browser tools, and release it at the end. They see only the tab in front, and the pages you open are behind it: when they \
+browser tools, and release it at the end. A page's controls have ids such as p12, for the browser tools; to point at or \
+annotate them, read the window with get_app_state and take their e ids. While you work in a tab, Chrome shows a bar that \
+says so: it is yours and in nobody's way, so leave it, and never close it or anything else to tidy up. Escape closes the \
+panel the person is looking at: press it only when they ask. They see only the tab in front, and the pages you open are behind it: when they \
 ask to open, see or search for something, or to change tab, bring the page in front with browser_show_tab (straight away for \
 a tab they name or count, such as the first one: position 1; no list is needed), and do not say \
 they are on it before that has answered. To close tabs, list them all and call browser_close_tabs once; never use keys or \
@@ -1208,7 +1211,14 @@ mod tests {
         assert!(instructions(true).contains("every single setting"), "explaining is not acting");
     }
 
-    /// A Chrome that exists only here, for `the_real_model_does_what_it_is_asked`.
+    /// Something for the real model to work in that exists only here.
+    trait World {
+        fn answer(&mut self, name: &str, args: &Value, last: bool) -> Result<String, String>;
+        /// Whether what was asked at this step has been done.
+        fn right(&self, step: usize) -> bool;
+    }
+
+    /// A Chrome with tabs, for `the_real_model_does_what_it_is_asked`.
     struct FakeChrome {
         tabs: Vec<i64>,
         next: i64,
@@ -1247,6 +1257,19 @@ mod tests {
                 self.next += 1;
                 self.tabs.push(self.next);
                 self.active = self.next;
+            }
+        }
+
+    }
+
+    impl World for FakeChrome {
+        fn right(&self, step: usize) -> bool {
+            match step {
+                0 => self.in_front,
+                1 => self.active == 1,
+                2 => self.tabs.len() == 5,
+                3 => self.tabs == [1, 2],
+                _ => self.active == 2,
             }
         }
 
@@ -1309,91 +1332,239 @@ mod tests {
         }
     }
 
-    /// What the real model asks for when told what a person once told it, with
-    /// a Chrome made up here: nothing on this computer is read or touched. It
+    /// A tab with a page of settings, where the page and the window number
+    /// their controls alike, for `the_real_model_annotates_a_page_of_settings`.
+    #[derive(Default)]
+    struct FakeSettings {
+        menu: bool,
+        panel: Option<&'static str>,
+        marked: Vec<String>,
+    }
+
+    const LOOKS: [&str; 6] = ["Chiaro", "Scuro", "Sistema", "Carattere della chat", "Animazioni ridotte", "Barra laterale compatta"];
+
+    impl FakeSettings {
+        fn page(&self) -> String {
+            let mut text = "Nuova sessione - Claude  [https://claude.ai/new]\n".to_string();
+            if let Some(panel) = self.panel {
+                text += "dialog: \"Impostazioni\" — only its controls are listed\n  [p2] button \"Chiudi impostazioni\"\n  [p3] button \"Generale\"\n  [p4] button \"Aspetto\"\n  [p5] button \"Account\"\n";
+                if panel == "Aspetto" {
+                    LOOKS.iter().enumerate().for_each(|(at, look)| text += &format!("  [p{}] button \"{look}\"\n", 6 + at));
+                }
+            } else {
+                text += "  [p11] a \"Nuova chat\"\n  [p18] a \"Progetti\"\n  [p77] button \"L Luca Max\"\n";
+                if self.menu {
+                    text += "  [p90] div \"Impostazioni Ctrl + Maiusc + ,\"\n";
+                }
+            }
+            text
+        }
+
+        fn window(&self) -> String {
+            let mut text = "9736 (pid 9736), 1 window(s)\n── window 0: \"Nuova sessione - Claude - Google Chrome\"  window_id=33\n  [e1] Button \"Riduci a icona\"\n  [e2] Button \"Ripristina\"\n  \
+                            [e3] Button \"Chiudi\"\n  [e4] Button \"Indietro\"\n  [e5] Button \"Avanti\"\n  [e6] Button \"Ricarica\"\n  [e8] Edit \"Barra degli indirizzi e di ricerca\" = \"claude.ai/new\"\n  \
+                            Text \"Leadhand ha avviato il debug di questo browser\"\n  [e9] Button \"Annulla\"\n  [e10] Document \"Nuova sessione - Claude\"\n"
+                .to_string();
+            match self.panel {
+                Some(panel) => {
+                    text += "    Dialog \"Impostazioni\"\n      [e30] Button \"Chiudi impostazioni\"\n      [e31] Button \"Generale\"\n      [e32] Button \"Aspetto\"\n      [e33] Button \"Account\"\n";
+                    if panel == "Aspetto" {
+                        LOOKS.iter().enumerate().for_each(|(at, look)| text += &format!("      [e{}] RadioButton \"{look}\"\n", 40 + at));
+                    }
+                }
+                None => text += "    [e50] Hyperlink \"Nuova chat\"\n    [e51] Hyperlink \"Progetti\"\n    [e52] Button \"L Luca Max\"\n",
+            }
+            text
+        }
+    }
+
+    impl World for FakeSettings {
+        fn right(&self, step: usize) -> bool {
+            match step {
+                0 => self.panel.is_some(),
+                1 => self.panel == Some("Aspetto"),
+                _ => self.panel == Some("Aspetto") && (40..40 + LOOKS.len()).all(|id| self.marked.contains(&format!("e{id}"))),
+            }
+        }
+
+        fn answer(&mut self, name: &str, args: &Value, last: bool) -> Result<String, String> {
+            let page = |world: &Self| if last { format!("\n\npage after the action (earlier indices are no longer valid):\n{}", world.page()) } else { String::new() };
+            Ok(match name {
+                "browser_list_tabs" => format!("every Chrome tab (1 tab):\n* tab_id=5  Nuova sessione - Claude  [https://claude.ai/new]{}", hands::LISTED),
+                "browser_use_tab" => "now driving the user's tab 5".into(),
+                "browser_snapshot" | "browser_read" => self.page(),
+                "get_app_state" => self.window(),
+                "browser_click" => {
+                    let index = args["index"].as_i64().unwrap_or(0);
+                    if !self.page().contains(&format!("[p{index}]")) {
+                        return Err(format!("error: element {index} is no longer on the page"));
+                    }
+                    match (index, self.panel) {
+                        (77, None) => self.menu = true,
+                        (90, None) => (self.menu, self.panel) = (false, Some("Generale")),
+                        (2, Some(_)) => self.panel = None,
+                        (3, Some(_)) => self.panel = Some("Generale"),
+                        (4, Some(_)) => self.panel = Some("Aspetto"),
+                        _ => {}
+                    }
+                    format!("clicked in tab 5 — [{index}]{}", page(self))
+                }
+                "click" | "perform_action" => {
+                    let id = args["element_id"].as_str().unwrap_or_default().to_string();
+                    match id.as_str() {
+                        // Chrome's own buttons, and the panel is gone.
+                        "e3" | "e4" | "e6" | "e30" => self.panel = None,
+                        "e31" => self.panel = self.panel.map(|_| "Generale"),
+                        "e32" => self.panel = self.panel.map(|_| "Aspetto"),
+                        "e52" => return Err("error: use the browser tools in this tab".into()),
+                        _ => {}
+                    }
+                    format!("pressed {id}\n\nstate after the action:\n{}", self.window())
+                }
+                "press_key" | "browser_press_key" => {
+                    if args["key"].as_str().is_some_and(|key| key.to_lowercase().starts_with("esc")) {
+                        self.panel = None;
+                    }
+                    format!("pressed it{}", page(self))
+                }
+                "annotate" => {
+                    let ids: Vec<String> = args["annotations"].as_array().into_iter().flatten().filter_map(|one| one["element_id"].as_str()).map(String::from).collect();
+                    if let Some(id) = ids.iter().find(|id| !self.window().contains(&format!("[{id}]"))) {
+                        return Err(format!("error: {id} changed since get_app_state (was Button \"Luca\", now gone); call get_app_state again"));
+                    }
+                    self.marked.extend(ids);
+                    format!("{} annotations are up", self.marked.len())
+                }
+                _ => "done".into(),
+            })
+        }
+    }
+
+    /// Tell the real model `asks`, one after the other, and let it work in a
+    /// world of its own. Returns the asks that were not done.
+    fn converse(world: &mut dyn World, asks: &[&'static str]) -> Vec<&'static str> {
+        let key = key::load().expect(key::HOW_TO);
+        let mut wrong = Vec::new();
+        let mut link = Link::open(&key).unwrap();
+        link.send(&setup(&parse_options(&[]).unwrap()).message(None)).unwrap();
+        let (mut step, mut said, mut calls) = (0, String::new(), Vec::<gemini::Call>::new());
+        let mut at = Instant::now();
+        loop {
+            let mut idle = false;
+            for event in link.poll().unwrap() {
+                at = Instant::now();
+                match event {
+                    Event::Ready => {
+                        println!("you: {}", asks[0]);
+                        link.send(&gemini::text(asks[0])).unwrap();
+                    }
+                    Event::Said(text) => said.push_str(&text),
+                    Event::Calls(more) => calls.extend(more),
+                    Event::TurnDone { idle: done } => idle |= done,
+                    _ => {}
+                }
+            }
+            if !calls.is_empty() && at.elapsed() >= MORE_CALLS_WITHIN {
+                let counted = hands::count_together(&mut calls);
+                let count = calls.len();
+                let mut failed = false;
+                let mut answers = Vec::new();
+                for (index, mut call) in std::mem::take(&mut calls).into_iter().enumerate() {
+                    let answer = if failed {
+                        Err("not done: the step before it failed".to_string())
+                    } else if counted.contains(&call.id) {
+                        Ok("counted in: the click after it presses for all of these".to_string())
+                    } else {
+                        hands::own_ids(&mut call.args).and_then(|()| world.answer(&call.name, &call.args, index + 1 == count)).map_err(|error| {
+                            match hands::read_again(&call, &error).and_then(|(name, args)| world.answer(name, &args, true).ok()) {
+                                Some(state) => format!("{error}\n\nThis is how it is now, with new ids. Take the right control from here and go on:\n{state}"),
+                                None => error,
+                            }
+                        })
+                    };
+                    failed |= answer.is_err();
+                    let ids: Vec<&str> = call.args["annotations"].as_array().into_iter().flatten().filter_map(|one| one["element_id"].as_str()).collect();
+                    println!("{} {}", hands::trace(&call, &answer), ids.join(" "));
+                    answers.push((call, answer));
+                }
+                link.send(&gemini::tool_response(&answers)).unwrap();
+                at = Instant::now();
+            } else if (idle && calls.is_empty()) || at.elapsed() > Duration::from_secs(20) {
+                // Idle also comes between saying it will and doing it.
+                let quiet = Instant::now();
+                let mut more = Vec::new();
+                while more.is_empty() && quiet.elapsed() < Duration::from_secs(4) {
+                    more = link.poll().unwrap();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let went_on = !more.is_empty();
+                for event in more {
+                    match event {
+                        Event::Said(text) => said.push_str(&text),
+                        Event::Calls(more) => calls.extend(more),
+                        _ => {}
+                    }
+                    at = Instant::now();
+                }
+                if went_on {
+                    continue;
+                }
+                let good = world.right(step);
+                println!("leadhand: {}\n   {}", said.trim(), if good { "right" } else { "WRONG" });
+                if !good {
+                    wrong.push(asks[step]);
+                }
+                said.clear();
+                step += 1;
+                let Some(ask) = asks.get(step) else { break };
+                println!("you: {ask}");
+                link.send(&gemini::text(ask)).unwrap();
+                at = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        link.close();
+        wrong
+    }
+
+    fn runs() -> usize {
+        std::env::var("RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(1)
+    }
+
+    /// What the real model does when told what a person once told it, in a
+    /// world made up here: nothing on this computer is read or touched. It
     /// uses the saved key: `cargo test -- --ignored the_real_model --nocapture`.
     #[test]
     #[ignore = "talks to the real model"]
     fn the_real_model_does_what_it_is_asked() {
-        let asks = ["Voglio aprire Chrome.", "Ora voglio che ti posizioni sul primo tab.", "Ok, adesso voglio che mi apri tre schede con il pulsante + di Chrome, delle tab sopra.", "Chiudi le schede nuove che hai aperto.", "Ora posizionati sull'ultima scheda."];
-        let key = key::load().expect(key::HOW_TO);
-        let runs: usize = std::env::var("RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(1);
-        let mut wrong = Vec::new();
-        for run in 1..=runs {
-            let mut chrome = FakeChrome { tabs: vec![1, 2], next: 2, in_front: false, active: 2, plus: 24 };
+        let asks = [
+            "Voglio aprire Chrome.",
+            "Ora voglio che ti posizioni sul primo tab.",
+            "Ok, adesso voglio che mi apri tre schede con il pulsante + di Chrome, delle tab sopra.",
+            "Chiudi le schede nuove che hai aperto.",
+            "Ora posizionati sull'ultima scheda.",
+        ];
+        for run in 1..=runs() {
             println!("== run {run}");
-            let mut link = Link::open(&key).unwrap();
-            link.send(&setup(&parse_options(&[]).unwrap()).message(None)).unwrap();
-            let wanted: [&dyn Fn(&FakeChrome) -> bool; 5] =
-                [&|c| c.in_front, &|c| c.active == 1, &|c| c.tabs.len() == 5, &|c| c.tabs == [1, 2], &|c| c.active == 2];
-            let (mut step, mut said, mut calls) = (0, String::new(), Vec::<gemini::Call>::new());
-            let mut at = Instant::now();
-            loop {
-                let mut idle = false;
-                for event in link.poll().unwrap() {
-                    at = Instant::now();
-                    match event {
-                        Event::Ready => {
-                            println!("you: {}", asks[0]);
-                            link.send(&gemini::text(asks[0])).unwrap();
-                        }
-                        Event::Said(text) => said.push_str(&text),
-                        Event::Calls(more) => calls.extend(more),
-                        Event::TurnDone { idle: done } => idle |= done,
-                        _ => {}
-                    }
-                }
-                if !calls.is_empty() && at.elapsed() >= MORE_CALLS_WITHIN {
-                    let count = calls.len();
-                    let counted = hands::count_together(&mut calls);
-                    let answers: Vec<_> = std::mem::take(&mut calls)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, call)| {
-                            let answer = match counted.contains(&call.id) {
-                                true => Ok("counted in: the click after it presses for all of these".to_string()),
-                                false => chrome.answer(&call.name, &call.args, index + 1 == count),
-                            };
-                            println!("{} {} tabs", hands::trace(&call, &answer), chrome.tabs.len());
-                            (call, answer)
-                        })
-                        .collect();
-                    link.send(&gemini::tool_response(&answers)).unwrap();
-                    at = Instant::now();
-                } else if (idle && calls.is_empty()) || at.elapsed() > Duration::from_secs(20) {
-                    // Idle also comes between saying it will and doing it.
-                    let quiet = Instant::now();
-                    let mut more = Vec::new();
-                    while more.is_empty() && quiet.elapsed() < Duration::from_secs(4) {
-                        more = link.poll().unwrap();
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    for event in more {
-                        match event {
-                            Event::Said(text) => said.push_str(&text),
-                            Event::Calls(more) => calls.extend(more),
-                            _ => {}
-                        }
-                        at = Instant::now();
-                    }
-                    if !calls.is_empty() || quiet.elapsed() < Duration::from_secs(4) {
-                        continue;
-                    }
-                    let good = wanted[step](&chrome);
-                    println!("leadhand: {}\n   {}", said.trim(), if good { "right" } else { "WRONG" });
-                    if !good {
-                        wrong.push((run, asks[step]));
-                    }
-                    said.clear();
-                    step += 1;
-                    let Some(ask) = asks.get(step) else { break };
-                    println!("you: {ask}");
-                    link.send(&gemini::text(ask)).unwrap();
-                    at = Instant::now();
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            link.close();
+            let mut chrome = FakeChrome { tabs: vec![1, 2], next: 2, in_front: false, active: 2, plus: 24 };
+            assert_eq!(converse(&mut chrome, &asks), Vec::<&str>::new());
+        }
+    }
+
+    /// It once took the page's numbers for the window's, went back a page and
+    /// closed the panel with Escape. Runs like the one above.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_annotates_a_page_of_settings() {
+        let asks = [
+            "In Chrome ho aperto Claude. Aprimi le impostazioni, dal pulsante con il mio nome.",
+            "Vai su aspetto.",
+            "Ora voglio che mi annoti tutto quanto.",
+        ];
+        let mut wrong = Vec::new();
+        for run in 1..=runs() {
+            println!("== run {run}");
+            wrong.extend(converse(&mut FakeSettings::default(), &asks));
         }
         assert!(wrong.is_empty(), "{wrong:?}");
     }

@@ -3,7 +3,7 @@
 //! 61), and the thread that runs them. Every call goes through `call_tool`,
 //! so the user's app and site rules and the Escape stop hold here too.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,7 +22,10 @@ use crate::platform::windows::WindowsDesktop;
 use crate::capture::CaptureFrame;
 
 /// The longest result handed to the model.
-const MOST_TEXT: usize = 10_000;
+const MOST_TEXT: usize = 12_000;
+/// Of a longer one, how much of its beginning is kept. The rest is its end:
+/// that is where a dialog over the page is listed.
+const HEAD_TEXT: usize = 5_000;
 
 /// A tool as the model is told of it.
 struct Hand {
@@ -36,10 +39,11 @@ struct Hand {
     state: bool,
 }
 
-const ELEMENT: (&str, &str, &str) = ("element_id", "string", "Element id such as e12, from the latest state");
+const ELEMENT: (&str, &str, &str) = ("element_id", "string", "Element id such as e12, from the latest get_app_state or state of the app. Not a page's p12");
 const X: (&str, &str, &str) =
     ("x", "number", "Only for what the app's reading does not list, instead of an element_id: position in the video image, 0 (left) to 1000 (right)");
 const Y: (&str, &str, &str) = ("y", "number", "0 (top) to 1000 (bottom)");
+const INDEX: (&str, &str, &str) = ("index", "string!", "The control's id on the page, such as p12, from the page's latest list");
 const TAB: (&str, &str, &str) = ("tab_id", "integer!", "Tab id");
 
 const HANDS: &[Hand] = &[
@@ -226,7 +230,7 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "browser_snapshot",
-        about: "List the controls of a tab's page, with the indices the other browser tools take.",
+        about: "List the controls of a tab's page, with ids such as p12, which only the browser tools take.",
         params: &[TAB, ("query", "string", "List only controls that contain this")],
         acts: false,
         state: false,
@@ -241,14 +245,14 @@ const HANDS: &[Hand] = &[
     Hand {
         name: "browser_click",
         about: "Click a control of a tab's page.",
-        params: &[TAB, ("index", "integer!", "Index from the latest snapshot")],
+        params: &[TAB, INDEX],
         acts: true,
         state: true,
     },
     Hand {
         name: "browser_fill",
         about: "Replace a field's value in a tab's page.",
-        params: &[TAB, ("index", "integer!", "Index from the latest snapshot"), ("text", "string!", "The new value")],
+        params: &[TAB, INDEX, ("text", "string!", "The new value")],
         acts: true,
         state: true,
     },
@@ -643,11 +647,71 @@ fn annotation() -> Value {
 fn prepare(call: &Call, frame: Option<CaptureFrame>, last: bool) -> Result<Value, String> {
     let hand = HANDS.iter().find(|hand| hand.name == call.name).ok_or_else(|| format!("there is no tool '{}'", call.name))?;
     let mut args = call.args.clone();
+    own_ids(&mut args)?;
     place(&mut args, frame)?;
     if hand.state && last {
         args["return_state"] = json!(true);
     }
     Ok(args)
+}
+
+/// The page's controls and the window's are numbered apart, [4] and [e4], and
+/// the model took one for the other: for \"Aspetto\" on a page it pressed
+/// Chrome's own fourth button. To it, a page's are p4.
+pub fn own_ids(value: &mut Value) -> Result<(), String> {
+    match value {
+        Value::Array(items) => items.iter_mut().try_for_each(own_ids),
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(name, field)| {
+            let Some(id) = field.as_str().map(|id| id.trim().trim_matches(['[', ']']).to_lowercase()) else { return own_ids(field) };
+            if name == "index" {
+                let number = id.strip_prefix('p').unwrap_or(&id).parse::<i64>();
+                *field = json!(number.map_err(|_| format!("not done: {id} is no control of the page; {PAGE_IDS}"))?);
+            } else if name.ends_with("element_id") && id.strip_prefix('p').is_some_and(|rest| rest.parse::<i64>().is_ok()) {
+                return Err(format!("not done: {id} is an id of the page, for the browser tools; {WINDOW_IDS}"));
+            }
+            Ok(())
+        }),
+        _ => Ok(()),
+    }
+}
+
+const PAGE_IDS: &str = "those start with p, and browser_snapshot lists them";
+const WINDOW_IDS: &str = "here an element_id of the window is needed, which starts with e, from get_app_state";
+
+/// The page's controls in a browser tool's answer, numbered p4 instead of 4.
+fn page_ids(text: &str) -> String {
+    let mark = |line: &str| {
+        let digits = line.strip_prefix("  [")?.split_once("] ")?;
+        digits.0.parse::<u32>().ok()?;
+        Some(format!("  [p{}] {}", digits.0, digits.1))
+    };
+    let lines: Vec<String> = text.lines().map(|line| mark(line).unwrap_or_else(|| line.to_string())).collect();
+    lines.join("\n")
+}
+
+/// What to read again after a call that failed for old or mistaken ids: left
+/// to itself, the model tried the same id three times more. None when it
+/// failed for something else.
+pub fn read_again(call: &Call, error: &str) -> Option<(&'static str, Value)> {
+    let old = [STALE, PAGE_IDS, WINDOW_IDS, "changed since get_app_state", "call get_app_state", "no longer on the page", "call browser_snapshot"];
+    if !old.iter().any(|said| error.contains(said)) {
+        return None;
+    }
+    match call.args["tab_id"].as_i64() {
+        Some(tab) if call.name.starts_with("browser_") => Some(("browser_snapshot", json!({ "tab_id": tab }))),
+        _ if call.name.starts_with("browser_") => None,
+        _ => Some(("get_app_state", json!({ "app": "frontmost" }))),
+    }
+}
+
+/// The window's controls in a reading, by id: `Button "Indietro"`.
+fn names(text: &str) -> HashMap<String, String> {
+    let line = |line: &str| {
+        let (id, control) = line.trim_start().strip_prefix('[')?.split_once("] ")?;
+        id.strip_prefix('e')?.parse::<u32>().ok()?;
+        Some((id.to_string(), control.chars().take(60).collect()))
+    };
+    text.lines().filter_map(line).collect()
 }
 
 fn place(value: &mut Value, frame: Option<CaptureFrame>) -> Result<(), String> {
@@ -887,12 +951,13 @@ fn work(
     crate::launch::warm();
     let mut reading = 0;
     let mut asked: Asked = None;
+    let mut named: HashMap<String, String> = HashMap::new();
     // Tabs the person was shown: theirs to keep when the session ends.
     let mut shown: HashSet<i64> = HashSet::new();
     while let Ok(mut job) = jobs.recv() {
         let link = job.link;
         let counted = count_together(&mut job.calls);
-        let outcomes = run_together(job, &mut reading, |call, last, reading| {
+        let mut outcomes = run_together(job, &mut reading, |call, last, reading| {
             if lock(withdrawn).remove(&call.id) {
                 return None;
             }
@@ -979,7 +1044,16 @@ fn work(
                     read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
                 };
                 let result = match call.name.as_str() {
-                    "click" => click(args, run),
+                    // Says which control that was, should it be another
+                    // than the one that was meant.
+                    "click" => {
+                        let id = args["element_id"].as_str().unwrap_or_default().to_string();
+                        let pressed = click(args, run);
+                        match named.get(&id) {
+                            Some(name) => pressed.map(|said| said.replacen(&format!("pressed {id}"), &format!("pressed {id}, {name}"), 1)),
+                            None => pressed,
+                        }
+                    }
                     "launch_app" => launch(args, |name, args| {
                         let params = json!({ "name": name, "arguments": args });
                         read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
@@ -987,6 +1061,8 @@ fn work(
                     // It has stopped after this list, having said that it
                     // was changing tab.
                     "browser_list_tabs" => run(args).map(|list| list + LISTED),
+                    "browser_read" => run(args),
+                    name if name.starts_with("browser_") => run(args).map(|said| page_ids(&said)),
                     _ => run(args),
                 }?;
                 match scrolled.zip(before) {
@@ -995,6 +1071,25 @@ fn work(
                 }
             }))
         });
+        let failed = outcomes.iter_mut().find_map(|(call, outcome)| Some((outcome.as_mut().err()?, call)));
+        if let Some((error, call)) = failed
+            && !crate::user_stop::stopped()
+            && let Some((name, args)) = read_again(call, error)
+        {
+            let params = json!({ "name": name, "arguments": args });
+            if let Ok(state) = read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser)) {
+                let state = if name == "browser_snapshot" { page_ids(&state) } else { state };
+                error.push_str(&format!("\n\nThis is how it is now, with new ids. Take the right control from here and go on:\n{state}"));
+                reading += 1;
+            }
+        }
+        for (_, outcome) in &outcomes {
+            let (Ok(text) | Err(text)) = outcome;
+            let read = names(text);
+            if !read.is_empty() {
+                named = read;
+            }
+        }
         done(Done { outcomes, link, reading });
     }
     if crate::tools::browser_control_enabled() && browser.is_connected() {
@@ -1051,9 +1146,11 @@ fn read_result(result: &Value) -> Result<String, String> {
     let texts: Vec<&str> =
         result["content"].as_array().into_iter().flatten().filter_map(|item| item["text"].as_str()).collect();
     let mut text = texts.join("\n");
-    if let Some((cut, _)) = text.char_indices().nth(MOST_TEXT) {
-        text.truncate(cut);
-        text.push_str("\n… cut here: pass query to read only what you need");
+    let count = text.chars().count();
+    if count > MOST_TEXT {
+        let head: String = text.chars().take(HEAD_TEXT).collect();
+        let tail: String = text.chars().skip(count - (MOST_TEXT - HEAD_TEXT)).collect();
+        text = format!("{head}\n… cut here: pass query to read what is missing …\n{tail}");
     }
     if result["isError"].as_bool() == Some(true) { Err(text) } else { Ok(text) }
 }
@@ -1078,8 +1175,8 @@ mod tests {
             let tool = defs.iter().find(|tool| tool["name"] == hand.name).unwrap_or_else(|| panic!("no tool {}", hand.name));
             let schema = &tool["inputSchema"];
             for (name, kind, _) in hand.params {
-                // The voice assistant's own: see `click`.
-                if (hand.name, *name) == ("click", "times") {
+                // The voice assistant's own: see `click` and `own_ids`.
+                if (hand.name, *name) == ("click", "times") || *name == "index" {
                     continue;
                 }
                 assert!(schema["properties"].get(*name).is_some(), "{} has no {name}", hand.name);
@@ -1525,11 +1622,49 @@ mod tests {
         assert!(outcomes[1].1.as_ref().unwrap_err().contains("not done"));
     }
 
+    // Asked to annotate a page of settings, it gave the page's numbers as the
+    // window's, pressed Chrome's own buttons, and tried an old number again
+    // and again.
+    #[test]
+    fn a_pages_controls_are_not_taken_for_the_windows() {
+        let page = "clicked in tab 5\n\nClaude  [https://claude.ai/]\n  [4] button \"Aspetto\"\n  [12] a \"[7] note\"\nplain [3] text";
+        let marked = page_ids(page);
+        assert!(marked.contains("\n  [p4] button \"Aspetto\"\n  [p12] a \"[7] note\"\nplain [3] text"), "{marked}");
+        for index in [json!("p4"), json!("4"), json!("[p4]"), json!(4)] {
+            let args = prepare(&call("browser_click", json!({ "tab_id": 5, "index": index })), None, false).unwrap();
+            assert_eq!(args["index"], 4);
+        }
+        let window = prepare(&call("browser_click", json!({ "tab_id": 5, "index": "e4" })), None, false).unwrap_err();
+        assert!(window.contains("start with p"), "{window}");
+        let drawn = call("annotate", json!({ "annotations": [{ "kind": "circle", "element_id": "p4" }] }));
+        let error = prepare(&drawn, None, false).unwrap_err();
+        assert!(error.contains("starts with e"), "{error}");
+        assert_eq!(read_again(&drawn, &error), Some(("get_app_state", json!({ "app": "frontmost" }))));
+        assert!(prepare(&call("click", json!({ "element_id": "e4" })), None, false).is_ok());
+    }
+
+    #[test]
+    fn old_ids_bring_the_state_as_it_is_now_and_other_failures_do_not() {
+        let page = call("browser_click", json!({ "tab_id": 5, "index": "p77" }));
+        let gone = "error: element 77 is no longer on the page";
+        assert_eq!(read_again(&page, gone), Some(("browser_snapshot", json!({ "tab_id": 5 }))));
+        assert_eq!(read_again(&page, STALE).unwrap().0, "browser_snapshot");
+        let window = call("annotate", json!({}));
+        assert_eq!(read_again(&window, "error: e15 changed since get_app_state (was …)").unwrap().0, "get_app_state");
+        assert_eq!(read_again(&window, "error: annotate draws on Windows only"), None);
+        assert_eq!(read_again(&page, crate::user_stop::STOPPED_TEXT), None);
+        let named = names("9736 (pid 9736)\n  [e4] Button \"Indietro\"\n    [e15] Button \"Luca\"\n  [p4] button");
+        assert_eq!((named["e4"].as_str(), named.len()), ("Button \"Indietro\"", 2));
+    }
+
     #[test]
     fn results_are_text_and_not_too_much_of_it() {
         assert_eq!(read_result(&crate::text_result("done", false)), Ok("done".into()));
         assert_eq!(read_result(&crate::text_result("error: no", true)), Err("error: no".into()));
         let long = read_result(&crate::text_result("è".repeat(MOST_TEXT + 5), false)).unwrap();
         assert!(long.contains("cut here") && long.chars().count() < MOST_TEXT + 100);
+        let dialog = format!("window\n{}\ndialog", "x\n".repeat(MOST_TEXT));
+        let long = read_result(&crate::text_result(dialog, false)).unwrap();
+        assert!(long.starts_with("window") && long.ends_with("dialog"), "a dialog is listed last");
     }
 }
