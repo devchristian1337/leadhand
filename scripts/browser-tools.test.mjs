@@ -324,6 +324,26 @@ await check("a page that asks before leaving: navigate, close, stay, close all, 
   assert.equal(await sweval(`chrome.tabs.get(${id}).then(() => "open", () => "closed")`), "closed");
   assert.match((await call("snapshot", { tabId: id })).error, /closed by browser_close_all_tabs/);
 });
+await check("the user's own tabs are closed when asked for: all but one, the pinned one and other windows aside", async () => {
+  const make = (path, more = "") => sweval(`chrome.tabs.create({ url: ${JSON.stringify(base)} + "${path}", windowId: self.testWindow${more} }).then((tab) => tab.id)`);
+  const keep = await sweval(`chrome.windows.create({ url: ${JSON.stringify(base)} + "/b", focused: false }).then((w) => { self.testWindow = w.id; return w.tabs[0].id; })`);
+  const pinned = await make("/b", ", pinned: true");
+  const [one, two] = [await make("/b"), await make("/cards")];
+  const before = await sweval(`chrome.tabs.query({}).then((all) => all.filter((tab) => tab.windowId !== self.testWindow).length)`);
+  const wrong = await call("close_user_tabs", { exceptTabIds: [keep, 1] });
+  assert.match(wrong.error, /nothing was closed/);
+  const done = await call("close_user_tabs", { exceptTabIds: [keep] });
+  assert.ok(!done.error, done.error);
+  const ids = (rows) => rows.map((row) => row.tabId).sort((a, b) => a - b);
+  assert.deepEqual(ids(done.closed), [one, two].sort((a, b) => a - b));
+  assert.deepEqual(ids(done.left), [keep, pinned].sort((a, b) => a - b));
+  assert.deepEqual(ids(await sweval(`chrome.tabs.query({ windowId: self.testWindow }).then((all) => all.map((tab) => ({ tabId: tab.id })))`)), ids(done.left));
+  assert.equal(await sweval(`chrome.tabs.query({}).then((all) => all.filter((tab) => tab.windowId !== self.testWindow).length)`), before);
+  // By name it takes the pinned one too, and the window goes with its last.
+  const rest = await call("close_user_tabs", { tabIds: [pinned, keep] });
+  assert.equal(rest.closed.length, 2, JSON.stringify(rest));
+  assert.deepEqual(rest.left, []);
+});
 await check("a download by button is this tab's own, and takes the name asked for", async () => {
   const { id, at } = await openPage("/exports");
   const named = await call("download", { tabId: id, index: at(/^Now/), filename: "march.csv" });

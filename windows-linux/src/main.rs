@@ -581,6 +581,10 @@ fn call_tool(
                 true,
             );
         }
+        // The voice assistant's own, not a tool: agents hand a user's tab back.
+        if rest == browser::CLOSE_USER_TABS {
+            return text_result(format!("error: there is no tool '{name}'"), true);
+        }
         // An image, not text: the tab as Chrome renders it in the background.
         if rest == "screenshot" {
             return match browser.screenshot(&args) {

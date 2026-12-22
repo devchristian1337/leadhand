@@ -1656,6 +1656,8 @@ fn normalise(_command: &str, args: &Value) -> Value {
         ("failed_only", "failedOnly"),
         ("request_id", "requestId"),
         ("include_body", "includeBody"),
+        ("tab_ids", "tabIds"),
+        ("except_tab_ids", "exceptTabIds"),
         ("timeout_ms", "timeoutMs"),
     ] {
         if let Some(value) = args.get(from) {
@@ -1722,6 +1724,7 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
             line
         }
         "list_tabs" => describe_tabs(result),
+        CLOSE_USER_TABS => describe_closed_tabs(result),
         "use_tab" => {
             let tab = result
                 .get("tabId")
@@ -2374,6 +2377,32 @@ fn describe_credentials(result: &Value, args: &Value) -> String {
         line.push_str(&format!(" Index {} had left the page and was not filled.", missing.join(", ")));
     }
     line
+}
+
+/// Closes the user's own tabs. For the voice assistant, whose user asks for
+/// it aloud; `call_tool` refuses it to agents.
+pub const CLOSE_USER_TABS: &str = "close_user_tabs";
+
+/// What was closed, and what is still open: a model that is told only the
+/// first says that it closed everything.
+fn describe_closed_tabs(result: &Value) -> String {
+    let rows = |key: &str| result.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let name = |tab: &Value| {
+        let title: String = tab.get("title").and_then(Value::as_str).unwrap_or("").chars().take(60).collect();
+        format!("tab_id={} \"{title}\"", tab.get("tabId").and_then(Value::as_i64).unwrap_or(-1))
+    };
+    let names = |tabs: &[Value]| tabs.iter().map(name).collect::<Vec<_>>().join(", ");
+    let (closed, stayed, left) = (rows("closed"), rows("stayed"), rows("left"));
+    let mut text = if closed.is_empty() { "closed no tab".to_string() } else { format!("closed {}: {}", closed.len(), names(&closed)) };
+    for tab in &stayed {
+        text.push_str(&format!("\nNOT closed: {} — {}", name(tab), tab.get("why").and_then(Value::as_str).unwrap_or("")));
+    }
+    text.push_str(&if left.is_empty() {
+        "\nno tab is left in that window".to_string()
+    } else {
+        format!("\nstill open in that window, {}: {}", left.len(), names(&left))
+    });
+    text
 }
 
 fn describe_tabs(result: &Value) -> String {
@@ -3629,6 +3658,17 @@ mod tests {
 
     #[test]
     fn closing_a_taken_over_tab_reports_the_release_instead() {
+        let some = json!({
+            "closed": [{ "tabId": 4, "title": "News" }],
+            "stayed": [{ "tabId": 5, "title": "Draft", "why": "its page asks" }],
+            "left": [{ "tabId": 3, "title": "Claude" }, { "tabId": 5, "title": "Draft" }]
+        });
+        assert_eq!(
+            describe(super::CLOSE_USER_TABS, &some, &json!({})),
+            "closed 1: tab_id=4 \"News\"\nNOT closed: tab_id=5 \"Draft\" — its page asks\n\
+             still open in that window, 2: tab_id=3 \"Claude\", tab_id=5 \"Draft\""
+        );
+        assert!(describe(super::CLOSE_USER_TABS, &json!({}), &json!({})).starts_with("closed no tab"));
         let rendered = describe("close_tab", &json!({ "released": 4 }), &json!({ "tab_id": 4 }));
         assert!(rendered.contains("released it instead of closing"), "{rendered}");
         // An agent-created tab still reads as a close.

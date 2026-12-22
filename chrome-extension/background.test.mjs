@@ -100,9 +100,9 @@ function openUserTab(activeTabId) {
 const nativeListener = (msg) => portFor(MT_HOST).onMessageListener(msg);
 const disconnectListener = () => portFor(MT_HOST).onDisconnectListener();
 
-function makeTab({ url = "about:blank", title = "t", active = false, favIconUrl = "" }) {
+function makeTab({ url = "about:blank", title = "t", active = false, favIconUrl = "", windowId = 1 }) {
   const id = nextTabId++;
-  tabs.set(id, { id, url, title, active, favIconUrl, windowId: 1, groupId: -1 });
+  tabs.set(id, { id, url, title, active, favIconUrl, windowId, groupId: -1 });
   return tabs.get(id);
 }
 
@@ -451,6 +451,42 @@ test("close_tab releases an adopted tab instead of closing it", async () => {
   assert.ok(executed.some(
     (call) => call.tabId === userTab.id && call.fn === "restoreFavicon",
   ));
+});
+
+test("close_user_tabs closes the user's tabs that are named, or all but those, and says what is left", async () => {
+  const windowId = 77;
+  const [first, second, third, fourth] = ["one", "two", "three", "four"].map((name) =>
+    makeTab({ url: `https://${name}.example`, title: name, windowId }));
+  const elsewhere = makeTab({ url: "https://elsewhere.example", windowId: 78 });
+  const ids = (rows) => plain(rows.map((row) => row.tabId)).sort((a, b) => a - b);
+
+  // One wrong id, and nothing is closed.
+  assert.match(await refuses("close_user_tabs", { exceptTabIds: [first.id, 999999] }), /nothing was closed: no tab has the id 999999/);
+  assert.match(await refuses("close_user_tabs", {}), /either tab_ids or except_tab_ids/);
+  assert.match(await refuses("close_user_tabs", { tabIds: [second.id], exceptTabIds: [first.id] }), /either tab_ids or except_tab_ids/);
+  assert.ok([first, second, third, fourth].every((tab) => tabs.has(tab.id)));
+
+  const named = await call("close_user_tabs", { tabIds: [second.id] });
+  assert.deepEqual(ids(named.closed), [second.id]);
+  assert.deepEqual(ids(named.left), [first.id, third.id, fourth.id]);
+
+  // The others of that window only: not a pinned one, nor another agent's.
+  tabs.get(third.id).pinned = true;
+  const fifth = makeTab({ url: "https://five.example", windowId });
+  await call("use_tab", { tabId: fifth.id, clientId: "agentB" });
+  const others = await call("close_user_tabs", { exceptTabIds: [first.id] });
+  assert.deepEqual(ids(others.closed), [fourth.id]);
+  assert.deepEqual(ids(others.left), [first.id, third.id, fifth.id]);
+  assert.match(others.stayed.find((row) => row.tabId === third.id).why, /pinned/);
+  assert.match(others.stayed.find((row) => row.tabId === fifth.id).why, /another agent/);
+  assert.ok(tabs.has(elsewhere.id));
+
+  // The user's site rules hold.
+  const kept = await call("close_user_tabs", { tabIds: [first.id], sites: [{ pattern: "one.example", rule: "block" }] });
+  assert.deepEqual(ids(kept.stayed), [first.id]);
+  assert.ok(tabs.has(first.id));
+  await call("release_tab", { tabId: fifth.id, clientId: "agentB" });
+  for (const tab of [first, third, fifth, elsewhere]) tabs.delete(tab.id);
 });
 
 test("a released tab is no longer the agent's", async () => {

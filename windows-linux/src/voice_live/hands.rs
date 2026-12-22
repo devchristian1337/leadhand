@@ -292,6 +292,34 @@ const SHOW_TAB: Hand = Hand {
     state: false,
 };
 
+/// The server's browser_close_tab hands a person's tab back instead of closing
+/// it: right for an agent, wrong for someone who asked for just that. Without
+/// this the assistant said three times that it had closed them.
+const CLOSE_TABS: Hand = Hand {
+    name: "browser_close_tabs",
+    about: "Close Chrome tabs, yours or the person's, in one call: either the ones in tab_ids, or, for \"close all but this one\", every other tab of the window with except_tab_ids. Ids come from browser_list_tabs with all true, which lists the tabs from left to right. The answer says what was closed and what is still open.",
+    params: &[
+        ("tab_ids", "integers", "The tabs to close"),
+        ("except_tab_ids", "integers", "Instead of tab_ids: the tabs to keep"),
+    ],
+    acts: true,
+    state: false,
+};
+
+/// Close tabs, and have an extension from before this could be done named as
+/// what is wrong: the assistant would try again and again.
+fn close_tabs(args: &Value, close: impl FnOnce(&Value) -> Result<String, String>) -> Result<String, String> {
+    close(&json!({ "tab_ids": args["tab_ids"], "except_tab_ids": args["except_tab_ids"] })).map_err(|error| {
+        if error.contains("unknown command") {
+            "error: no tab was closed. The Leadhand extension in Chrome is an older one that cannot do it: the person has \
+to press the reload arrow on it once, at chrome://extensions. Tell them so, and do not try another way"
+                .to_string()
+        } else {
+            format!("error: {error}")
+        }
+    })
+}
+
 /// Put a tab in front, through the server's own `tool`s. One of the person's
 /// is taken for the moment it takes, then given back.
 fn show_tab(tab: i64, mut tool: impl FnMut(&str, Value) -> Result<String, String>) -> Result<String, String> {
@@ -343,6 +371,7 @@ pub fn declarations(look_only: bool) -> Vec<Value> {
         declared.push(declaration(&SHOW_DESKTOP));
         if crate::tools::browser_control_enabled() {
             declared.push(declaration(&SHOW_TAB));
+            declared.push(declaration(&CLOSE_TABS));
         }
     }
     declared.push(json!({
@@ -371,6 +400,7 @@ fn declaration(hand: &Hand) -> Value {
         }
         let mut property = match plain {
             "strings" => json!({ "type": "ARRAY", "items": { "type": "STRING" } }),
+            "integers" => json!({ "type": "ARRAY", "items": { "type": "INTEGER" } }),
             "annotations" => json!({ "type": "ARRAY", "items": annotation() }),
             other => json!({ "type": other.to_ascii_uppercase() }),
         };
@@ -676,6 +706,12 @@ fn work(
                 }
                 return Some(done);
             }
+            if call.name == CLOSE_TABS.name && !look_only && crate::tools::browser_control_enabled() {
+                if crate::user_stop::stopped() {
+                    return Some(Err(crate::user_stop::STOPPED_TEXT.to_string()));
+                }
+                return Some(close_tabs(&call.args, |args| browser.call(crate::browser::CLOSE_USER_TABS, args)));
+            }
             if call.name == "browser_open_tab" && !look_only {
                 return Some(open_tab(&call.args, |name, arguments| {
                     let params = json!({ "name": name, "arguments": arguments });
@@ -821,7 +857,7 @@ mod tests {
         assert!(names.contains(&"get_app_state") && names.contains(&"annotate") && names.contains(&"browser_read"));
         assert!(!names.iter().any(|name| ["click", "type_text", "launch_app", "browser_click"].contains(name)));
         assert!(!hands(false, false).any(|hand| hand.name.starts_with("browser_")));
-        for own in ["show_desktop", "browser_show_tab"] {
+        for own in ["show_desktop", "browser_show_tab", "browser_close_tabs"] {
             let told = |look_only: bool| declarations(look_only).iter().any(|tool| tool["name"] == own);
             assert!(told(false) && !told(true), "{own}");
         }
@@ -911,6 +947,24 @@ mod tests {
         // No Chrome, or a tab that stayed behind, is said as it is.
         assert_eq!(show_tab(7, |_, _| Err("no Chrome".into())), Err("no Chrome".into()));
         assert!(show_tab(7, |_, _| Ok("tab 7 was NOT brought to front: …".into())).is_err());
+    }
+
+    #[test]
+    fn tabs_are_closed_as_asked_and_an_old_extension_is_named() {
+        let keep = json!({ "except_tab_ids": [7] });
+        let done = close_tabs(&keep, |args| {
+            assert_eq!((&args["except_tab_ids"], &args["tab_ids"]), (&json!([7]), &Value::Null));
+            Ok("closed 2: …".into())
+        });
+        assert_eq!(done, Ok("closed 2: …".into()));
+        let old = close_tabs(&keep, |_| Err("unknown command: close_user_tabs".into())).unwrap_err();
+        assert!(old.contains("chrome://extensions") && old.contains("no tab was closed"), "{old}");
+        assert_eq!(close_tabs(&keep, |_| Err("no Chrome".into())), Err("error: no Chrome".into()));
+        // An agent that knows the name is refused.
+        let mut browser = crate::browser::BrowserBridge::inert();
+        let params = json!({ "name": "browser_close_user_tabs", "arguments": { "tab_ids": [7] } });
+        let refused = read_result(&crate::call_tool(&params, None, &mut browser)).unwrap_err();
+        assert!(refused.contains("there is no tool"), "{refused}");
     }
 
     /// Opens a page behind the person's tab in this PC's Chrome, shows it, then

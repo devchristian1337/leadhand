@@ -859,6 +859,53 @@ function closeDialogWhy(tabId, dialog) {
     "the changes, dismiss keeps it open";
 }
 
+/// Close tabs of the user's, because the user asked for it: the voice
+/// assistant's, and no tool an agent has (close_tab hands such a tab back
+/// instead). Either exactly `tabIds`, or like Chrome's own "Close other tabs"
+/// everything but `exceptTabIds` in the windows those are in, pinned tabs
+/// aside. Says what was closed, what was not and why, and what is left there.
+async function closeUserTabs(clientId, { tabIds, exceptTabIds, sites }) {
+  const listOf = (value) => (Array.isArray(value) ? [...new Set(value)] : []);
+  const [these, except] = [listOf(tabIds), listOf(exceptTabIds)];
+  if (!these.length === !except.length) throw new Error("say which tabs: either tab_ids or except_tab_ids, from browser_list_tabs");
+  const open = new Map((await chrome.tabs.query({})).map((tab) => [tab.id, tab]));
+  const unknown = [...these, ...except].filter((id) => !open.has(id));
+  // Nothing at all then: with one of the tabs to keep mistaken, closing the
+  // others would close it.
+  if (unknown.length) throw new Error(`nothing was closed: no tab has the id ${unknown.join(", ")}. List the tabs again`);
+  const windows = new Set([...these, ...except].map((id) => open.get(id).windowId));
+  const others = [...open.values()].filter((tab) => windows.has(tab.windowId) && !except.includes(tab.id));
+  const chosen = these.length ? these.map((id) => open.get(id)) : others.filter((tab) => !tab.pinned);
+  const row = (tab, why) => ({ tabId: tab.id, title: tab.title, ...(why ? { why } : {}) });
+  const stayed = these.length ? [] : others.filter((tab) => tab.pinned).map((tab) => row(tab, "it is pinned"));
+  const allowed = [];
+  for (const tab of chosen) {
+    const owner = tabOwner.get(tab.id);
+    if (owner !== undefined && owner !== clientId) {
+      stayed.push(row(tab, "another agent is working in it"));
+      continue;
+    }
+    try {
+      await checkTab(clientId, tab.id, sites, "close");
+      allowed.push(tab);
+    } catch (error) {
+      stayed.push(row(tab, String(error?.message ?? error)));
+    }
+  }
+  const closed = [];
+  // Side by side, so one that asks first does not hold up the others.
+  await Promise.all(allowed.map(async (tab) => {
+    const still = await closeTab(clientId, tab.id, "close_tab").catch((error) => ({ why: String(error?.message ?? error) }));
+    if (!still) closed.push(row(tab));
+    else if (/beforeunload|Leave site/.test(still.why)) {
+      stayed.push(row(tab, "its page asks before it closes, as something in it may not be saved: only the user can answer that, in Chrome"));
+    } else stayed.push(row(tab, still.why));
+  }));
+  await persistOwnedState();
+  const left = (await chrome.tabs.query({})).filter((tab) => windows.has(tab.windowId)).map((tab) => row(tab));
+  return { closed, stayed, left };
+}
+
 /// Close a captured set of one client's agent tabs. Only mutates that client's
 /// ownership so a peer MCP client's tabs survive.
 async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_all_tabs") {
@@ -6243,6 +6290,7 @@ const handlers = {
     await persistOwnedState();
     return { closed: p.tabId };
   },
+  close_user_tabs: async (p) => closeUserTabs(requireClientId(p), p),
   navigate: async (p) => {
     validateReadiness(p, true);
     const clientId = requireClientId(p);
