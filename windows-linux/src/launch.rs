@@ -3,7 +3,8 @@
 //! Windows finds apps the way its Start menu lists them (`Get-StartApps`,
 //! which covers both desktop programs and packaged apps such as Calculator)
 //! and starts one through `shell:AppsFolder`, exactly as clicking its Start
-//! menu entry would. Linux reads the freedesktop `.desktop` entries that app
+//! menu entry would. An app that is only pinned to the taskbar or on the
+//! desktop is found, and started, by that shortcut. Linux reads the freedesktop `.desktop` entries that app
 //! launchers list and runs the entry's `Exec` line. The macOS server does the
 //! same through Launch Services (`toolLaunchApp` in main.swift).
 //!
@@ -23,7 +24,7 @@ pub const MAX_WAIT_SECS: f64 = 30.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub name: String,
-    /// What starts it: a Start menu AppID on Windows, the `.desktop` file id on Linux.
+    /// What starts it: a Start menu AppID or a shortcut's path on Windows, the `.desktop` file id on Linux.
     pub id: String,
     /// The command line on Linux (from `Exec`, field codes removed).
     pub command: Vec<String>,
@@ -136,7 +137,7 @@ pub fn choose<'a>(query: &str, installed: &'a [Installed]) -> Result<&'a Install
     Err(DesktopError::new(format!(
         "no installed app is named '{query}'{} — pass the name its {} lists, or call list_apps if it is already running",
         if near.is_empty() { String::new() } else { format!(" (close to it: {near})") },
-        if cfg!(windows) { "Start menu" } else { "app launcher" }
+        if cfg!(windows) { "Start menu, taskbar or desktop" } else { "app launcher" }
     )))
 }
 
@@ -337,16 +338,47 @@ pub fn open_in(app: &Installed, items: &[String]) -> Result<()> {
 
 // ── Windows ─────────────────────────────────────────────────────────────────
 
-/// Every app the Start menu lists, desktop programs and packaged apps alike.
+/// Prints what `parse_installed` reads. The shortcuts are the programs pinned
+/// to the taskbar and on the desktop; `Targets` is what the Start menu's own
+/// shortcuts start.
+#[cfg(windows)]
+const LIST_APPS: &str = "
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$apps = @(Get-StartApps | Select-Object Name, AppID)
+$shortcuts = @(); $targets = @()
+try {
+    $shell = New-Object -ComObject WScript.Shell
+    $known = { param($name) [Environment]::GetFolderPath($name) }
+    $pinned = (& $known 'ApplicationData') + '\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'
+    foreach ($folder in $pinned, (& $known 'DesktopDirectory'), (& $known 'CommonDesktopDirectory')) {
+        if (-not $folder) { continue }
+        foreach ($link in Get-ChildItem -LiteralPath $folder -Filter *.lnk -File -ErrorAction SilentlyContinue) {
+            $target = $shell.CreateShortcut($link.FullName).TargetPath
+            if ($target -like '*.exe' -and (Test-Path -LiteralPath $target)) {
+                $shortcuts += [pscustomobject]@{ Name = $link.BaseName; AppID = $link.FullName; Target = $target }
+            }
+        }
+    }
+    foreach ($folder in (& $known 'StartMenu'), (& $known 'CommonStartMenu')) {
+        if (-not $folder) { continue }
+        foreach ($link in Get-ChildItem -LiteralPath $folder -Filter *.lnk -File -Recurse -ErrorAction SilentlyContinue) {
+            $targets += [string]$shell.CreateShortcut($link.FullName).TargetPath
+        }
+    }
+} catch { }
+[pscustomobject]@{ Apps = $apps; Shortcuts = $shortcuts; Targets = $targets } | ConvertTo-Json -Compress -Depth 3
+";
+
+/// Every app the Start menu lists, desktop programs and packaged apps alike,
+/// then those only pinned to the taskbar or on the desktop: an app can be
+/// there and not in the Start menu, as Visual Studio Code was on the PC where
+/// launch_app said it was not installed.
 #[cfg(windows)]
 pub fn installed() -> Result<Vec<Installed>> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // UTF-8 out, so app names outside the console code page survive.
-    let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-                  Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress";
     let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", LIST_APPS])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .output()
@@ -357,36 +389,48 @@ pub fn installed() -> Result<Vec<Installed>> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(parse_start_apps(&String::from_utf8_lossy(&output.stdout)))
+    Ok(parse_installed(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// `Get-StartApps | ConvertTo-Json`: an array, or a bare object for one app.
+/// `LIST_APPS`' output: the Start menu's apps, then each shortcut that starts
+/// something else. One that starts what a Start menu entry already does, or
+/// has its name, is the same app, and would only make that name ambiguous.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_start_apps(json: &str) -> Vec<Installed> {
+fn parse_installed(json: &str) -> Vec<Installed> {
     let value: serde_json::Value = serde_json::from_str(json.trim().trim_start_matches('\u{feff}')).unwrap_or_default();
-    let items = match value {
-        serde_json::Value::Array(items) => items,
-        serde_json::Value::Object(_) => vec![value],
-        _ => Vec::new(),
+    let text = |item: &serde_json::Value, key: &str| item.get(key).and_then(|text| text.as_str()).unwrap_or_default().trim().to_string();
+    let entry = |item: &serde_json::Value| {
+        // With file extensions shown in File Explorer, Windows lists a
+        // shortcut as "Zeron.lnk", which is nobody's name for the app.
+        let name = text(item, "Name");
+        let name = name.strip_suffix(".lnk").unwrap_or(&name).trim_end().to_string();
+        let id = text(item, "AppID");
+        (!name.is_empty() && !id.is_empty()).then_some(Installed { name, id, command: Vec::new() })
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            // With file extensions shown in File Explorer, Windows lists a
-            // shortcut as "Zeron.lnk", which is nobody's name for the app.
-            let name = item.get("Name")?.as_str()?.trim();
-            let name = name.strip_suffix(".lnk").unwrap_or(name).trim_end().to_string();
-            let id = item.get("AppID")?.as_str()?.trim().to_string();
-            (!name.is_empty() && !id.is_empty()).then_some(Installed { name, id, command: Vec::new() })
-        })
-        .collect()
+    let list = |key: &str| value.get(key).and_then(|items| items.as_array()).cloned().unwrap_or_default();
+    let mut apps: Vec<Installed> = list("Apps").iter().filter_map(entry).collect();
+    let mut targets: HashSet<String> = list("Targets").iter().filter_map(|target| target.as_str()).map(str::to_lowercase).collect();
+    for item in list("Shortcuts") {
+        let Some(app) = entry(&item) else { continue };
+        let named = apps.iter().any(|other| other.name.to_lowercase() == app.name.to_lowercase());
+        if targets.insert(text(&item, "Target").to_lowercase()) && !named {
+            apps.push(app);
+        }
+    }
+    apps
+}
+
+/// Whether the app is known by a shortcut's path, not by a Start menu AppID.
+#[cfg(windows)]
+fn is_shortcut(app: &Installed) -> bool {
+    app.id.to_lowercase().ends_with(".lnk")
 }
 
 /// Start it the way its Start menu entry does: through the shell's app folder,
 /// which handles desktop programs and packaged apps alike.
 #[cfg(windows)]
 fn start(app: &Installed, extra: &[String]) -> Result<()> {
-    if !extra.is_empty() {
+    if !extra.is_empty() || is_shortcut(app) {
         return shell_execute(app, extra);
     }
     std::process::Command::new("explorer.exe")
@@ -401,14 +445,15 @@ fn start(app: &Installed, extra: &[String]) -> Result<()> {
 
 /// Start the Start menu entry with arguments: ShellExecuteEx on its
 /// `shell:AppsFolder` item passes them on, to a desktop program's command line
-/// or a packaged app's activation alike. (explorer.exe would drop them.)
+/// or a packaged app's activation alike. (explorer.exe would drop them.) A
+/// shortcut is opened itself, with or without them.
 #[cfg(windows)]
 fn shell_execute(app: &Installed, extra: &[String]) -> Result<()> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
     let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let file = wide(&format!("shell:AppsFolder\\{}", app.id));
+    let file = wide(&if is_shortcut(app) { app.id.clone() } else { format!("shell:AppsFolder\\{}", app.id) });
     let parameters = wide(&crate::desktop_extra::windows_command_line(extra));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -710,16 +755,37 @@ mod tests {
     }
 
     #[test]
-    fn start_apps_json_is_read_as_a_list_or_a_single_app() {
-        let many = r#"[{"Name":"Calculator","AppID":"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},{"Name":"","AppID":"x"},{"Name":"Café","AppID":"{6D809377}\\cafe.exe"}]"#;
-        let apps = parse_start_apps(many);
+    fn the_start_menus_apps_are_read_from_json() {
+        let many = r#"{"Apps":[{"Name":"Calculator","AppID":"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},{"Name":"","AppID":"x"},{"Name":"Café","AppID":"{6D809377}\\cafe.exe"}],"Shortcuts":[],"Targets":[]}"#;
+        let apps = parse_installed(many);
         assert_eq!(apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>(), ["Calculator", "Café"]);
         assert_eq!(apps[1].id, "{6D809377}\\cafe.exe");
-        assert_eq!(parse_start_apps(r#"{"Name":"Only","AppID":"only"}"#).len(), 1);
-        assert!(parse_start_apps("not json").is_empty());
-        let shown = parse_start_apps(r#"[{"Name":"Zeron.lnk","AppID":"z"},{"Name":"Zeron Beta.lnk","AppID":"b"}]"#);
+        assert!(parse_installed("not json").is_empty());
+        let shown = parse_installed(r#"{"Apps":[{"Name":"Zeron.lnk","AppID":"z"},{"Name":"Zeron Beta.lnk","AppID":"b"}]}"#);
         assert_eq!(choose("zeron", &shown).unwrap().name, "Zeron", "with file extensions shown");
         assert_eq!(choose("Zerón", &shown).unwrap().id, "z");
+    }
+
+    // Visual Studio Code was on the taskbar and the desktop but not in the
+    // Start menu: "no installed app is named 'Visual Studio Code'".
+    #[test]
+    fn an_app_only_on_the_taskbar_or_desktop_is_installed_too() {
+        let json = r#"{
+            "Apps": [{"Name":"Discord.lnk","AppID":"com.squirrel.Discord.Discord"},{"Name":"Google Chrome.lnk","AppID":"Chrome"},
+                     {"Name":"Visual Studio Installer.lnk","AppID":"Microsoft.VisualStudio.Installer"}],
+            "Shortcuts": [{"Name":"Discord","AppID":"C:\\Pins\\Discord.lnk","Target":"C:\\Discord\\Discord.exe"},
+                          {"Name":"Visual Studio Code","AppID":"C:\\Pins\\Visual Studio Code.lnk","Target":"C:\\VS Code\\Code.exe"},
+                          {"Name":"Code - Shortcut","AppID":"C:\\Desktop\\Code - Shortcut.lnk","Target":"C:\\VS Code\\code.exe"},
+                          {"Name":"Chrome (work)","AppID":"C:\\Desktop\\Chrome (work).lnk","Target":"C:\\Chrome\\chrome.exe"}],
+            "Targets": ["C:\\Discord\\Update.exe", "C:\\Chrome\\Chrome.exe", ""]
+        }"#;
+        let apps = parse_installed(json);
+        assert_eq!(choose("Visual Studio Code", &apps).unwrap().id, "C:\\Pins\\Visual Studio Code.lnk");
+        assert_eq!(choose("code", &apps).unwrap().name, "Visual Studio Code", "listed once, whatever its shortcuts are called");
+        // What the Start menu lists stays as it was, and as unambiguous.
+        assert_eq!(choose("discord", &apps).unwrap().id, "com.squirrel.Discord.Discord");
+        assert_eq!(choose("chrome", &apps).unwrap().id, "Chrome");
+        assert_eq!(apps.len(), 4, "{apps:?}");
     }
 
     #[test]
