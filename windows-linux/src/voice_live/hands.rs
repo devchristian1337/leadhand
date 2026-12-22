@@ -206,7 +206,7 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "browser_open_tab",
-        about: "Open a web address in a new Chrome tab of yours.",
+        about: "Open a web address in a new Chrome tab of yours. It opens behind the tab the person is looking at: they see it only after browser_show_tab.",
         params: &[("url", "string", "Address")],
         acts: true,
         state: false,
@@ -280,6 +280,37 @@ const SHOW_DESKTOP: Hand = Hand {
     state: false,
 };
 
+/// The server's browser_select_tab leaves the person on their own tab unless
+/// it is forced, and refuses their tabs: right for an agent that works in the
+/// background, wrong for someone who asked to be shown a page. Without this
+/// the assistant said it had changed tab, and Chrome stayed where it was.
+const SHOW_TAB: Hand = Hand {
+    name: "browser_show_tab",
+    about: "Bring a Chrome tab, yours or the person's, in front of them. This is how you change tab.",
+    params: &[TAB],
+    acts: true,
+    state: false,
+};
+
+/// Put a tab in front, through the server's own `tool`s. One of the person's
+/// is taken for the moment it takes, then given back.
+fn show_tab(tab: i64, mut tool: impl FnMut(&str, Value) -> Result<String, String>) -> Result<String, String> {
+    let select = |tool: &mut dyn FnMut(&str, Value) -> Result<String, String>| {
+        let said = tool("browser_select_tab", json!({ "tab_id": tab, "bring_to_front": true }))?;
+        if said.contains("NOT brought to front") { Err(said) } else { Ok(format!("the person now has tab {tab} in front")) }
+    };
+    match select(&mut tool) {
+        Err(error) if error.contains("not one of this agent's tabs") => {}
+        done => return done,
+    }
+    tool("browser_use_tab", json!({ "tab_id": tab })).map_err(|error| {
+        format!("{error}. To show it, read Google Chrome with get_app_state, query TabItem, and click the tab there")
+    })?;
+    let done = select(&mut tool);
+    let _ = tool("browser_release_tab", json!({ "tab_id": tab }));
+    done
+}
+
 fn hands(look_only: bool, browser: bool) -> impl Iterator<Item = &'static Hand> {
     HANDS.iter().filter(move |hand| !(look_only && hand.acts) && (browser || !hand.name.starts_with("browser_")))
 }
@@ -289,6 +320,9 @@ pub fn declarations(look_only: bool) -> Vec<Value> {
     let mut declared: Vec<Value> = hands(look_only, crate::tools::browser_control_enabled()).map(declaration).collect();
     if !look_only {
         declared.push(declaration(&SHOW_DESKTOP));
+        if crate::tools::browser_control_enabled() {
+            declared.push(declaration(&SHOW_TAB));
+        }
     }
     declared.push(json!({
         "name": END_SESSION,
@@ -595,6 +629,8 @@ fn work(
     crate::launch::warm();
     let mut reading = 0;
     let mut asked: Asked = None;
+    // Tabs the person was shown: theirs to keep when the session ends.
+    let mut shown: HashSet<i64> = HashSet::new();
     while let Ok(job) = jobs.recv() {
         let link = job.link;
         let outcomes = run_together(job, &mut reading, |call, last, reading| {
@@ -607,6 +643,17 @@ fn work(
                 }
                 let restore = call.args["restore"].as_bool() == Some(true);
                 return Some(crate::desktop_extra::show_desktop(restore).map_err(|error| format!("error: {error}")));
+            }
+            if call.name == SHOW_TAB.name && !look_only {
+                let Some(tab) = call.args["tab_id"].as_i64() else { return Some(Err("missing tab_id".to_string())) };
+                let done = show_tab(tab, |name, arguments| {
+                    let params = json!({ "name": name, "arguments": arguments });
+                    read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
+                });
+                if done.is_ok() {
+                    shown.insert(tab);
+                }
+                return Some(done);
             }
             if !hands(look_only, true).any(|hand| hand.name == call.name) {
                 return Some(Err(format!("there is no tool '{}'", call.name)));
@@ -643,6 +690,10 @@ fn work(
         done(Done { outcomes, link, reading });
     }
     if crate::tools::browser_control_enabled() && browser.is_connected() {
+        for tab in shown {
+            // Fails for one that was theirs, or is closed already.
+            let _ = browser.call("release_tab", &json!({ "tab_id": tab }));
+        }
         let _ = browser.call("close_client_tabs", &json!({}));
     }
 }
@@ -743,8 +794,10 @@ mod tests {
         assert!(names.contains(&"get_app_state") && names.contains(&"annotate") && names.contains(&"browser_read"));
         assert!(!names.iter().any(|name| ["click", "type_text", "launch_app", "browser_click"].contains(name)));
         assert!(!hands(false, false).any(|hand| hand.name.starts_with("browser_")));
-        let told = |look_only: bool| declarations(look_only).iter().any(|tool| tool["name"] == "show_desktop");
-        assert!(told(false) && !told(true));
+        for own in ["show_desktop", "browser_show_tab"] {
+            let told = |look_only: bool| declarations(look_only).iter().any(|tool| tool["name"] == own);
+            assert!(told(false) && !told(true), "{own}");
+        }
     }
 
     #[test]
@@ -797,6 +850,68 @@ mod tests {
         // What names no control is not affected.
         let typed = Job { calls: vec![call("press_key", json!({ "key": "return" }))], link: 1, reading: 4 };
         assert!(run_together(typed, &mut reading, |_, _, _| Some(Ok("sent".into())))[0].1.is_ok());
+    }
+
+    // "Cambiami tab": the weather page stayed behind Google's, three times.
+    #[test]
+    fn a_tab_is_put_in_front_whoever_it_belongs_to() {
+        const THEIRS: &str = "error: tab 7 is not one of this agent's tabs";
+        let run = |mine: bool, refused: &str| {
+            let (mut held, mut asked) = (mine, Vec::new());
+            let done = show_tab(7, |name, args| {
+                assert_eq!(args["tab_id"], 7);
+                asked.push(name.trim_start_matches("browser_").to_string());
+                match name {
+                    "browser_select_tab" if held => {
+                        assert_eq!(args["bring_to_front"], true);
+                        Ok("tab 7 is reported active by Chrome and its window was brought to front".into())
+                    }
+                    "browser_select_tab" => Err(THEIRS.into()),
+                    "browser_use_tab" if !refused.is_empty() => Err(refused.into()),
+                    _ => {
+                        held = name == "browser_use_tab";
+                        Ok(String::new())
+                    }
+                }
+            });
+            (done, asked.join(" "))
+        };
+        assert_eq!(run(true, ""), (Ok("the person now has tab 7 in front".into()), "select_tab".into()));
+        assert_eq!(run(false, "").1, "select_tab use_tab select_tab release_tab");
+        assert!(run(false, "").0.is_ok());
+        let settings = run(false, "Chrome does not allow automating chrome://settings").0.unwrap_err();
+        assert!(settings.contains("chrome://settings") && settings.contains("TabItem"), "{settings}");
+        // No Chrome, or a tab that stayed behind, is said as it is.
+        assert_eq!(show_tab(7, |_, _| Err("no Chrome".into())), Err("no Chrome".into()));
+        assert!(show_tab(7, |_, _| Ok("tab 7 was NOT brought to front: …".into())).is_err());
+    }
+
+    /// Opens a page behind the person's tab in this PC's Chrome, shows it, then
+    /// shows theirs again: cargo test -- --ignored a_real_tab --nocapture
+    #[test]
+    #[ignore]
+    fn a_real_tab_is_put_in_front() {
+        let mut browser = crate::browser::BrowserBridge::new();
+        let mut tool = |name: &str, args: Value| {
+            read_result(&crate::call_tool(&json!({ "name": name, "arguments": args }), None, &mut browser))
+        };
+        let front = |list: &str| -> i64 {
+            let line = list.lines().find(|line| line.starts_with("* tab_id=")).expect("a tab in front");
+            line[9..].split(' ').next().unwrap().parse().unwrap()
+        };
+        let all = json!({ "all": true });
+        let theirs = front(&tool("browser_list_tabs", all.clone()).unwrap());
+        let opened = tool("browser_open_tab", json!({ "url": "https://example.com/" })).unwrap();
+        let ours: i64 = opened.split("tab_id=").nth(1).unwrap().trim_end_matches(')').split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(front(&tool("browser_list_tabs", all.clone()).unwrap()), theirs, "it opens behind");
+        for tab in [ours, theirs] {
+            println!("{:?}", show_tab(tab, &mut tool));
+            assert_eq!(front(&tool("browser_list_tabs", all.clone()).unwrap()), tab);
+            println!("{}", crate::desktop_extra::list_windows(Some("Google Chrome")).unwrap());
+        }
+        let list = tool("browser_list_tabs", all).unwrap();
+        println!("{list}");
+        tool("browser_close_tab", json!({ "tab_id": ours })).unwrap();
     }
 
     // ChatGPT's window, asked to mark its update button: the assistant marked

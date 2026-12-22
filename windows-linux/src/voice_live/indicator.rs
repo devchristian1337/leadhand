@@ -114,6 +114,7 @@ fn work(tool: &str, italian: bool) -> &'static str {
         "scroll" => ("Scrolling…", "Scorro…"),
         "drag" => ("Dragging…", "Trascino…"),
         "launch_app" | "activate_app" | "open_tab" | "navigate" => ("Opening…", "Apro…"),
+        "show_tab" => ("Changing tab…", "Cambio scheda…"),
         "show_desktop" => ("Showing the desktop…", "Mostro il desktop…"),
         "set_window" => ("Arranging the window…", "Sistemo la finestra…"),
         "point_at" | "annotate" => ("Showing you…", "Ti mostro…"),
