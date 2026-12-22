@@ -934,7 +934,7 @@ impl BrowserBridge {
     }
 
     /// Send a `browser_*` call to the extension and return its raw reply.
-    fn call_value(&mut self, command: &str, args: &Value) -> Result<Value, String> {
+    pub(crate) fn call_value(&mut self, command: &str, args: &Value) -> Result<Value, String> {
         if let Some(session) = args.get("session_id") {
             if !session.as_str().is_some_and(|id| !id.trim().is_empty() && id.encode_utf16().count() <= 128) {
                 return Err("session_id must be a nonblank string of at most 128 characters".into());

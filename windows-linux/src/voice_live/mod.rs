@@ -188,12 +188,14 @@ for that, guide them step by step instead.",
         "\n\nTo do something on the computer: read the app with get_app_state (app \"frontmost\" for the window in \
 front), then act on element ids from the latest reading; every result carries the new state with new ids. Use x and y \
 only for things that have no id. Say in a few words what you are starting, work through the steps without commenting \
-each one, check the result, and say briefly how it went. Never say something is done before a result shows it. App names reach you \
+each one, check the result, and say briefly how it went. Never say something is done before a result shows it, and saying that you do it does not do it: call the tool in the same \
+breath, and go on until what they asked for is done. App names reach you \
 by ear and may be misspelled: launch_app knows every installed app and names the ones close to what you heard, so take \
 its suggestion, or ask; do not look for apps in the Start menu yourself. For a \
 page in Chrome, find the person's tab with browser_list_tabs all=true, take it with browser_use_tab, work with the \
 browser tools, and release it at the end. They see only the tab in front, and the pages you open are behind it: when they \
-ask to open, see or search for something, or to change tab, bring the page in front with browser_show_tab, and do not say \
+ask to open, see or search for something, or to change tab, bring the page in front with browser_show_tab (straight away for \
+a tab they name or count, such as the first one: position 1; no list is needed), and do not say \
 they are on it before that has answered. To close tabs, list them all and call browser_close_tabs once; never use keys or \
 clicks for it, and tell them what its answer says is closed and what is still open, not what you meant to close. If they talk while you work, listen: a correction changes what you do next.
 
@@ -727,6 +729,9 @@ impl Session {
                     .into_iter()
                     .map(|call| (call, Err("not done: the person started talking; listen to them first".to_string())))
                     .collect();
+                for (call, outcome) in &dropped {
+                    let _ = writeln!(std::io::stdout(), "{}", hands::trace(call, outcome));
+                }
                 if !dropped.is_empty() {
                     self.running.retain(|(id, _)| !dropped.iter().any(|(call, _)| call.id == *id));
                     link.send(&gemini::tool_response(&dropped))?;
@@ -1208,6 +1213,8 @@ mod tests {
         tabs: Vec<i64>,
         next: i64,
         in_front: bool,
+        /// The tab that shows.
+        active: i64,
         /// The + button's id in the last reading: calls of one step share it.
         plus: usize,
     }
@@ -1221,16 +1228,25 @@ mod tests {
                 if self.in_front { "" } else { "  (behind another window)" }
             );
             for (index, tab) in self.tabs.iter().enumerate() {
-                let title = if *tab == 1 { "Nuova sessione - Claude" } else { "Nuova scheda" };
+                let title = Self::title(*tab);
                 text.push_str(&format!("    [e{}] TabItem \"{title}\"\n      [e{}] Button \"Chiudi\"\n", 20 + index * 2, 21 + index * 2));
             }
             text + &format!("  [e{}] Button \"Nuova scheda\"\n", 20 + self.tabs.len() * 2)
+        }
+
+        fn title(tab: i64) -> &'static str {
+            match tab {
+                1 => "Nuova sessione - Claude",
+                2 => "Posta in arrivo",
+                _ => "Nuova scheda",
+            }
         }
 
         fn add(&mut self, count: i64) {
             for _ in 0..count {
                 self.next += 1;
                 self.tabs.push(self.next);
+                self.active = self.next;
             }
         }
 
@@ -1261,8 +1277,14 @@ mod tests {
                     format!("opened about:blank in the agent tab group (tab_id={})", self.next)
                 }
                 "browser_list_tabs" => {
-                    let line = |tab: &i64| format!("  tab_id={tab}  {}", if *tab == 1 { "Nuova sessione - Claude  [https://claude.ai/new]" } else { "Nuova scheda  [chrome://newtab/]" });
-                    format!("every Chrome tab ({} tabs):\n{}", self.tabs.len(), self.tabs.iter().map(line).collect::<Vec<_>>().join("\n"))
+                    let line = |tab: &i64| format!("{} tab_id={tab}  {}", if *tab == self.active { "*" } else { " " }, Self::title(*tab));
+                    format!("every Chrome tab ({} tabs):\n{}", self.tabs.len(), self.tabs.iter().map(line).collect::<Vec<_>>().join("\n")) + hands::LISTED
+                }
+                "browser_show_tab" => {
+                    let row = |tab: &i64| json!({ "tabId": tab, "windowId": 7, "title": Self::title(*tab), "url": "", "active": *tab == self.active });
+                    let rows: Vec<Value> = self.tabs.iter().map(row).collect();
+                    self.active = hands::find_tab(args, &rows, None)?.id;
+                    format!("the person now has \"{}\" in front (tab_id={})", Self::title(self.active), self.active)
                 }
                 "browser_close_tabs" => {
                     return hands::close_tabs(args, |args| {
@@ -1293,16 +1315,17 @@ mod tests {
     #[test]
     #[ignore = "talks to the real model"]
     fn the_real_model_does_what_it_is_asked() {
-        let asks = ["Voglio aprire Chrome.", "Ok, adesso voglio che mi apri tre schede con il pulsante + di Chrome, delle tab sopra.", "Chiudi le schede nuove che hai aperto."];
+        let asks = ["Voglio aprire Chrome.", "Ora voglio che ti posizioni sul primo tab.", "Ok, adesso voglio che mi apri tre schede con il pulsante + di Chrome, delle tab sopra.", "Chiudi le schede nuove che hai aperto.", "Ora posizionati sull'ultima scheda."];
         let key = key::load().expect(key::HOW_TO);
         let runs: usize = std::env::var("RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(1);
         let mut wrong = Vec::new();
         for run in 1..=runs {
-            let mut chrome = FakeChrome { tabs: vec![1], next: 1, in_front: false, plus: 22 };
+            let mut chrome = FakeChrome { tabs: vec![1, 2], next: 2, in_front: false, active: 2, plus: 24 };
             println!("== run {run}");
             let mut link = Link::open(&key).unwrap();
             link.send(&setup(&parse_options(&[]).unwrap()).message(None)).unwrap();
-            let wanted: [&dyn Fn(&FakeChrome) -> bool; 3] = [&|c| c.in_front, &|c| c.tabs.len() == 4, &|c| c.tabs == [1]];
+            let wanted: [&dyn Fn(&FakeChrome) -> bool; 5] =
+                [&|c| c.in_front, &|c| c.active == 1, &|c| c.tabs.len() == 5, &|c| c.tabs == [1, 2], &|c| c.active == 2];
             let (mut step, mut said, mut calls) = (0, String::new(), Vec::<gemini::Call>::new());
             let mut at = Instant::now();
             loop {

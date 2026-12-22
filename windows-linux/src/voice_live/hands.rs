@@ -292,8 +292,12 @@ const SHOW_DESKTOP: Hand = Hand {
 /// the assistant said it had changed tab, and Chrome stayed where it was.
 const SHOW_TAB: Hand = Hand {
     name: "browser_show_tab",
-    about: "Bring a Chrome tab, yours or the person's, in front of them. This is how you change tab.",
-    params: &[TAB],
+    about: "Bring a Chrome tab, yours or the person's, in front of them. This is how you change tab, in this one call: name the tab by its position or by its title, without listing the tabs first.",
+    params: &[
+        ("position", "integer", "Counted from the left in the window in front: 1 is the first tab, 2 the second, -1 the last"),
+        ("title", "string", "Instead: part of the tab's title or address, such as Claude"),
+        ("tab_id", "integer", "Instead: its id, where you have it already"),
+    ],
     acts: true,
     state: false,
 };
@@ -336,6 +340,86 @@ to press the reload arrow on it once, at chrome://extensions. Tell them so, and 
             format!("error: {error}")
         }
     })
+}
+
+/// A tab found by what the person called it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub id: i64,
+    title: String,
+    /// Its place in its window from the left, 1 for the first, and how many
+    /// tabs that window has.
+    place: (usize, usize),
+}
+
+/// The tab that is meant, among `tabs` as the extension lists them: window by
+/// window, from left to right. Asked for the first tab, the assistant had to
+/// list them and then show one, said that it was doing it, and stopped after
+/// the list. `front` is the title of the Chrome window in front.
+pub fn find_tab(args: &Value, tabs: &[Value], front: Option<&str>) -> Result<Found, String> {
+    let window = |tab: &Value| tab["windowId"].as_i64();
+    let title = |tab: &Value| tab["title"].as_str().unwrap_or_default().to_string();
+    let shows = |tab: &&Value| tab["active"] == true && front.is_some_and(|front| !title(tab).is_empty() && front.starts_with(&title(tab)));
+    let in_front = tabs.iter().find(shows).or(tabs.first()).and_then(window);
+    let found = |tab: &Value| {
+        let row: Vec<&Value> = tabs.iter().filter(|other| window(other) == window(tab)).collect();
+        let at = row.iter().position(|other| other["tabId"] == tab["tabId"]).unwrap_or(0) + 1;
+        Found { id: tab["tabId"].as_i64().unwrap_or(-1), title: title(tab), place: (at, row.len()) }
+    };
+    let row: Vec<&Value> = tabs.iter().filter(|tab| window(tab) == in_front).collect();
+    if let Some(id) = args["tab_id"].as_i64() {
+        return tabs.iter().find(|tab| tab["tabId"] == id).map(found).ok_or(format!("no tab has the id {id}: name it by position or title"));
+    }
+    if let Some(position) = args["position"].as_i64() {
+        let index = if position < 0 { row.len() as i64 + position } else { position - 1 };
+        let tab = usize::try_from(index).ok().and_then(|index| row.get(index));
+        return tab.map(|tab| found(tab)).ok_or(format!("there is no tab {position}: the window in front has {}", row.len()));
+    }
+    let wanted = args["title"].as_str().unwrap_or_default().trim().to_lowercase();
+    if wanted.is_empty() {
+        return Err("say which tab: position, title or tab_id".into());
+    }
+    let named = |tab: &&&Value| title(tab).to_lowercase().contains(&wanted);
+    let there = |tab: &&&Value| tab["url"].as_str().is_some_and(|url| url.to_lowercase().contains(&wanted));
+    let all: Vec<&Value> = tabs.iter().collect();
+    // The window in front first, and a title before an address.
+    for choices in [
+        row.iter().filter(named).collect::<Vec<_>>(),
+        all.iter().filter(named).collect(),
+        row.iter().filter(there).collect(),
+        all.iter().filter(there).collect(),
+    ] {
+        match choices.as_slice() {
+            [] => {}
+            [tab] => return Ok(found(tab)),
+            several => {
+                let list: Vec<String> = several.iter().map(|tab| found(tab)).map(|tab| format!("position {} \"{}\"", tab.place.0, tab.title)).collect();
+                return Err(format!("several tabs match \"{wanted}\": {}. Give the position of the one that is meant", list.join(", ")));
+            }
+        }
+    }
+    let list: Vec<String> = row.iter().enumerate().map(|(at, tab)| format!("{} \"{}\"", at + 1, title(tab))).collect();
+    Err(format!("no tab matches \"{wanted}\". Those of the window in front, by position: {}", list.join(", ")))
+}
+
+/// Show the tab at a place through its button in Chrome's tab strip: the
+/// extension may not take over Chrome's own pages, such as a new tab. None
+/// where the strip does not list what the extension does. `chrome` is its
+/// process id: by name, a second Chrome would make it ambiguous.
+fn press_tab(found: &Found, chrome: u32, mut tool: impl FnMut(&str, Value) -> Result<String, String>) -> Option<Result<String, String>> {
+    let state = tool("get_app_state", json!({ "app": chrome.to_string(), "query": "TabItem" })).ok()?;
+    let start: String = found.title.chars().take(30).collect();
+    let tabs: Vec<(&str, &str)> = state
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix('[')?.split_once("] "))
+        .filter(|(_, control)| control.starts_with("TabItem "))
+        .collect();
+    let (id, control) = tabs.get(found.place.0 - 1).filter(|_| tabs.len() == found.place.1)?;
+    if !control.contains(&start) {
+        return None;
+    }
+    let pressed = tool("click", json!({ "element_id": id })).and_then(|_| tool("activate_app", json!({ "app": chrome.to_string() })));
+    Some(pressed.map(|_| String::new()))
 }
 
 /// Put a tab in front, through the server's own `tool`s. One of the person's
@@ -421,6 +505,10 @@ pub fn trace(call: &Call, outcome: &Result<String, String>) -> String {
     format!("  [{}{} → {mark}{}]", call.name, short(&asked, 120), short(said, 160))
 }
 
+/// What follows a list of tabs.
+pub const LISTED: &str = "\n\nThis only lists them; nothing has changed yet. If the person asked for something to be done with a tab, call \
+that tool now.";
+
 /// The most presses one call may ask for.
 const MOST_TIMES: i64 = 20;
 
@@ -450,6 +538,12 @@ pub fn click(mut args: Value, mut one: impl FnMut(Value) -> Result<String, Strin
     }
     let last = one(args).map_err(|error| if times > 1 { format!("pressed {} of {times} times, then: {error}", times - 1) } else { error })?;
     Ok(if times > 1 { format!("pressed {times} times, which is all of them: do not press it again for this. The last: {last}") } else { last })
+}
+
+/// The Chrome window nearest the front: its title and process id.
+fn chrome_in_front() -> Option<(String, u32)> {
+    let rows = crate::desktop_extra::window_rows().ok()?;
+    rows.into_iter().find(|row| row.app.contains("Chrome") && !row.minimized).map(|row| (row.title, row.pid))
 }
 
 /// How long a Chrome that was just started has to answer.
@@ -813,15 +907,36 @@ fn work(
                 return Some(crate::desktop_extra::show_desktop(restore).map_err(|error| format!("error: {error}")));
             }
             if call.name == SHOW_TAB.name && !look_only {
-                let Some(tab) = call.args["tab_id"].as_i64() else { return Some(Err("missing tab_id".to_string())) };
-                let done = show_tab(tab, |name, arguments| {
+                if !crate::tools::browser_control_enabled() {
+                    return Some(Err("browser control is disabled in Leadhand's settings".to_string()));
+                }
+                let listed = match browser.call_value("list_tabs", &json!({ "all": true })) {
+                    Ok(listed) => listed,
+                    Err(error) => return Some(Err(format!("error: {error}"))),
+                };
+                let tabs = listed["tabs"].as_array().cloned().unwrap_or_default();
+                let front = chrome_in_front();
+                let found = match find_tab(&call.args, &tabs, front.as_ref().map(|(title, _)| title.as_str())) {
+                    Ok(found) => found,
+                    Err(error) => return Some(Err(error)),
+                };
+                let mut tool = |name: &str, arguments: Value| {
                     let params = json!({ "name": name, "arguments": arguments });
                     read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
-                });
-                if done.is_ok() {
-                    shown.insert(tab);
+                };
+                let mut done = show_tab(found.id, &mut tool);
+                if let Some((_, chrome)) = front
+                    && done.as_ref().is_err_and(|error| error.contains("does not allow automating"))
+                {
+                    done = press_tab(&found, chrome, &mut tool).unwrap_or(done);
+                    // Its reading replaced the ids the model has.
+                    *reading += 1;
                 }
-                return Some(done);
+                if done.is_ok() {
+                    shown.insert(found.id);
+                }
+                let (at, of) = found.place;
+                return Some(done.map(|_| format!("the person now has tab {at} of {of}, \"{}\", in front (tab_id={})", found.title, found.id)));
             }
             if call.name == CLOSE_TABS.name && !look_only && crate::tools::browser_control_enabled() {
                 if crate::user_stop::stopped() {
@@ -869,6 +984,9 @@ fn work(
                         let params = json!({ "name": name, "arguments": args });
                         read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
                     }),
+                    // It has stopped after this list, having said that it
+                    // was changing tab.
+                    "browser_list_tabs" => run(args).map(|list| list + LISTED),
                     _ => run(args),
                 }?;
                 match scrolled.zip(before) {
@@ -1048,6 +1166,53 @@ mod tests {
 
     // "Cambiami tab": the weather page stayed behind Google's, three times.
     #[test]
+    fn a_tab_is_found_by_its_place_or_its_name() {
+        let tab = |id: i64, window: i64, title: &str, active: bool| {
+            json!({ "tabId": id, "windowId": window, "title": title, "url": format!("https://{id}.example/"), "active": active })
+        };
+        let tabs = [
+            tab(1, 10, "Posta", true),
+            tab(2, 20, "Nuova sessione - Claude", false),
+            tab(3, 20, "Meteo Roma", true),
+            tab(4, 20, "Meteo Milano", false),
+        ];
+        let front = Some("Meteo Roma - Google Chrome");
+        let find = |args: Value| find_tab(&args, &tabs, front);
+        let first = find(json!({ "position": 1 })).unwrap();
+        assert_eq!((first.id, first.place), (2, (1, 3)), "of the window in front");
+        assert_eq!(find(json!({ "position": -1 })).unwrap().id, 4);
+        assert!(find(json!({ "position": 4 })).unwrap_err().contains("has 3"));
+        assert!(find(json!({ "position": 0 })).is_err() && find(json!({ "position": -4 })).is_err());
+        assert_eq!(find(json!({ "title": "claude" })).unwrap().id, 2);
+        assert_eq!(find(json!({ "title": "Posta" })).unwrap().id, 1, "in another window");
+        assert_eq!(find(json!({ "title": "4.example" })).unwrap().id, 4, "by its address");
+        let both = find(json!({ "title": "meteo" })).unwrap_err();
+        assert!(both.contains("position 2 \"Meteo Roma\", position 3 \"Meteo Milano\""), "{both}");
+        assert!(find(json!({ "title": "banca" })).unwrap_err().contains("1 \"Nuova sessione - Claude\""));
+        assert_eq!(find(json!({ "tab_id": 1 })).unwrap().id, 1);
+        assert!(find(json!({})).is_err());
+        assert_eq!(find_tab(&json!({ "position": 1 }), &tabs, None).unwrap().id, 1, "no window known: the first listed");
+        assert!(find_tab(&json!({ "position": 1 }), &[], None).is_err());
+    }
+
+    #[test]
+    fn a_tab_with_a_page_of_chromes_own_is_shown_through_the_tab_strip() {
+        let strip = "4242 (pid 4242)\n  [e11] Tab\n    [e12] TabItem \"Claude - Memoria utilizzata\"\n      [e13] Button \"Chiudi\"\n    [e14] TabItem \"Nuova scheda\"";
+        let press = |title: &str, place: (usize, usize)| {
+            let mut asked = Vec::new();
+            let done = press_tab(&Found { id: 9, title: title.into(), place }, 4242, |name, args| {
+                assert!(name == "click" || args["app"] == "4242");
+                asked.push(format!("{name} {}", args["element_id"].as_str().unwrap_or("-")));
+                Ok(if name == "get_app_state" { strip.into() } else { String::new() })
+            });
+            (done.map(|done| done.is_ok()), asked.join(", "))
+        };
+        assert_eq!(press("Nuova scheda", (2, 2)), (Some(true), "get_app_state -, click e14, activate_app -".into()));
+        assert_eq!(press("Nuova scheda", (2, 5)).0, None, "another window's strip");
+        assert_eq!(press("Nuova scheda", (1, 2)), (None, "get_app_state -".into()), "not the tab that is meant");
+    }
+
+    #[test]
     fn a_tab_is_put_in_front_whoever_it_belongs_to() {
         const THEIRS: &str = "error: tab 7 is not one of this agent's tabs";
         let run = |mine: bool, refused: &str| {
@@ -1202,6 +1367,27 @@ mod tests {
         let params = json!({ "name": "browser_close_user_tabs", "arguments": { "tab_ids": [7] } });
         let refused = read_result(&crate::call_tool(&params, None, &mut browser)).unwrap_err();
         assert!(refused.contains("there is no tool"), "{refused}");
+    }
+
+    /// Shows a tab by the tab strip of the Chrome that is in front, which
+    /// has as many as `TABS`: cargo test -- --ignored a_real_tab_strip --nocapture
+    #[test]
+    #[ignore]
+    fn a_real_tab_strip_shows_the_tab_at_a_place() {
+        let of: usize = std::env::var("TABS").expect("TABS").parse().unwrap();
+        let mut desktop = crate::platform::backend().unwrap();
+        let mut browser = crate::browser::BrowserBridge::inert();
+        let mut tool = |name: &str, args: Value| {
+            read_result(&crate::call_tool(&json!({ "name": name, "arguments": args }), Some(desktop.as_mut()), &mut browser))
+        };
+        for place in [2, of, 1] {
+            let title = if place == 1 { "about:blank" } else { "Nuova scheda" };
+            let done = press_tab(&Found { id: 0, title: title.into(), place: (place, of) }, chrome_in_front().unwrap().1, &mut tool);
+            assert_eq!(done, Some(Ok(String::new())), "tab {place}");
+            thread::sleep(Duration::from_millis(400));
+            println!("tab {place}: {:?} in front", chrome_in_front());
+            assert!(chrome_in_front().unwrap().0.starts_with(title));
+        }
     }
 
     /// Opens a page behind the person's tab in this PC's Chrome, shows it, then
