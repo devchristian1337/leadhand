@@ -553,6 +553,9 @@ pub struct Placed {
 pub struct Surroundings<'a> {
     /// The captions already on screen: never covered.
     pub taken: &'a [Rect],
+    /// Those captions' lines, as thin rectangles: never covered, and crossed
+    /// only when nothing else is free.
+    pub lines: &'a [Rect],
     /// What the annotations mark: covered only when nothing else is free.
     pub marks: &'a [Rect],
     /// The app's other controls, as the last read listed them (disabled
@@ -583,6 +586,12 @@ const OTHER_SIDE: f64 = 170.0;
 /// does not describe (and more for another annotation's shape). A place that
 /// costs this much is taken only when no clear one is left.
 const IN_THE_WAY: f64 = 300.0;
+/// What a line that meets another caption's line costs: more than striking
+/// through a control, since it can no longer be told which caption is whose.
+const CROSSED_LINES: f64 = IN_THE_WAY + 200.0;
+/// What an elbow costs that takes a caption past another annotation's mark:
+/// beside that one, it reads as that one's.
+const PAST_ANOTHER: f64 = 130.0;
 
 /// The line that joins a caption to what it describes, from the caption's
 /// edge to the target's: straight when the caption is level with (or
@@ -705,13 +714,27 @@ struct Spot {
     over: f64,
 }
 
+impl Spot {
+    /// Not placed yet: it takes no room.
+    const NOWHERE: Spot = Spot {
+        rect: Rect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+        side: Side::Right,
+        turn: Turn::Middle,
+        wrap: 0.0,
+        cost: 0.0,
+        widened: 0.0,
+        over: 0.0,
+    };
+}
+
 struct Layout<'a> {
     asks: &'a [CaptionAsk],
     around: Surroundings<'a>,
     wrap: &'a mut dyn FnMut(usize, f64) -> TextMask,
     /// A caption's text at a wrap width, rendered once.
     masks: std::collections::HashMap<(usize, i64), TextMask>,
-    /// The captions placed so far, and their lines, by ask.
+    /// The captions, and their lines, by ask; `Spot::NOWHERE` and no line
+    /// for one that is not placed yet.
     spots: Vec<Spot>,
     lines: Vec<Vec<Rect>>,
 }
@@ -726,8 +749,11 @@ struct Layout<'a> {
 /// to one side, joined by a right-angle elbow that steps round what is in
 /// the way; a side other than the one asked for comes after that. Only when
 /// nothing is clear does a caption or a line go over a control, and the
-/// result says so (`Placed::clear`). Captions are placed in order, each one
-/// avoiding those before it; the captions of one column then take one wrap
+/// result says so (`Placed::clear`). Captions are placed one at a time, each
+/// avoiding those before it, in the order given and also from the bottom up
+/// and from the top down, and the best of these is kept: one with no room
+/// level with its target, at the screen's edge, needs its neighbours to make
+/// way, or its line has to cross theirs. The captions of one column then take one wrap
 /// width and one edge, so that the column lines up.
 ///
 /// `wrap(i, width)` renders caption `i` wrapped at `width` pixels.
@@ -737,29 +763,39 @@ pub fn place_captions(
     wrap: &mut dyn FnMut(usize, f64) -> TextMask,
 ) -> Vec<Placed> {
     let mut layout = Layout { asks, around, wrap, masks: Default::default(), spots: Vec::new(), lines: Vec::new() };
+    let given: Vec<usize> = (0..asks.len()).collect();
+    let mut down = given.clone();
+    down.sort_by(|a, b| {
+        let (a, b) = (asks[*a].center, asks[*b].center);
+        a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0))
+    });
+    let mut orders = vec![given, down.iter().rev().copied().collect(), down];
+    orders.dedup();
     // Each caption alone would be wrapped only as wide as it needs, and one
     // that still does not fit beside a tall neighbour would change sides.
     // So the whole call is also tried from each wider wrap, and the first
     // that leaves the fewest captions off their side or off level is kept.
+    let ideal = asks.len() as f64 * GAPS[0] * 0.6;
     let mut kept: Option<(Vec<Spot>, Vec<bool>, f64)> = None;
-    for base in 0..WRAP_WIDTHS.len() {
-        layout.spots.clear();
-        layout.lines.clear();
-        let mut clean = Vec::with_capacity(asks.len());
-        let mut score = 0.0;
-        for index in 0..asks.len() {
-            let (spot, free) = layout.place(index, base);
-            score += if free { spot.cost - spot.widened } else { 10_000.0 };
-            layout.lines.push(layout.line(index, &spot.rect, spot.side, spot.turn));
-            layout.spots.push(spot);
-            clean.push(free);
-        }
-        let ideal = asks.len() as f64 * GAPS[0] * 0.6;
-        if kept.as_ref().is_none_or(|(_, _, least)| score < least - 1e-6) {
-            kept = Some((layout.spots.clone(), clean, score));
-        }
-        if score <= ideal + 1e-6 {
-            break;
+    'tried: for base in 0..WRAP_WIDTHS.len() {
+        for order in &orders {
+            layout.spots = vec![Spot::NOWHERE; asks.len()];
+            layout.lines = vec![Vec::new(); asks.len()];
+            let mut clean = vec![false; asks.len()];
+            let mut score = 0.0;
+            for &index in order {
+                let (spot, free) = layout.place(index, base);
+                score += if free { spot.cost - spot.widened } else { 10_000.0 };
+                layout.lines[index] = layout.line(index, &spot.rect, spot.side, spot.turn);
+                layout.spots[index] = spot;
+                clean[index] = free;
+            }
+            if kept.as_ref().is_none_or(|(_, _, least)| score < least - 1e-6) {
+                kept = Some((layout.spots.clone(), clean, score));
+            }
+            if score <= ideal + 1e-6 {
+                break 'tried;
+            }
         }
     }
     let (spots, clean, _) = kept.unwrap_or_default();
@@ -819,6 +855,7 @@ impl Layout<'_> {
         room(ask).holds(rect)
             && rect.overlap(&ask.keep_clear) == 0.0
             && self.around.taken.iter().all(apart)
+            && self.around.lines.iter().all(|part| rect.overlap(part) == 0.0)
             && self.spots.iter().enumerate().all(|(other, spot)| other == index || apart(&spot.rect))
             && self.lines.iter().enumerate().all(|(other, parts)| other == index || parts.iter().all(|part| rect.overlap(part) == 0.0))
     }
@@ -826,7 +863,7 @@ impl Layout<'_> {
     /// What it costs to put a caption there for what it and its line would
     /// lie over: nothing when both are clear, `IN_THE_WAY` or more for a
     /// control the caption does not describe, more again for another
-    /// annotation's shape.
+    /// annotation's shape or another caption's line.
     fn covering(&self, index: usize, rect: &Rect, side: Side, turn: Turn) -> f64 {
         let ask = &self.asks[index];
         let area = (rect.width() * rect.height()).max(1.0);
@@ -840,6 +877,10 @@ impl Layout<'_> {
             } else if *mark != ask.keep_clear && crossed(mark) {
                 cost += IN_THE_WAY + 100.0;
             }
+        }
+        let others = self.lines.iter().enumerate().filter(|(other, _)| *other != index).flat_map(|(_, parts)| parts);
+        if others.chain(self.around.lines).any(crossed) {
+            cost += CROSSED_LINES;
         }
         // A line over a control strikes it through; a caption over one hides
         // it, which is worse.
@@ -1000,7 +1041,14 @@ impl Layout<'_> {
                     for gap in &GAPS[1..] {
                         for by in offsets(&ask, *side, size) {
                             let rect = offset_place(&ask, *side, gap * s, size, by);
-                            let base = ELBOW + aside + rect.gap_to(&ask.keep_clear) / s * 0.6 + by.abs() / s * 0.15 + widened;
+                            let mut base = ELBOW + aside + rect.gap_to(&ask.keep_clear) / s * 0.6 + by.abs() / s * 0.15 + widened;
+                            let span = rect.union(&ask.reach);
+                            if self.around.marks.iter().any(|mark| {
+                                let (x, y) = mark.center();
+                                *mark != ask.keep_clear && span.holds(&Rect::at(x, y))
+                            }) {
+                                base += PAST_ANOTHER;
+                            }
                             if best.is_some_and(|spot| spot.cost <= base) {
                                 continue;
                             }
@@ -1918,8 +1966,9 @@ impl Scene {
         // Captions keep clear of the captions that stay, and prefer not to
         // cover what any annotation marks.
         let taken: Vec<Rect> = self.live().filter_map(|item| item.caption.as_ref().map(|caption| caption.rect)).collect();
+        let lines: Vec<Rect> = self.live().filter_map(|item| Some(line_rects(&item.leader()?, item.scale))).flatten().collect();
         let marks: Vec<Rect> = self.live().chain(added.iter()).map(Item::mark).collect();
-        let around = Surroundings { taken: &taken, marks: &marks, content };
+        let around = Surroundings { taken: &taken, lines: &lines, marks: &marks, content };
         let mut wrap = |caption: usize, width: f64| {
             let (_, words, scale, _, _) = &wording[caption];
             text.render(words, width, 15.0 * scale, false)
@@ -1986,7 +2035,7 @@ impl Summary {
         }
         if !self.in_the_way.is_empty() {
             text.push_str(&format!(
-                " No clear path was left for the caption of {}: it or its line lies over a control or a shape beside its target — pass another side, shorten the text, or annotate fewer things at once.",
+                " No clear path was left for the caption of {}: it or its line lies over a control, a shape or another line — pass another side, shorten the text, or annotate fewer things at once.",
                 self.in_the_way.join(", ")
             ));
         }
@@ -3626,6 +3675,74 @@ mod tests {
         }
         let lefts: Vec<f64> = scene.items.iter().map(|item| item.caption.as_ref().unwrap().rect.right).collect();
         assert!(lefts.iter().all(|right| *right == lefts[0]), "{lefts:?}");
+    }
+
+    /// Whether two captions' lines meet anywhere.
+    fn lines_meet(a: &Item, b: &Item) -> bool {
+        line_parts(a).iter().any(|part| line_parts(b).iter().any(|other| part.overlap(other) > 0.0))
+    }
+
+    // Zeron's General page, its last toggle just above the taskbar: there was
+    // no room level with it, so its caption went above the one before it, and
+    // its line climbed across that one's.
+    #[test]
+    fn a_caption_at_the_bottom_of_the_screen_does_not_cross_the_one_above_it() {
+        let now = Instant::now();
+        let texts = [
+            "Determina come vengono assegnati i nomi alle nuove conversazioni, in questo caso in base all'agente.",
+            "Imposta un percorso personalizzato sul computer dove salvare i worktree di Git.",
+            "Aggiunge zeronsh bot come coautore nei commit effettuati dagli agenti.",
+        ];
+        for side in ["auto", "right"] {
+            for apart in [58.0, 64.0] {
+                for up in [4.0, 10.0, 16.0] {
+                    for listed in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+                        // A dropdown, then the two toggles, with the settings' own text left of them.
+                        let last = DISPLAY.bottom - up - 24.0;
+                        let toggle = |top: f64| Rect::sized(1500.0, top, 44.0, 24.0);
+                        let rows = [Rect::sized(1240.0, last - 146.0 - apart, 304.0, 36.0), toggle(last - apart), toggle(last)];
+                        let words = [Rect::new(500.0, 300.0, 1200.0, 1080.0), Rect::new(1200.0, last - apart - 20.0, 1470.0, 1080.0)];
+                        let content: Vec<Rect> = rows.iter().chain(&words).copied().collect();
+                        let mut scene = Scene { instant: true, ..Scene::default() };
+                        let specs = listed.map(|row| (spec("circle", json!({ "text": texts[row], "side": side })), rows[row])).to_vec();
+                        let summary = add_among(&mut scene, specs, &content, now);
+                        let what = format!("side {side}, {apart} px apart, {up} px up, listed {listed:?}");
+                        assert!(summary.in_the_way.is_empty() && summary.crowded.is_empty(), "{what}: {}", summary.text());
+                        for (index, item) in scene.items.iter().enumerate() {
+                            for other in &scene.items[index + 1..] {
+                                assert!(!lines_meet(item, other), "{what}: {:?} meets {:?}", item.leader(), other.leader());
+                            }
+                        }
+                        // The captions stand in the order of what they describe.
+                        let mut tops: Vec<(f64, f64)> =
+                            scene.items.iter().map(|item| (item.target.top, item.caption.as_ref().unwrap().rect.top)).collect();
+                        tops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        assert!(tops.windows(2).all(|pair| pair[0].1 < pair[1].1), "{what}: {tops:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // One call's captions keep off the lines an earlier call drew.
+    #[test]
+    fn a_later_calls_line_does_not_cross_one_already_up() {
+        let now = Instant::now();
+        let last = DISPLAY.bottom - 40.0;
+        let rows = [last - 58.0, last].map(|top| Rect::sized(1500.0, top, 44.0, 24.0));
+        let mut scene = Scene { instant: true, ..Scene::default() };
+        for (row, text) in rows.iter().zip([
+            "Imposta un percorso personalizzato sul computer dove salvare i worktree di Git.",
+            "Aggiunge zeronsh bot come coautore nei commit effettuati dagli agenti.",
+        ]) {
+            add_among(&mut scene, vec![(spec("circle", json!({ "text": text })), *row)], &rows, now);
+        }
+        let (first, second) = (&scene.items[0], &scene.items[1]);
+        assert!(!lines_meet(first, second), "{:?} meets {:?}", first.leader(), second.leader());
+        for (item, other) in [(first, second), (second, first)] {
+            let caption = item.caption.as_ref().unwrap().rect;
+            assert!(line_parts(other).iter().all(|part| part.overlap(&caption) == 0.0));
+        }
     }
 
     // The three captions started at x = 1546, 1498 and 1386: each as far out
