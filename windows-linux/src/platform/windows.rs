@@ -1013,6 +1013,12 @@ impl WindowsDesktop {
         windows
     }
 
+    /// Whether the process shows web pages the way Chrome, Edge and Electron
+    /// apps do.
+    pub(crate) fn shows_pages(pid: u32) -> bool {
+        Self::enum_windows_of(pid).into_iter().any(|window| Self::class_name(window) == "Chrome_WidgetWin_1")
+    }
+
     /// Top-level visible windows belonging to `pid`, in z-order.
     fn enum_windows_of(pid: u32) -> Vec<HWND> {
         struct Search {

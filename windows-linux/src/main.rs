@@ -1397,6 +1397,43 @@ fn check_app_policy(desktop: &mut dyn Desktop, app: &str) -> Result<(), DesktopE
     }
 }
 
+/// How an outline names a web page.
+#[cfg(windows)]
+const PAGE: &str = "] Document ";
+/// How long the first read of a browser waits for its page.
+#[cfg(windows)]
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Whether this is the first read of an app that shows web pages. Chrome and
+/// what is built on it describe a page only once somebody has asked for it,
+/// so that read came back with the toolbar and no page.
+#[cfg(windows)]
+fn first_page_read(pid: u32) -> bool {
+    static READ: std::sync::Mutex<std::collections::BTreeSet<u32>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    platform::windows::WindowsDesktop::shows_pages(pid) && READ.lock().unwrap_or_else(|poison| poison.into_inner()).insert(pid)
+}
+
+/// Read again until what was missing is there: two reads alike, and not like
+/// the `first`. That one, should nothing come within `wait`.
+#[cfg(windows)]
+fn once_filled(
+    first: String,
+    wait: std::time::Duration,
+    mut read: impl FnMut() -> Result<String, DesktopError>,
+) -> Result<String, DesktopError> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut before = first.clone();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        let now = read()?;
+        let settled = now == before && now != first;
+        if settled || std::time::Instant::now() >= deadline || user_stop::stopped() {
+            return Ok(now);
+        }
+        before = now;
+    }
+}
+
 fn read_app_state(
     desktop: &mut dyn Desktop,
     app: &str,
@@ -1408,7 +1445,14 @@ fn read_app_state(
         Some(_) => StateOptions { max_elements: QUERY_WALK_ELEMENTS, ..options },
         None => options,
     };
-    let outline = desktop.get_app_state(app, &walk)?;
+    let mut outline = desktop.get_app_state(app, &walk)?;
+    #[cfg(windows)]
+    if !outline.contains(PAGE)
+        && let Ok(pid) = desktop.resolve_pid(app)
+        && first_page_read(pid)
+    {
+        outline = once_filled(outline, PAGE_WAIT, || desktop.get_app_state(app, &walk))?;
+    }
     *LAST_READ.lock().unwrap_or_else(|poison| poison.into_inner()) =
         Some(LastRead { app: app.to_string(), options });
     let Some(query) = query else { return Ok(outline) };
@@ -2292,6 +2336,24 @@ mod tests {
         assert!(text.0.contains("seconds must be a number"), "{}", text.0);
         assert!(super::wait_seconds(&json!({ "ms": 0 })).is_err());
         assert_eq!(super::wait_seconds(&json!({ "ms": 20 })).unwrap(), "waited 20ms");
+    }
+
+    // The first read of a Chrome had its toolbar and no page, and the voice
+    // assistant took it that there was nothing to annotate.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_read_waits_for_the_page() {
+        let run = |reads: &[&str]| {
+            let mut count = 0;
+            let done = super::once_filled("toolbar".into(), std::time::Duration::from_millis(400), || {
+                count += 1;
+                Ok(reads[(count - 1).min(reads.len() - 1)].to_string())
+            });
+            (done.unwrap(), count)
+        };
+        assert_eq!(run(&["toolbar", "half a page", "a page", "a page"]), ("a page".into(), 4));
+        let (none, count) = run(&["toolbar"]);
+        assert!(none == "toolbar" && count > 1, "it gives up in time");
     }
 
     #[test]
