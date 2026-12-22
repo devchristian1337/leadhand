@@ -651,6 +651,12 @@ pub fn set_window(id: u64, change: &WindowChange) -> Result<String> {
     sys::set_window(id, &row, change)
 }
 
+/// Minimize every window, or put them back (the voice assistant's show_desktop).
+#[cfg(windows)]
+pub fn show_desktop(restore: bool) -> Result<String> {
+    sys::show_desktop(restore)
+}
+
 // ── Quitting ───────────────────────────────────────────────────────────────
 
 /// Processes quit_app refuses whatever is asked: the desktop shell and the

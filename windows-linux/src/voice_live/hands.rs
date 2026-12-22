@@ -69,6 +69,16 @@ const HANDS: &[Hand] = &[
         state: false,
     },
     Hand {
+        name: "set_window",
+        about: "Minimize, maximize, restore or close one window. To minimize them all, use show_desktop.",
+        params: &[
+            ("window_id", "integer!", "The number after w in list_windows"),
+            ("state", "string", "minimize, maximize, normal (restore) or close"),
+        ],
+        acts: true,
+        state: false,
+    },
+    Hand {
         name: "click",
         about: "Click a control.",
         params: &[ELEMENT, X, Y, ("click_count", "integer", "2 for a double click")],
@@ -258,6 +268,17 @@ const HANDS: &[Hand] = &[
     },
 ];
 
+/// Minimizing everything is one thing to a person, so it is one call here: it
+/// is the voice assistant's own, not among the server's tools. Without it the
+/// assistant told people that Windows does not allow it.
+const SHOW_DESKTOP: Hand = Hand {
+    name: "show_desktop",
+    about: "Show the desktop: minimize every open window at once. With restore true, put them back as they were.",
+    params: &[("restore", "boolean", "true to bring the minimized windows back")],
+    acts: true,
+    state: false,
+};
+
 fn hands(look_only: bool, browser: bool) -> impl Iterator<Item = &'static Hand> {
     HANDS.iter().filter(move |hand| !(look_only && hand.acts) && (browser || !hand.name.starts_with("browser_")))
 }
@@ -265,6 +286,9 @@ fn hands(look_only: bool, browser: bool) -> impl Iterator<Item = &'static Hand> 
 /// The tools as the model's function declarations.
 pub fn declarations(look_only: bool) -> Vec<Value> {
     let mut declared: Vec<Value> = hands(look_only, crate::tools::browser_control_enabled()).map(declaration).collect();
+    if !look_only {
+        declared.push(declaration(&SHOW_DESKTOP));
+    }
     declared.push(json!({
         "name": END_SESSION,
         "description": "Close yourself: end this voice session and take your indicator off the screen. Use it when the person asks to close, quit or turn off Leadhand (you), or says goodbye to you. It closes no other app.",
@@ -460,6 +484,13 @@ fn work(
             if lock(withdrawn).remove(&call.id) {
                 return None;
             }
+            if call.name == SHOW_DESKTOP.name && !look_only {
+                if crate::user_stop::stopped() {
+                    return Some(Err(crate::user_stop::STOPPED_TEXT.to_string()));
+                }
+                let restore = call.args["restore"].as_bool() == Some(true);
+                return Some(crate::desktop_extra::show_desktop(restore).map_err(|error| format!("error: {error}")));
+            }
             if !hands(look_only, true).any(|hand| hand.name == call.name) {
                 return Some(Err(format!("there is no tool '{}'", call.name)));
             }
@@ -579,6 +610,8 @@ mod tests {
         assert!(names.contains(&"get_app_state") && names.contains(&"annotate") && names.contains(&"browser_read"));
         assert!(!names.iter().any(|name| ["click", "type_text", "launch_app", "browser_click"].contains(name)));
         assert!(!hands(false, false).any(|hand| hand.name.starts_with("browser_")));
+        let told = |look_only: bool| declarations(look_only).iter().any(|tool| tool["name"] == "show_desktop");
+        assert!(told(false) && !told(true));
     }
 
     #[test]

@@ -7,9 +7,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    EnumWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
+    WS_MINIMIZEBOX,
 };
 use windows::core::BOOL;
 
@@ -159,6 +160,56 @@ fn with_borders(wanted: (i32, i32, i32, i32), outer: &RECT, visible: &RECT) -> (
     (wanted.0 - left, wanted.1 - top, wanted.2 + left + right, wanted.3 + top + bottom)
 }
 
+/// The app windows that are up and can be minimized, by title: what stands
+/// between the person and the desktop. Overlays have no minimize button.
+fn standing() -> Vec<String> {
+    let minimizable = |id: u64| unsafe { GetWindowLongW(hwnd(id), GWL_STYLE) } as u32 & WS_MINIMIZEBOX.0 != 0;
+    let rows = super::window_rows().unwrap_or_default();
+    rows.into_iter().filter(|row| !row.minimized && minimizable(row.id)).map(|row| row.title).collect()
+}
+
+/// Minimize every window, or with `restore` put back the ones that minimized:
+/// what the desktop's own menu does, so it asks the shell. Unlike Win+D it
+/// does not turn round when the desktop is already showing.
+pub fn show_desktop(restore: bool) -> Result<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::UI::Shell::{IShellDispatch, Shell};
+    crate::policy::check_foreground(if restore { "put the windows back" } else { "show the desktop" })?;
+    let before = standing().len();
+    if before == 0 && !restore {
+        return Ok("the desktop was already showing: no window is open over it".into());
+    }
+    // Usually done by UI Automation on this thread; harmless to ask again.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    unsafe {
+        CoCreateInstance::<_, IShellDispatch>(&Shell, None, CLSCTX_INPROC_SERVER)
+            .and_then(|shell| if restore { shell.UndoMinimizeALL() } else { shell.MinimizeAll() })
+    }
+    .map_err(|error| DesktopError::new(format!("Windows did not change the windows: {error}")))?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let up = standing();
+        let late = Instant::now() >= deadline;
+        if restore {
+            if up.len() > before {
+                return Ok(format!("put the windows back: {} open", up.len()));
+            } else if late {
+                return Err(DesktopError::new(
+                    "no window came back: there were none to put back from showing the desktop. Bring up the one that is wanted with activate_app",
+                ));
+            }
+        } else if up.is_empty() {
+            return Ok("minimized every window: the desktop is showing".into());
+        } else if late {
+            return Err(DesktopError::new(format!(
+                "still open: {}. The other windows are minimized; try these with set_window state minimize",
+                up.iter().map(|title| format!("\"{title}\"")).collect::<Vec<_>>().join(", ")
+            )));
+        }
+    }
+}
+
 /// set_window on Windows. Moves and restores use SWP_NOACTIVATE and
 /// SW_SHOWNOACTIVATE; maximizing has no such flag, so the window the user had
 /// in front is given the foreground back afterwards.
@@ -246,6 +297,21 @@ pub fn set_window(id: u64, row: &WindowRow, change: &WindowChange) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::{RECT, with_borders};
+
+    /// Minimizes this PC's real windows and puts them back:
+    /// cargo test -- --ignored the_desktop_is_shown
+    #[test]
+    #[ignore]
+    fn the_desktop_is_shown_and_the_windows_come_back() {
+        use super::{show_desktop, standing};
+        let before = standing();
+        assert!(!before.is_empty(), "needs an open window");
+        println!("{}", show_desktop(false).unwrap());
+        assert!(standing().is_empty());
+        assert!(show_desktop(false).unwrap().contains("already"), "asked twice, it stays");
+        println!("{}", show_desktop(true).unwrap());
+        assert_eq!(standing().len(), before.len());
+    }
 
     #[test]
     fn a_window_is_moved_by_the_frame_it_shows() {

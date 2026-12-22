@@ -2695,6 +2695,16 @@ fn layout_vk(character: char) -> Option<(u16, Vec<u16>)> {
     Some((vk, extra))
 }
 
+/// Whether Windows itself answers the shortcut, whatever window has the keys:
+/// Win+D, Win+E, Win+Tab, Win+1… Not Win+arrow and the like, which act on the
+/// window in front.
+fn for_the_system(plan: &KeyPlan) -> bool {
+    const TAB: u16 = 0x09;
+    let Stroke::Vk { vk, .. } = plan.stroke else { return false };
+    plan.modifiers.contains(&VK_LWIN)
+        && (vk == TAB || u8::try_from(vk).is_ok_and(|key| b"ADEIMNQRSWX0123456789".contains(&key)))
+}
+
 fn key_plan(
     key: &str,
     modifiers: &[String],
@@ -4306,6 +4316,17 @@ impl Desktop for WindowsDesktop {
             }
             (Ok(()), events)
         };
+        let combo = if modifiers.is_empty() { key.to_string() } else { format!("{}+{key}", modifiers.join("+")) };
+        if for_the_system(&plan) && !identity::remote_control() {
+            // It goes to no window, so none is brought forward for it. Sent
+            // through the window the agent last typed in, Win+D was refused
+            // once that had closed, and otherwise changed the order of the
+            // windows, so that a second one did not bring them back.
+            crate::policy::check_foreground(&format!("press {combo}, which changes what is in front"))?;
+            super::user_keys::wait_for_pause();
+            press_all(between).0?;
+            return Ok(format!("pressed {combo}, a shortcut Windows itself answers"));
+        }
         let receiving = if identity::remote_control() {
             press_all(between).0?;
             unsafe { GetForegroundWindow() }
@@ -4332,7 +4353,6 @@ impl Desktop for WindowsDesktop {
             sent?;
             receiving
         };
-        let combo = if modifiers.is_empty() { key.to_string() } else { format!("{}+{key}", modifiers.join("+")) };
         Ok(format!("pressed {combo} in {}", describe_window(receiving)))
     }
 
@@ -4631,6 +4651,17 @@ mod tests {
         assert_eq!(text_runs(&text, 12).concat(), text);
         let keys: usize = text_runs(&text, 12).iter().map(|run| text_inputs(run).len()).sum();
         assert_eq!(keys, text_inputs(&text).len());
+    }
+
+    // Win+D after the app last typed in was closed: "the window the keys were
+    // going to has closed, so nothing was sent".
+    #[test]
+    fn a_shortcut_windows_answers_itself_needs_no_window() {
+        use super::for_the_system;
+        let is = |key: &str, modifiers: &[&str]| for_the_system(&plan(key, modifiers));
+        assert!(is("d", &["win"]) && is("M", &["win"]) && is("tab", &["cmd"]) && is("m", &["win", "shift"]));
+        assert!(!is("d", &[]) && !is("d", &["ctrl"]), "the window's own");
+        assert!(!is("left", &["win"]) && !is("up", &["win"]) && !is("f4", &["alt"]), "for the window in front");
     }
 
     /// A US layout stand-in so the tests do not depend on the machine's layout.
