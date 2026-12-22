@@ -26,7 +26,9 @@ pub struct Installed {
     pub name: String,
     /// What starts it: a Start menu AppID or a shortcut's path on Windows, the `.desktop` file id on Linux.
     pub id: String,
-    /// The command line on Linux (from `Exec`, field codes removed).
+    /// The command line on Linux (from `Exec`, field codes removed). On Windows
+    /// the program and the arguments its shortcut gives it, as one string, for
+    /// an app that is started with arguments that way (see `shell_execute`).
     pub command: Vec<String>,
 }
 
@@ -338,35 +340,34 @@ pub fn open_in(app: &Installed, items: &[String]) -> Result<()> {
 
 // ── Windows ─────────────────────────────────────────────────────────────────
 
-/// Prints what `parse_installed` reads. The shortcuts are the programs pinned
-/// to the taskbar and on the desktop; `Targets` is what the Start menu's own
-/// shortcuts start.
+/// Prints what `parse_installed` reads. The apps are what `Get-StartApps`
+/// lists, read from the same folder of the shell, with what each one's Start
+/// menu shortcut starts; the shortcuts are the programs pinned to the taskbar
+/// and on the desktop.
 #[cfg(windows)]
 const LIST_APPS: &str = "
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$apps = @(Get-StartApps | Select-Object Name, AppID)
-$shortcuts = @(); $targets = @()
+$folder = (New-Object -ComObject Shell.Application).Namespace('shell:AppsFolder')
+$apps = @(foreach ($item in $folder.Items()) {
+    [pscustomobject]@{ Name = $item.Name; AppID = $item.Path
+        Target = $item.ExtendedProperty('System.Link.TargetParsingPath'); Arguments = $item.ExtendedProperty('System.Link.Arguments') }
+})
+$shortcuts = @()
 try {
     $shell = New-Object -ComObject WScript.Shell
     $known = { param($name) [Environment]::GetFolderPath($name) }
     $pinned = (& $known 'ApplicationData') + '\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'
     foreach ($folder in $pinned, (& $known 'DesktopDirectory'), (& $known 'CommonDesktopDirectory')) {
         if (-not $folder) { continue }
-        foreach ($link in Get-ChildItem -LiteralPath $folder -Filter *.lnk -File -ErrorAction SilentlyContinue) {
-            $target = $shell.CreateShortcut($link.FullName).TargetPath
-            if ($target -like '*.exe' -and (Test-Path -LiteralPath $target)) {
-                $shortcuts += [pscustomobject]@{ Name = $link.BaseName; AppID = $link.FullName; Target = $target }
+        foreach ($file in Get-ChildItem -LiteralPath $folder -Filter *.lnk -File -ErrorAction SilentlyContinue) {
+            $link = $shell.CreateShortcut($file.FullName)
+            if ($link.TargetPath -like '*.exe' -and (Test-Path -LiteralPath $link.TargetPath)) {
+                $shortcuts += [pscustomobject]@{ Name = $file.BaseName; AppID = $file.FullName; Target = $link.TargetPath; Arguments = $link.Arguments }
             }
         }
     }
-    foreach ($folder in (& $known 'StartMenu'), (& $known 'CommonStartMenu')) {
-        if (-not $folder) { continue }
-        foreach ($link in Get-ChildItem -LiteralPath $folder -Filter *.lnk -File -Recurse -ErrorAction SilentlyContinue) {
-            $targets += [string]$shell.CreateShortcut($link.FullName).TargetPath
-        }
-    }
 } catch { }
-[pscustomobject]@{ Apps = $apps; Shortcuts = $shortcuts; Targets = $targets } | ConvertTo-Json -Compress -Depth 3
+[pscustomobject]@{ Apps = $apps; Shortcuts = $shortcuts } | ConvertTo-Json -Compress -Depth 3
 ";
 
 /// Every app the Start menu lists, desktop programs and packaged apps alike,
@@ -405,11 +406,14 @@ fn parse_installed(json: &str) -> Vec<Installed> {
         let name = text(item, "Name");
         let name = name.strip_suffix(".lnk").unwrap_or(&name).trim_end().to_string();
         let id = text(item, "AppID");
-        (!name.is_empty() && !id.is_empty()).then_some(Installed { name, id, command: Vec::new() })
+        let (target, own) = (text(item, "Target"), text(item, "Arguments"));
+        let direct = target.to_lowercase().ends_with(".exe") && (!own.is_empty() || id.to_lowercase().ends_with(".lnk"));
+        let command = if direct { vec![target, own] } else { Vec::new() };
+        (!name.is_empty() && !id.is_empty()).then_some(Installed { name, id, command })
     };
     let list = |key: &str| value.get(key).and_then(|items| items.as_array()).cloned().unwrap_or_default();
     let mut apps: Vec<Installed> = list("Apps").iter().filter_map(entry).collect();
-    let mut targets: HashSet<String> = list("Targets").iter().filter_map(|target| target.as_str()).map(str::to_lowercase).collect();
+    let mut targets: HashSet<String> = list("Apps").iter().map(|item| text(item, "Target").to_lowercase()).collect();
     for item in list("Shortcuts") {
         let Some(app) = entry(&item) else { continue };
         let named = apps.iter().any(|other| other.name.to_lowercase() == app.name.to_lowercase());
@@ -451,16 +455,24 @@ fn start(app: &Installed, extra: &[String]) -> Result<()> {
 
 /// Start the Start menu entry with arguments: ShellExecuteEx on its
 /// `shell:AppsFolder` item passes them on, to a desktop program's command line
-/// or a packaged app's activation alike. (explorer.exe would drop them.) A
-/// shortcut is opened itself.
+/// or a packaged app's activation alike. (explorer.exe would drop them.)
+///
+/// But the item drops them too when the app's shortcut has arguments of its
+/// own, as Chrome's does: asked to open an address, a running Chrome got none
+/// and opened an empty window, one more each time. Such an app, and one known
+/// by a shortcut alone, is started by its program with both.
 #[cfg(windows)]
 fn shell_execute(app: &Installed, extra: &[String]) -> Result<()> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
     let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let file = wide(&if is_shortcut(app) { app.id.clone() } else { format!("shell:AppsFolder\\{}", app.id) });
-    let parameters = wide(&crate::desktop_extra::windows_command_line(extra));
+    let extra = crate::desktop_extra::windows_command_line(extra);
+    let (file, parameters) = match app.command.as_slice() {
+        [program, own] => (program.clone(), format!("{own} {extra}").trim_start().to_string()),
+        _ => (format!("shell:AppsFolder\\{}", app.id), extra),
+    };
+    let (file, parameters) = (wide(&file), wide(&parameters));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
@@ -762,7 +774,7 @@ mod tests {
 
     #[test]
     fn the_start_menus_apps_are_read_from_json() {
-        let many = r#"{"Apps":[{"Name":"Calculator","AppID":"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},{"Name":"","AppID":"x"},{"Name":"Café","AppID":"{6D809377}\\cafe.exe"}],"Shortcuts":[],"Targets":[]}"#;
+        let many = r#"{"Apps":[{"Name":"Calculator","AppID":"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},{"Name":"","AppID":"x"},{"Name":"Café","AppID":"{6D809377}\\cafe.exe"}],"Shortcuts":[]}"#;
         let apps = parse_installed(many);
         assert_eq!(apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>(), ["Calculator", "Café"]);
         assert_eq!(apps[1].id, "{6D809377}\\cafe.exe");
@@ -777,13 +789,13 @@ mod tests {
     #[test]
     fn an_app_only_on_the_taskbar_or_desktop_is_installed_too() {
         let json = r#"{
-            "Apps": [{"Name":"Discord.lnk","AppID":"com.squirrel.Discord.Discord"},{"Name":"Google Chrome.lnk","AppID":"Chrome"},
+            "Apps": [{"Name":"Discord.lnk","AppID":"com.squirrel.Discord.Discord","Target":"C:\\Discord\\Update.exe","Arguments":null},
+                     {"Name":"Google Chrome.lnk","AppID":"Chrome","Target":"C:\\Chrome\\Chrome.exe","Arguments":"--from=start"},
                      {"Name":"Visual Studio Installer.lnk","AppID":"Microsoft.VisualStudio.Installer"}],
             "Shortcuts": [{"Name":"Discord","AppID":"C:\\Pins\\Discord.lnk","Target":"C:\\Discord\\Discord.exe"},
                           {"Name":"Visual Studio Code","AppID":"C:\\Pins\\Visual Studio Code.lnk","Target":"C:\\VS Code\\Code.exe"},
                           {"Name":"Code - Shortcut","AppID":"C:\\Desktop\\Code - Shortcut.lnk","Target":"C:\\VS Code\\code.exe"},
-                          {"Name":"Chrome (work)","AppID":"C:\\Desktop\\Chrome (work).lnk","Target":"C:\\Chrome\\chrome.exe"}],
-            "Targets": ["C:\\Discord\\Update.exe", "C:\\Chrome\\Chrome.exe", ""]
+                          {"Name":"Chrome (work)","AppID":"C:\\Desktop\\Chrome (work).lnk","Target":"C:\\Chrome\\chrome.exe","Arguments":"--profile=2"}]
         }"#;
         let apps = parse_installed(json);
         assert_eq!(choose("Visual Studio Code", &apps).unwrap().id, "C:\\Pins\\Visual Studio Code.lnk");
@@ -792,6 +804,11 @@ mod tests {
         assert_eq!(choose("discord", &apps).unwrap().id, "com.squirrel.Discord.Discord");
         assert_eq!(choose("chrome", &apps).unwrap().id, "Chrome");
         assert_eq!(apps.len(), 4, "{apps:?}");
+        // How each is started with a file or an address: the program itself
+        // where the shell would drop it, with the shortcut's own arguments.
+        assert_eq!(choose("chrome", &apps).unwrap().command, ["C:\\Chrome\\Chrome.exe", "--from=start"]);
+        assert_eq!(choose("code", &apps).unwrap().command, ["C:\\VS Code\\Code.exe", ""]);
+        assert!(choose("discord", &apps).unwrap().command.is_empty());
     }
 
     #[test]
