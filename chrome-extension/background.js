@@ -551,8 +551,9 @@ async function openTab(clientId, url) {
 function keepBadged(tabId) {
   chrome.tabs.onUpdated.addListener(function badge(id, info) {
     if (id !== tabId) return;
+    // Checked first: giving the site its icon back is an icon change too.
+    if (!tabOwner.has(tabId)) return chrome.tabs.onUpdated.removeListener(badge);
     if (info.status === "complete" || info.favIconUrl) markTab(tabId);
-    if (!tabOwner.has(tabId)) chrome.tabs.onUpdated.removeListener(badge);
   });
 }
 
@@ -773,7 +774,6 @@ async function releaseTab(clientId, tabId) {
   const handedOff = !state.adopted.has(tabId);
   await hideCursor(tabId);
   await detachTab(tabId);
-  await unmarkTab(tabId);
   if (handedOff) {
     try {
       await chrome.tabs.ungroup([tabId]);
@@ -782,6 +782,9 @@ async function releaseTab(clientId, tabId) {
     }
   }
   forgetTab(clientId, tabId);
+  // Once it is nobody's: while it was still owned, the badge came straight
+  // back, and the user's tab wore the agent's pointer for good.
+  await unmarkTab(tabId);
   if (state.tabs.size === 0 && state.groupId === null) clients.delete(clientId);
   await persistOwnedState();
   return { released: tabId, clientId, handedOff };
@@ -869,8 +872,8 @@ async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_al
     if (state?.adopted.has(id)) {
       await hideCursor(id);
       await detachTab(id);
-      await unmarkTab(id);
       forgetTab(clientId, id);
+      await unmarkTab(id);
       released += 1;
       continue;
     }
@@ -4479,7 +4482,8 @@ async function markTab(tabId) {
     // Decorative, and it runs after every action: a page too busy to take the
     // badge script must not hold the task's queue behind it (#56).
     const [cursor, site] = await withDeadline(Promise.all([inlineCursor(), siteFavicon(tabId)]), "favicon", 4000);
-    if (!cursor) return;
+    // Let go of while its icon was being read: it keeps its own.
+    if (!cursor || !tabOwner.has(tabId)) return;
     await withDeadline(chrome.scripting.executeScript({
       target: { tabId },
       func: applyFavicon,

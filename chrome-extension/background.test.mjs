@@ -24,6 +24,7 @@ const tabs = new Map();
 const groups = new Map();
 const removed = [];
 const executed = [];
+const updatedListeners = new Set();
 const storage = {};
 /** Every native port the extension opened, newest last. */
 const ports = [];
@@ -219,7 +220,7 @@ const chrome = {
       return id;
     },
     ungroup: async (ids) => ids.forEach((id) => { tabs.get(id).groupId = -1; }),
-    onUpdated: { addListener() {}, removeListener() {} },
+    onUpdated: { addListener: (listener) => updatedListeners.add(listener), removeListener: (listener) => updatedListeners.delete(listener) },
     onRemoved: { addListener: (fn) => { tabRemovedListener = fn; } },
     onCreated: { addListener: (fn) => { tabCreatedListener = fn; } },
   },
@@ -283,8 +284,13 @@ const chrome = {
     onRemoved: { addListener: (fn) => { windowRemovedListener = fn; } },
   },
   scripting: {
-    executeScript: async ({ target, func, args }) =>
-      executed.push({ tabId: target.tabId, fn: func.name, args }),
+    executeScript: async ({ target, func, args }) => {
+      executed.push({ tabId: target.tabId, fn: func.name, args });
+      // A page given another icon is news about its tab, the site's own included.
+      if (func.name === "restoreFavicon") {
+        for (const listener of [...updatedListeners]) listener(target.tabId, { favIconUrl: "https://example.org/icon.png" });
+      }
+    },
   },
 };
 
@@ -477,6 +483,17 @@ test("release_tab hands a tab the agent opened to the user, out of the group and
   const again = await call("use_tab", { tabId: own.tabId, clientId: "handoff-proc2" });
   assert.equal(again.adopted, true);
   await call("release_tab", { tabId: own.tabId, clientId: "handoff-proc2" });
+  await chrome.tabs.remove(own.tabId);
+});
+
+// A tab handed over kept the agent's pointer as its icon: putting the site's
+// back was taken for the page replacing the badge, and it was badged again.
+test("a released tab keeps its own icon", async () => {
+  const own = await call("open_tab", { url: "https://example.org", clientId: "icon-proc", sessionId: "i1" });
+  await call("release_tab", { tabId: own.tabId, clientId: "icon-proc", sessionId: "i1" });
+  await new Promise((resume) => setTimeout(resume, 20));
+  const last = executed.filter((run) => run.tabId === own.tabId).at(-1);
+  assert.equal(last.fn, "restoreFavicon");
   await chrome.tabs.remove(own.tabId);
 });
 
