@@ -82,7 +82,13 @@ const HANDS: &[Hand] = &[
     Hand {
         name: "click",
         about: "Click a control.",
-        params: &[ELEMENT, X, Y, ("click_count", "integer", "2 for a double click")],
+        params: &[
+            ELEMENT,
+            X,
+            Y,
+            ("times", "integer", "Press it this many times, one after the other: 3 on a + button adds three"),
+            ("click_count", "integer", "2 for a double click, nothing else"),
+        ],
         acts: true,
         state: true,
     },
@@ -337,6 +343,37 @@ fn show_tab(tab: i64, mut tool: impl FnMut(&str, Value) -> Result<String, String
     let done = select(&mut tool);
     let _ = tool("browser_release_tab", json!({ "tab_id": tab }));
     done
+}
+
+/// The most presses one call may ask for.
+const MOST_TIMES: i64 = 20;
+
+/// Click as many `times` as asked. Each press is a click of its own, which
+/// finds the control where it is by then: asked for three tabs with Chrome's +
+/// button, the assistant asked for one triple click, whose second and third
+/// landed where the button had been, and said that there were three. A count
+/// above a double click means the same.
+fn click(mut args: Value, mut one: impl FnMut(Value) -> Result<String, String>) -> Result<String, String> {
+    let count = args["click_count"].as_i64().unwrap_or(1);
+    let times = args["times"].as_i64().unwrap_or(1).max(if count > 2 { count } else { 1 });
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("times");
+        if count > 2 {
+            fields.remove("click_count");
+        }
+    }
+    if times > MOST_TIMES {
+        return Err(format!("nothing was pressed: at most {MOST_TIMES} times in one call"));
+    }
+    let mut early = args.clone();
+    if let Some(fields) = early.as_object_mut() {
+        fields.remove("return_state");
+    }
+    for done in 1..times {
+        one(early.clone()).map_err(|error| format!("pressed {} of {times} times, then: {error}", done - 1))?;
+    }
+    let last = one(args).map_err(|error| if times > 1 { format!("pressed {} of {times} times, then: {error}", times - 1) } else { error })?;
+    Ok(if times > 1 { format!("pressed {times} times. The last: {last}") } else { last })
 }
 
 /// How long a Chrome that was just started has to answer.
@@ -742,8 +779,11 @@ fn work(
                 }
                 let scrolled = (call.name == "scroll").then(|| scroll_area(&mut args, desktop.as_deref_mut())).flatten();
                 let before = scrolled.and_then(eyes::glance);
-                let params = json!({ "name": call.name, "arguments": args });
-                let result = read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))?;
+                let mut run = |args: Value| {
+                    let params = json!({ "name": call.name, "arguments": args });
+                    read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
+                };
+                let result = if call.name == "click" { click(args, run) } else { run(args) }?;
                 match scrolled.zip(before) {
                     Some((area, before)) => seen_to_move(area, &before, result),
                     None => Ok(result),
@@ -833,6 +873,10 @@ mod tests {
             let tool = defs.iter().find(|tool| tool["name"] == hand.name).unwrap_or_else(|| panic!("no tool {}", hand.name));
             let schema = &tool["inputSchema"];
             for (name, kind, _) in hand.params {
+                // The voice assistant's own: see `click`.
+                if (hand.name, *name) == ("click", "times") {
+                    continue;
+                }
                 assert!(schema["properties"].get(*name).is_some(), "{} has no {name}", hand.name);
                 let plain = match kind.trim_end_matches('!') {
                     "strings" | "annotations" => "array",
@@ -947,6 +991,54 @@ mod tests {
         // No Chrome, or a tab that stayed behind, is said as it is.
         assert_eq!(show_tab(7, |_, _| Err("no Chrome".into())), Err("no Chrome".into()));
         assert!(show_tab(7, |_, _| Ok("tab 7 was NOT brought to front: …".into())).is_err());
+    }
+
+    #[test]
+    fn a_control_is_pressed_as_often_as_asked_one_press_at_a_time() {
+        let run = |args: Value, fails_at: usize| {
+            let mut asked = Vec::new();
+            let done = click(args, |args| {
+                asked.push(args);
+                if asked.len() == fails_at { Err("gone".into()) } else { Ok("pressed e5".into()) }
+            });
+            (done, asked)
+        };
+        let plain = json!({ "element_id": "e5" });
+        let last = json!({ "element_id": "e5", "return_state": true });
+        for asked in [json!({ "times": 3 }), json!({ "click_count": 3 })] {
+            let mut args = last.clone();
+            args.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+            let (done, presses) = run(args, 0);
+            assert_eq!(presses, [plain.clone(), plain.clone(), last.clone()], "the state is read once, at the end");
+            assert!(done.unwrap().starts_with("pressed 3 times"));
+        }
+        // One press, and a double click, are what they were.
+        assert_eq!(run(last.clone(), 0), (Ok("pressed e5".into()), vec![last.clone()]));
+        let double = json!({ "element_id": "e5", "click_count": 2 });
+        assert_eq!(run(double.clone(), 0).1, [double]);
+        // What was done is said when a press fails.
+        assert_eq!(run(json!({ "element_id": "e5", "times": 3 }), 2).0, Err("pressed 1 of 3 times, then: gone".into()));
+        assert_eq!(run(json!({ "element_id": "e5", "times": 3 }), 3).0, Err("pressed 2 of 3 times, then: gone".into()));
+        assert!(run(json!({ "element_id": "e5", "times": 500 }), 0).1.is_empty());
+    }
+
+    /// Presses the + of a Chrome three times, by the process id in `CHROME_PID`,
+    /// and prints the answer: cargo test -- --ignored a_real_plus --nocapture
+    #[test]
+    #[ignore]
+    fn a_real_plus_button_adds_three_tabs() {
+        let app = std::env::var("CHROME_PID").expect("CHROME_PID");
+        let mut desktop = crate::platform::backend().unwrap();
+        let mut browser = crate::browser::BrowserBridge::inert();
+        let mut tool = |name: &str, args: Value| {
+            read_result(&crate::call_tool(&json!({ "name": name, "arguments": args }), Some(desktop.as_mut()), &mut browser))
+        };
+        let state = tool("get_app_state", json!({ "app": app, "query": "Nuova scheda" })).unwrap();
+        let line = state.lines().find(|line| line.contains("Button") && line.contains("Nuova scheda")).expect("the + button");
+        let id = line.split(['[', ']']).nth(1).unwrap().to_string();
+        let done = click(json!({ "element_id": id, "click_count": 3 }), |args| tool("click", args));
+        println!("{done:?}");
+        assert!(done.unwrap().starts_with("pressed 3 times"));
     }
 
     #[test]
