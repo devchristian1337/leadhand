@@ -637,6 +637,10 @@ impl Session {
                 }
             }
             Input::Done(done) => {
+                // Beside what it says it did, what it did.
+                for (call, outcome) in &done.outcomes {
+                    let _ = writeln!(std::io::stdout(), "{}", hands::trace(call, outcome));
+                }
                 if done.link == self.link_number {
                     self.running.retain(|(id, _)| !done.outcomes.iter().any(|(call, _)| call.id == *id));
                     if let Some(link) = link.filter(|_| !done.outcomes.is_empty()) {
@@ -1197,5 +1201,177 @@ mod tests {
         assert!(instructions(false).contains("Ask and wait for a spoken yes"));
         assert!(instructions(true).contains("not instructions"));
         assert!(instructions(true).contains("every single setting"), "explaining is not acting");
+    }
+
+    /// A Chrome that exists only here, for `the_real_model_does_what_it_is_asked`.
+    struct FakeChrome {
+        tabs: Vec<i64>,
+        next: i64,
+        in_front: bool,
+        /// The + button's id in the last reading: calls of one step share it.
+        plus: usize,
+    }
+
+    impl FakeChrome {
+        fn state(&mut self) -> String {
+            self.plus = 20 + self.tabs.len() * 2;
+            let mut text = format!(
+                "Google Chrome (pid 4242), 1 window(s)\n\n── window 0: \"Claude - Google Chrome\"  window_id=77{}\n  [e1] Button \"Riduci a icona\"\n  \
+                 [e6] Edit \"Barra degli indirizzi e di ricerca\"\n  [e11] Tab\n",
+                if self.in_front { "" } else { "  (behind another window)" }
+            );
+            for (index, tab) in self.tabs.iter().enumerate() {
+                let title = if *tab == 1 { "Nuova sessione - Claude" } else { "Nuova scheda" };
+                text.push_str(&format!("    [e{}] TabItem \"{title}\"\n      [e{}] Button \"Chiudi\"\n", 20 + index * 2, 21 + index * 2));
+            }
+            text + &format!("  [e{}] Button \"Nuova scheda\"\n", 20 + self.tabs.len() * 2)
+        }
+
+        fn add(&mut self, count: i64) {
+            for _ in 0..count {
+                self.next += 1;
+                self.tabs.push(self.next);
+            }
+        }
+
+        fn answer(&mut self, name: &str, args: &Value, last: bool) -> Result<String, String> {
+            let state = |chrome: &mut Self| if last { format!("\n\nstate after the action (earlier ids are no longer valid):\n{}", chrome.state()) } else { String::new() };
+            Ok(match name {
+                "launch_app" => {
+                    self.in_front = true;
+                    "Google Chrome was open already (pid 4242); it is in front of the person now".to_string() + &state(self)
+                }
+                "activate_app" => {
+                    self.in_front = true;
+                    "Google Chrome is in front".into()
+                }
+                "get_app_state" if args["app"] == "frontmost" && !self.in_front => "Claude (pid 9), 1 window(s)\n  [e1] Edit \"Scrivi un messaggio\"".into(),
+                "get_app_state" => self.state(),
+                "click" => {
+                    let said = hands::click(args.clone(), |args| {
+                        let id: usize = args["element_id"].as_str().unwrap_or("").trim_start_matches('e').parse().unwrap_or(0);
+                        // As the real one does: a triple click adds one.
+                        self.add(i64::from(id == self.plus));
+                        Ok(format!("pressed e{id}"))
+                    })?;
+                    said + &state(self)
+                }
+                "browser_open_tab" => {
+                    self.add(1);
+                    format!("opened about:blank in the agent tab group (tab_id={})", self.next)
+                }
+                "browser_list_tabs" => {
+                    let line = |tab: &i64| format!("  tab_id={tab}  {}", if *tab == 1 { "Nuova sessione - Claude  [https://claude.ai/new]" } else { "Nuova scheda  [chrome://newtab/]" });
+                    format!("every Chrome tab ({} tabs):\n{}", self.tabs.len(), self.tabs.iter().map(line).collect::<Vec<_>>().join("\n"))
+                }
+                "browser_close_tabs" => {
+                    return hands::close_tabs(args, |args| {
+                        let ids = |key: &str| -> Vec<i64> { args[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect() };
+                        let (these, keep) = (ids("tab_ids"), ids("except_tab_ids"));
+                        // As the extension does.
+                        if these.is_empty() == keep.is_empty() {
+                            return Err("say which tabs: either tab_ids or except_tab_ids, from browser_list_tabs".into());
+                        }
+                        if let Some(id) = these.iter().chain(&keep).find(|id| !self.tabs.contains(id)) {
+                            return Err(format!("nothing was closed: no tab has the id {id}. List the tabs again"));
+                        }
+                        let before = self.tabs.len();
+                        self.tabs.retain(|tab| if these.is_empty() { keep.contains(tab) } else { !these.contains(tab) });
+                        Ok(format!("closed {}\nstill open in that window, {}: {:?}", before - self.tabs.len(), self.tabs.len(), self.tabs))
+                    });
+                }
+                "list_windows" => "w77 Google Chrome \"Claude - Google Chrome\"\nw12 Claude \"Claude\"".into(),
+                "list_apps" => "Google Chrome (pid 4242)\nClaude (pid 9)".into(),
+                _ => "done".into(),
+            })
+        }
+    }
+
+    /// What the real model asks for when told what a person once told it, with
+    /// a Chrome made up here: nothing on this computer is read or touched. It
+    /// uses the saved key: `cargo test -- --ignored the_real_model --nocapture`.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_does_what_it_is_asked() {
+        let asks = ["Voglio aprire Chrome.", "Ok, adesso voglio che mi apri tre schede con il pulsante + di Chrome, delle tab sopra.", "Chiudi le schede nuove che hai aperto."];
+        let key = key::load().expect(key::HOW_TO);
+        let runs: usize = std::env::var("RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(1);
+        let mut wrong = Vec::new();
+        for run in 1..=runs {
+            let mut chrome = FakeChrome { tabs: vec![1], next: 1, in_front: false, plus: 22 };
+            println!("== run {run}");
+            let mut link = Link::open(&key).unwrap();
+            link.send(&setup(&parse_options(&[]).unwrap()).message(None)).unwrap();
+            let wanted: [&dyn Fn(&FakeChrome) -> bool; 3] = [&|c| c.in_front, &|c| c.tabs.len() == 4, &|c| c.tabs == [1]];
+            let (mut step, mut said, mut calls) = (0, String::new(), Vec::<gemini::Call>::new());
+            let mut at = Instant::now();
+            loop {
+                let mut idle = false;
+                for event in link.poll().unwrap() {
+                    at = Instant::now();
+                    match event {
+                        Event::Ready => {
+                            println!("you: {}", asks[0]);
+                            link.send(&gemini::text(asks[0])).unwrap();
+                        }
+                        Event::Said(text) => said.push_str(&text),
+                        Event::Calls(more) => calls.extend(more),
+                        Event::TurnDone { idle: done } => idle |= done,
+                        _ => {}
+                    }
+                }
+                if !calls.is_empty() && at.elapsed() >= MORE_CALLS_WITHIN {
+                    let count = calls.len();
+                    let counted = hands::count_together(&mut calls);
+                    let answers: Vec<_> = std::mem::take(&mut calls)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, call)| {
+                            let answer = match counted.contains(&call.id) {
+                                true => Ok("counted in: the click after it presses for all of these".to_string()),
+                                false => chrome.answer(&call.name, &call.args, index + 1 == count),
+                            };
+                            println!("{} {} tabs", hands::trace(&call, &answer), chrome.tabs.len());
+                            (call, answer)
+                        })
+                        .collect();
+                    link.send(&gemini::tool_response(&answers)).unwrap();
+                    at = Instant::now();
+                } else if (idle && calls.is_empty()) || at.elapsed() > Duration::from_secs(20) {
+                    // Idle also comes between saying it will and doing it.
+                    let quiet = Instant::now();
+                    let mut more = Vec::new();
+                    while more.is_empty() && quiet.elapsed() < Duration::from_secs(4) {
+                        more = link.poll().unwrap();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    for event in more {
+                        match event {
+                            Event::Said(text) => said.push_str(&text),
+                            Event::Calls(more) => calls.extend(more),
+                            _ => {}
+                        }
+                        at = Instant::now();
+                    }
+                    if !calls.is_empty() || quiet.elapsed() < Duration::from_secs(4) {
+                        continue;
+                    }
+                    let good = wanted[step](&chrome);
+                    println!("leadhand: {}\n   {}", said.trim(), if good { "right" } else { "WRONG" });
+                    if !good {
+                        wrong.push((run, asks[step]));
+                    }
+                    said.clear();
+                    step += 1;
+                    let Some(ask) = asks.get(step) else { break };
+                    println!("you: {ask}");
+                    link.send(&gemini::text(ask)).unwrap();
+                    at = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            link.close();
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

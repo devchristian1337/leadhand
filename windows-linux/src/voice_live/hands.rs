@@ -86,7 +86,7 @@ const HANDS: &[Hand] = &[
             ELEMENT,
             X,
             Y,
-            ("times", "integer", "Press it this many times, one after the other: 3 on a + button adds three"),
+            ("times", "integer", "Press it this many times: 3 on a + button adds three. Use this for more than one press, in a single call, not several calls"),
             ("click_count", "integer", "2 for a double click, nothing else"),
         ],
         acts: true,
@@ -305,7 +305,7 @@ const CLOSE_TABS: Hand = Hand {
     name: "browser_close_tabs",
     about: "Close Chrome tabs, yours or the person's, in one call: either the ones in tab_ids, or, for \"close all but this one\", every other tab of the window with except_tab_ids. Ids come from browser_list_tabs with all true, which lists the tabs from left to right. The answer says what was closed and what is still open.",
     params: &[
-        ("tab_ids", "integers", "The tabs to close"),
+        ("tab_ids", "integers", "The tabs to close. Leave except_tab_ids out then"),
         ("except_tab_ids", "integers", "Instead of tab_ids: the tabs to keep"),
     ],
     acts: true,
@@ -314,8 +314,20 @@ const CLOSE_TABS: Hand = Hand {
 
 /// Close tabs, and have an extension from before this could be done named as
 /// what is wrong: the assistant would try again and again.
-fn close_tabs(args: &Value, close: impl FnOnce(&Value) -> Result<String, String>) -> Result<String, String> {
-    close(&json!({ "tab_ids": args["tab_ids"], "except_tab_ids": args["except_tab_ids"] })).map_err(|error| {
+pub fn close_tabs(args: &Value, close: impl FnOnce(&Value) -> Result<String, String>) -> Result<String, String> {
+    let (mut these, mut keep) = (args["tab_ids"].clone(), args["except_tab_ids"].clone());
+    // The model likes to give both, the tabs to close and the one to keep,
+    // which the extension refuses: then the first list is what is meant.
+    if let (Some(close), Some(kept)) = (these.as_array_mut(), keep.as_array())
+        && !close.is_empty()
+    {
+        close.retain(|tab| !kept.contains(tab));
+        if close.is_empty() {
+            return Err("nothing was closed: every tab in tab_ids is also in except_tab_ids".into());
+        }
+        keep = Value::Null;
+    }
+    close(&json!({ "tab_ids": these, "except_tab_ids": keep })).map_err(|error| {
         if error.contains("unknown command") {
             "error: no tab was closed. The Leadhand extension in Chrome is an older one that cannot do it: the person has \
 to press the reload arrow on it once, at chrome://extensions. Tell them so, and do not try another way"
@@ -345,6 +357,70 @@ fn show_tab(tab: i64, mut tool: impl FnMut(&str, Value) -> Result<String, String
     done
 }
 
+/// Open an app, and have one that was open already come to the front: told
+/// only that Chrome was running, the assistant said that the person was
+/// looking at it. `args` ask for the new state where it is wanted.
+fn launch(args: Value, mut tool: impl FnMut(&str, Value) -> Result<String, String>) -> Result<String, String> {
+    let state = args["return_state"].as_bool() == Some(true);
+    let said = tool("launch_app", args)?;
+    let line = said.lines().next().unwrap_or_default();
+    let Some((name, rest)) = line.split_once(" is already running (pid ") else { return Ok(said) };
+    let pid = rest.split(')').next().unwrap_or_default();
+    tool("activate_app", json!({ "app": pid }))
+        .map_err(|error| format!("{name} was open already, but it could NOT be brought to the front: {error}"))?;
+    let mut text = format!("{name} was open already (pid {pid}); it is in front of the person now");
+    if state && let Ok(now) = tool("get_app_state", json!({ "app": pid })) {
+        text.push_str(&format!("\n\n{now}"));
+    }
+    Ok(text)
+}
+
+/// Presses of one control asked for together. The model asks for three either
+/// as three clicks or as one with `times` 3, and at times as both at once:
+/// three tabs became five. Of clicks on the same control in a row, one of
+/// which names a number that covers them all, the last makes that many, and
+/// the ids of the others are returned: they are counted in it.
+pub fn count_together(calls: &mut [Call]) -> HashSet<String> {
+    let number = |call: &Call| {
+        let count = call.args["click_count"].as_i64().unwrap_or(1);
+        call.args["times"].as_i64().unwrap_or(1).max(if count > 2 { count } else { 1 })
+    };
+    let target = |call: &Call| ["element_id", "x", "y"].map(|key| call.args[key].clone());
+    let mut counted = HashSet::new();
+    let row = |a: &Call, b: &Call| a.name == "click" && b.name == "click" && target(a) == target(b);
+    for presses in calls.chunk_by_mut(row) {
+        let most = presses.iter().map(number).max().unwrap_or(1);
+        let Some((last, others)) = presses.split_last_mut().filter(|(_, others)| !others.is_empty()) else { continue };
+        if most > others.len() as i64 {
+            last.args["times"] = json!(most);
+            counted.extend(others.iter().map(|call| call.id.clone()));
+        }
+    }
+    counted
+}
+
+/// One line on a call for the terminal: what was asked and how it went, but
+/// not what was typed.
+pub fn trace(call: &Call, outcome: &Result<String, String>) -> String {
+    let asked: String = call
+        .args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !matches!(name.as_str(), "text" | "value" | "annotations"))
+        .map(|(name, value)| format!(" {name}={value}"))
+        .collect();
+    let (mark, said) = match outcome {
+        Ok(said) => ("", said),
+        Err(error) => ("FAILED: ", error),
+    };
+    let short = |text: &str, most: usize| {
+        let line = text.lines().next().unwrap_or_default();
+        if line.chars().count() > most { format!("{}…", line.chars().take(most).collect::<String>()) } else { line.to_string() }
+    };
+    format!("  [{}{} → {mark}{}]", call.name, short(&asked, 120), short(said, 160))
+}
+
 /// The most presses one call may ask for.
 const MOST_TIMES: i64 = 20;
 
@@ -353,7 +429,7 @@ const MOST_TIMES: i64 = 20;
 /// button, the assistant asked for one triple click, whose second and third
 /// landed where the button had been, and said that there were three. A count
 /// above a double click means the same.
-fn click(mut args: Value, mut one: impl FnMut(Value) -> Result<String, String>) -> Result<String, String> {
+pub fn click(mut args: Value, mut one: impl FnMut(Value) -> Result<String, String>) -> Result<String, String> {
     let count = args["click_count"].as_i64().unwrap_or(1);
     let times = args["times"].as_i64().unwrap_or(1).max(if count > 2 { count } else { 1 });
     if let Some(fields) = args.as_object_mut() {
@@ -373,7 +449,7 @@ fn click(mut args: Value, mut one: impl FnMut(Value) -> Result<String, String>) 
         one(early.clone()).map_err(|error| format!("pressed {} of {times} times, then: {error}", done - 1))?;
     }
     let last = one(args).map_err(|error| if times > 1 { format!("pressed {} of {times} times, then: {error}", times - 1) } else { error })?;
-    Ok(if times > 1 { format!("pressed {times} times. The last: {last}") } else { last })
+    Ok(if times > 1 { format!("pressed {times} times, which is all of them: do not press it again for this. The last: {last}") } else { last })
 }
 
 /// How long a Chrome that was just started has to answer.
@@ -719,11 +795,15 @@ fn work(
     let mut asked: Asked = None;
     // Tabs the person was shown: theirs to keep when the session ends.
     let mut shown: HashSet<i64> = HashSet::new();
-    while let Ok(job) = jobs.recv() {
+    while let Ok(mut job) = jobs.recv() {
         let link = job.link;
+        let counted = count_together(&mut job.calls);
         let outcomes = run_together(job, &mut reading, |call, last, reading| {
             if lock(withdrawn).remove(&call.id) {
                 return None;
+            }
+            if counted.contains(&call.id) {
+                return Some(Ok("counted in: the click after it presses for all of these".to_string()));
             }
             if call.name == SHOW_DESKTOP.name && !look_only {
                 if crate::user_stop::stopped() {
@@ -783,7 +863,14 @@ fn work(
                     let params = json!({ "name": call.name, "arguments": args });
                     read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
                 };
-                let result = if call.name == "click" { click(args, run) } else { run(args) }?;
+                let result = match call.name.as_str() {
+                    "click" => click(args, run),
+                    "launch_app" => launch(args, |name, args| {
+                        let params = json!({ "name": name, "arguments": args });
+                        read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
+                    }),
+                    _ => run(args),
+                }?;
                 match scrolled.zip(before) {
                     Some((area, before)) => seen_to_move(area, &before, result),
                     None => Ok(result),
@@ -1010,7 +1097,7 @@ mod tests {
             args.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
             let (done, presses) = run(args, 0);
             assert_eq!(presses, [plain.clone(), plain.clone(), last.clone()], "the state is read once, at the end");
-            assert!(done.unwrap().starts_with("pressed 3 times"));
+            assert!(done.unwrap().starts_with("pressed 3 times, which is all"));
         }
         // One press, and a double click, are what they were.
         assert_eq!(run(last.clone(), 0), (Ok("pressed e5".into()), vec![last.clone()]));
@@ -1042,6 +1129,59 @@ mod tests {
     }
 
     #[test]
+    fn clicks_asked_for_twice_over_are_made_once() {
+        let made = |asked: &[Value]| {
+            let calls = asked.iter().enumerate().map(|(id, args)| Call { id: id.to_string(), name: "click".into(), args: args.clone() });
+            let mut calls: Vec<Call> = calls.collect();
+            let counted = count_together(&mut calls);
+            let presses = |call: &Call| call.args["times"].as_i64().or(call.args["click_count"].as_i64().filter(|n| *n > 2)).unwrap_or(1);
+            calls.iter().filter(|call| !counted.contains(&call.id)).map(presses).sum::<i64>()
+        };
+        let one = json!({ "element_id": "e34" });
+        let three = json!({ "element_id": "e34", "times": 3 });
+        let triple = json!({ "element_id": "e34", "click_count": 3 });
+        assert_eq!(made(&[three.clone(), one.clone(), one.clone()]), 3, "three tabs, not five");
+        assert_eq!(made(&[one.clone(), one.clone(), triple.clone()]), 3);
+        assert_eq!(made(&[three.clone(), three.clone(), three.clone()]), 3);
+        assert_eq!(made(&[one.clone(), one.clone(), one.clone()]), 3, "each is one");
+        assert_eq!(made(&[three.clone(), json!({ "element_id": "e9" }), one.clone()]), 5, "something else between them");
+        assert_eq!(made(&[three]), 3);
+    }
+
+    #[test]
+    fn an_app_that_is_open_already_comes_to_the_front() {
+        let run = |said: &'static str, front: Result<String, String>| {
+            let mut asked = Vec::new();
+            let done = launch(json!({ "app": "Chrome", "return_state": true }), |name, args| {
+                asked.push(format!("{name} {}", args["app"].as_str().unwrap()));
+                match name {
+                    "launch_app" => Ok(said.into()),
+                    "activate_app" => front.clone(),
+                    _ => Ok("its state".into()),
+                }
+            });
+            (done, asked.join(", "))
+        };
+        let open = "Google Chrome is already running (pid 77) — nothing was started. Read it with …\n\nold state";
+        let (done, asked) = run(open, Ok(String::new()));
+        assert_eq!(asked, "launch_app Chrome, activate_app 77, get_app_state 77");
+        assert_eq!(done.unwrap(), "Google Chrome was open already (pid 77); it is in front of the person now\n\nits state");
+        assert!(run(open, Err("no window".into())).0.unwrap_err().contains("could NOT be brought to the front: no window"));
+        // The words are the server's own.
+        assert!(crate::already_running("Google Chrome", 77, true).contains(" is already running (pid 77)"));
+        let started = "launched Calculator — it is running as Calculator (pid 5) with 1 window.";
+        assert_eq!(run(started, Ok(String::new())), (Ok(started.into()), "launch_app Chrome".into()));
+    }
+
+    #[test]
+    fn the_terminal_shows_what_was_done_but_not_what_was_typed() {
+        let typed = call("type_text", json!({ "element_id": "e5", "text": "secret" }));
+        assert_eq!(trace(&typed, &Ok("typed 6 characters\n\nstate".into())), "  [type_text element_id=\"e5\" → typed 6 characters]");
+        let failed = trace(&call("click", json!({ "element_id": "e5" })), &Err("gone".into()));
+        assert_eq!(failed, "  [click element_id=\"e5\" → FAILED: gone]");
+    }
+
+    #[test]
     fn tabs_are_closed_as_asked_and_an_old_extension_is_named() {
         let keep = json!({ "except_tab_ids": [7] });
         let done = close_tabs(&keep, |args| {
@@ -1049,6 +1189,11 @@ mod tests {
             Ok("closed 2: …".into())
         });
         assert_eq!(done, Ok("closed 2: …".into()));
+        // The tabs to close and the one to keep, both named: close those.
+        let both = json!({ "tab_ids": [2, 3, 7], "except_tab_ids": [7] });
+        let done = close_tabs(&both, |args| Ok(args.to_string()));
+        assert_eq!(serde_json::from_str::<Value>(&done.unwrap()).unwrap(), json!({ "tab_ids": [2, 3], "except_tab_ids": null }));
+        assert!(close_tabs(&json!({ "tab_ids": [7], "except_tab_ids": [7] }), |_| panic!("closes the one to keep")).is_err());
         let old = close_tabs(&keep, |_| Err("unknown command: close_user_tabs".into())).unwrap_err();
         assert!(old.contains("chrome://extensions") && old.contains("no tab was closed"), "{old}");
         assert_eq!(close_tabs(&keep, |_| Err("no Chrome".into())), Err("error: no Chrome".into()));
