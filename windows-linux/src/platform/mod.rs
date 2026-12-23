@@ -322,6 +322,13 @@ pub trait Desktop {
         let _ = target;
         None
     }
+    /// Whether a target is on the bar with which Chrome says that Leadhand's
+    /// extension drives a tab. Its button cuts Leadhand off from the page.
+    #[cfg(windows)]
+    fn on_debugging_bar(&mut self, target: Point) -> bool {
+        let _ = target;
+        false
+    }
     /// Where an element is, for drawing beside it (annotate): read from its
     /// bounds alone. Nothing is pressed, so unlike `locate` there is no hit
     /// test, and what answers at the element's centre does not matter.

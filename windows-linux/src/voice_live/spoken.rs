@@ -1,0 +1,120 @@
+//! What was said last, for the tools: some things are done only when the
+//! person asked for them, and the model's word is not enough for that.
+
+/// The last exchange, as it is written down.
+#[derive(Debug, Default)]
+pub struct Spoken {
+    /// What the person said, since the assistant last spoke.
+    person: String,
+    /// What the assistant said before that: they may be answering it.
+    before: String,
+    /// What it has said since.
+    since: String,
+}
+
+/// Beginnings of words that ask for something to be closed.
+const CLOSING: [&str; 36] = [
+    "esc", "escape", "chiud", "chius", "annull", "togli", "leva", "esci", "uscire", "clos", "dismiss", "cancel", "exit", "quit", "hide", "nascond",
+    "cierr", "cerr", "sal", "salir", "quita", "ferm", "annul", "échap", "schließ", "schliess", "abbrech", "fech", "sair", "sluit", "zamkn", "закр",
+    "닫", "閉じ", "关闭", "關閉",
+];
+/// Of those, the ones that are whole words: "sal" is not "salva".
+const WHOLE: [&str; 7] = ["esc", "leva", "esci", "sal", "salir", "hide", "sair"];
+const NOT: [&str; 14] = ["non", "not", "don't", "don’t", "dont", "never", "senza", "without", "no", "nicht", "ne", "não", "niet", "mai"];
+const YES: [&str; 20] = [
+    "sì", "si", "sí", "yes", "yeah", "yep", "ok", "okay", "certo", "vai", "bene", "sure", "please", "ja", "oui", "sim", "fallo", "네", "да", "はい",
+];
+
+fn words(text: &str) -> Vec<String> {
+    let edge = |c: char| !c.is_alphanumeric();
+    text.split_whitespace().map(|word| word.trim_matches(edge).to_lowercase()).filter(|word| !word.is_empty()).collect()
+}
+
+fn closes(text: &str) -> bool {
+    let words = words(text);
+    words.iter().enumerate().any(|(at, word)| {
+        let asks = CLOSING.iter().any(|start| {
+            if WHOLE.contains(start) {
+                word == start
+            } else if start.is_ascii() {
+                word.starts_with(start)
+            } else {
+                // No spaces between words in some of these languages.
+                word.contains(start)
+            }
+        });
+        asks && !words[at.saturating_sub(2)..at].iter().any(|before| NOT.contains(&before.as_str()))
+    })
+}
+
+impl Spoken {
+    pub fn heard(&mut self, text: &str) {
+        if !self.since.is_empty() {
+            self.before = std::mem::take(&mut self.since);
+            self.person.clear();
+        }
+        self.person.push_str(text);
+    }
+
+    pub fn said(&mut self, text: &str) {
+        self.since.push_str(text);
+    }
+
+    /// Whether the person asked for something to be closed, or said yes when
+    /// they were asked about that.
+    pub fn wants_closing(&self) -> bool {
+        let words = words(&self.person);
+        let agrees = words.len() <= 5 && words.iter().any(|word| YES.contains(&word.as_str())) && !words.iter().any(|word| word == "no");
+        closes(&self.person) || agrees && self.before.contains('?') && closes(&self.before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_person_can_ask_for_something_to_be_closed() {
+        let wants = |person: &str| {
+            let mut spoken = Spoken::default();
+            spoken.heard(person);
+            spoken.wants_closing()
+        };
+        for asked in ["Premi Esc.", "Chiudi questo pannello", "press escape", "Close it, please", "이 창 닫아 줘", "Togli questa finestra!", "Annulla"] {
+            assert!(wants(asked), "{asked}");
+        }
+        for other in [
+            "Adesso voglio che mi annoti tutte le impostazioni che vedi.",
+            "Vai su Aspetto",
+            "Non chiudere niente",
+            "Non lo chiudere",
+            "Salva il documento",
+            "What does this describe?",
+            "",
+        ] {
+            assert!(!wants(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_yes_counts_for_what_was_asked() {
+        let mut spoken = Spoken::default();
+        spoken.heard("Annota ");
+        spoken.heard("tutto");
+        assert_eq!(spoken.person, "Annota tutto");
+        // What the assistant says it will do is not what the person asked.
+        spoken.said("C'è un avviso, devo chiuderlo prima.");
+        assert!(!spoken.wants_closing());
+        spoken.heard("Sì");
+        assert!(!spoken.wants_closing(), "it was not a question");
+        spoken.said("C'è una finestra davanti. ");
+        spoken.said("La chiudo?");
+        assert!(!spoken.wants_closing(), "not answered yet");
+        spoken.heard("Sì, vai");
+        assert!(spoken.wants_closing());
+        spoken.said("Fatto. La chiudo?");
+        spoken.heard("No, ok così");
+        assert!(!spoken.wants_closing());
+        spoken.heard("");
+    }
+}

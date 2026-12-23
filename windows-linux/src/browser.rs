@@ -877,6 +877,8 @@ fn drop_connection(writer: &Mutex<Option<SendHalf>>, pending: &Mutex<HashMap<u64
     }
 }
 
+/// A clone is the same client over the same link, for another thread.
+#[derive(Clone)]
 pub struct BrowserBridge {
     hub: Arc<Hub>,
     /// Stable id for this MCP process — the Chrome extension keys tab ownership

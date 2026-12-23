@@ -174,7 +174,7 @@ struct HitRequests {
 }
 
 /// The properties `Node::cached` reads.
-const BATCHED: [UIProperty; 10] = [
+const BATCHED: [UIProperty; 11] = [
     UIProperty::ControlType,
     UIProperty::Name,
     UIProperty::IsEnabled,
@@ -185,6 +185,7 @@ const BATCHED: [UIProperty; 10] = [
     UIProperty::IsWindowPatternAvailable,
     UIProperty::WindowIsModal,
     UIProperty::IsDialog,
+    UIProperty::ClassName,
 ];
 
 impl WindowsDesktop {
@@ -2376,12 +2377,24 @@ struct Node {
 /// WindowPattern says it is not modal: Chrome exposes every web
 /// `role="dialog"` that way, and a cookie banner or a toast that is a
 /// non-modal dialog blocks nothing, so it must not hide the page (#44).
-fn is_blocking_dialog(control_type: &str, window_pattern: bool, modal: bool, is_dialog: bool) -> bool {
+///
+/// The bars Chrome shows above a page ("… started debugging this browser")
+/// call themselves dialogs too, and the page under them works as before: while
+/// an agent drove a tab, the reading was that bar and nothing else. Theirs is
+/// the only class told apart here, and only without a WindowPattern: a page
+/// may give any class to a dialog of its own, which has one.
+fn is_blocking_dialog(control_type: &str, window_pattern: bool, modal: bool, is_dialog: bool, class: &str) -> bool {
     if window_pattern {
         modal && (control_type == "Window" || is_dialog)
     } else {
-        is_dialog
+        is_dialog && !is_browser_bar(class)
     }
+}
+
+/// Chromium's bars above the page: `ConfirmInfoBar`,
+/// `ConfirmInfoBarWithStyledLabel`, `AlertInfoBar`…
+fn is_browser_bar(class: &str) -> bool {
+    class.contains("InfoBar")
 }
 
 /// What a list-like control is set to: the name of its selected item (its
@@ -2429,6 +2442,7 @@ impl Node {
             variant_bool(element.get_cached_property_value(UIProperty::IsWindowPatternAvailable)),
             variant_bool(element.get_cached_property_value(UIProperty::WindowIsModal)),
             variant_bool(element.get_cached_property_value(UIProperty::IsDialog)),
+            &element.get_cached_classname().unwrap_or_default(),
         );
         Self {
             name: element.get_cached_name().unwrap_or_default(),
@@ -2462,6 +2476,7 @@ impl Node {
             variant_bool(element.get_property_value(UIProperty::IsWindowPatternAvailable)),
             variant_bool(element.get_property_value(UIProperty::WindowIsModal)),
             element.is_dialog().unwrap_or(false),
+            &element.get_classname().unwrap_or_default(),
         );
         Self {
             name: element.get_name().unwrap_or_default(),
@@ -2499,14 +2514,26 @@ mod dialog_tests {
     #[test]
     fn a_dialog_that_says_it_is_not_modal_blocks_nothing() {
         // Chrome: <dialog> opened with showModal(), or role=dialog aria-modal=true.
-        assert!(is_blocking_dialog("Window", true, true, true));
+        assert!(is_blocking_dialog("Window", true, true, true, ""));
         // Chrome: role=dialog without aria-modal (a cookie banner) — #44.
-        assert!(!is_blocking_dialog("Window", true, false, true));
+        assert!(!is_blocking_dialog("Window", true, false, true, ""));
         // A modal window that does not set IsDialog still blocks.
-        assert!(is_blocking_dialog("Window", true, true, false));
+        assert!(is_blocking_dialog("Window", true, true, false, ""));
         // A provider without WindowPattern: IsDialog is all there is to go on.
-        assert!(is_blocking_dialog("Pane", false, false, true));
-        assert!(!is_blocking_dialog("Pane", false, false, false));
+        assert!(is_blocking_dialog("Pane", false, false, true, ""));
+        assert!(!is_blocking_dialog("Pane", false, false, false, ""));
+    }
+
+    // "Leadhand ha iniziato il debug del browser": with it up, the reading of
+    // Chrome was its text and its Annulla button, and no page.
+    #[test]
+    fn a_bar_above_the_page_blocks_nothing() {
+        // As Chrome 159 exposes it: a Window without WindowPattern, IsDialog set.
+        assert!(!is_blocking_dialog("Window", false, false, true, "ConfirmInfoBarWithStyledLabel"));
+        assert!(!is_blocking_dialog("Window", false, false, true, "ConfirmInfoBar"));
+        assert!(is_blocking_dialog("Window", false, false, true, "Chrome_WidgetWin_1"));
+        // A page's own modal dialog, whatever it calls itself.
+        assert!(is_blocking_dialog("Window", true, true, true, "myInfoBar"));
     }
 }
 
@@ -3836,6 +3863,37 @@ impl Desktop for WindowsDesktop {
             .iter()
             .map(|bounds| (bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height))
             .collect()
+    }
+
+    fn on_debugging_bar(&mut self, target: Point) -> bool {
+        let element = match target {
+            Point::Element(id) => match self.resolve(id) {
+                Ok(Target::Element { element, .. }) => element,
+                _ => return false,
+            },
+            Point::Screen(x, y) => {
+                let Ok(element) = self.automation.element_from_point(UIPoint::new(x.round() as i32, y.round() as i32)) else {
+                    return false;
+                };
+                element
+            }
+        };
+        let Ok(walker) = self.automation.get_raw_view_walker() else { return false };
+        let mut at = Some(element);
+        for _ in 0..8 {
+            let Some(here) = at else { return false };
+            if here.get_classname().is_ok_and(|class| is_browser_bar(&class))
+                && here.get_control_type().is_ok_and(|kind| kind == ControlType::Window)
+            {
+                // Chrome has other bars, and the person may want those closed.
+                let Ok(all) = self.automation.create_true_condition() else { return false };
+                return here
+                    .find_all(TreeScope::Descendants, &all)
+                    .is_ok_and(|parts| parts.iter().any(|part| part.get_name().is_ok_and(|name| outline::says_debugging(&name))));
+            }
+            at = walker.get_parent(&here).ok();
+        }
+        false
     }
 
     fn locate_bounds(&mut self, target: Point) -> Option<(f64, f64, f64, f64)> {

@@ -36,6 +36,9 @@ pub struct Setup {
     pub instructions: String,
     /// A prebuilt voice's name; None for the model's own.
     pub voice: Option<String>,
+    /// What the person most likely speaks, as it-IT. A hint: without it a few
+    /// unclear Italian words were written down in Korean, and answered in it.
+    pub language: Option<String>,
     pub functions: Vec<Value>,
 }
 
@@ -54,11 +57,16 @@ impl Setup {
         if let Some(voice) = &self.voice {
             generation["speechConfig"] = json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } });
         }
+        let mut heard = json!({});
+        if let Some(language) = &self.language {
+            generation["speechConfig"]["languageCode"] = json!(language);
+            heard["languageCodes"] = json!([language]);
+        }
         let mut setup = json!({
             "model": format!("models/{}", self.model.trim_start_matches("models/")),
             "generationConfig": generation,
             "systemInstruction": { "parts": [{ "text": self.instructions }] },
-            "inputAudioTranscription": {},
+            "inputAudioTranscription": heard,
             "outputAudioTranscription": {},
             // Without compression a session with video ends after two minutes.
             "contextWindowCompression": { "slidingWindow": {} },
@@ -169,7 +177,8 @@ pub fn parse(message: &str) -> Result<Vec<Event>, String> {
     if let Some(calls) = message["toolCall"]["functionCalls"].as_array() {
         let calls = calls.iter().map(|call| Call {
             id: string(&call["id"]),
-            name: string(&call["name"]),
+            // It once asked for " browser_press_key".
+            name: string(&call["name"]).trim().to_string(),
             args: call.get("args").filter(|args| args.is_object()).cloned().unwrap_or(json!({})),
         });
         events.push(Event::Calls(calls.collect()));
@@ -369,6 +378,7 @@ mod tests {
             model: DEFAULT_MODEL.into(),
             instructions: "Help.".into(),
             voice: None,
+            language: None,
             functions: vec![json!({ "name": "click" })],
         }
     }
@@ -384,10 +394,14 @@ mod tests {
         assert_eq!(sent["contextWindowCompression"], json!({ "slidingWindow": {} }));
         assert_eq!(sent["sessionResumption"], json!({}));
         assert_eq!(sent["tools"][0]["functionDeclarations"][0]["name"], "click");
-        let resumed = Setup { voice: Some("Puck".into()), functions: Vec::new(), ..setup() }.message(Some("h1"));
+        assert_eq!(sent["inputAudioTranscription"], json!({}));
+        let resumed = Setup { voice: Some("Puck".into()), functions: Vec::new(), language: Some("it-IT".into()), ..setup() }.message(Some("h1"));
         let sent = &resumed["setup"];
         assert_eq!(sent["sessionResumption"]["handle"], "h1");
         assert_eq!(sent["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
+        // What it hears and how it speaks each take the language by themselves.
+        assert_eq!(sent["generationConfig"]["speechConfig"]["languageCode"], "it-IT");
+        assert_eq!(sent["inputAudioTranscription"], json!({ "languageCodes": ["it-IT"] }));
         assert!(sent.get("tools").is_none());
     }
 
@@ -424,7 +438,7 @@ mod tests {
     #[test]
     fn tool_calls_cancellations_and_session_news_are_read() {
         let events = parse(
-            r#"{"toolCall":{"functionCalls":[{"id":"1","name":"click","args":{"element_id":"e3"}},{"id":"2","name":"list_apps"}]}}"#,
+            r#"{"toolCall":{"functionCalls":[{"id":"1","name":"click","args":{"element_id":"e3"}},{"id":"2","name":" list_apps "}]}}"#,
         )
         .unwrap();
         assert_eq!(

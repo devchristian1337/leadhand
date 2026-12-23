@@ -154,6 +154,22 @@ pub fn dialog_note(dialogs: &[String]) -> String {
     )
 }
 
+/// What the dialog note advises. Fine for an agent at work in the background;
+/// the voice assistant leaves it out, as the dialog may be what the person is
+/// looking at.
+#[cfg(windows)]
+pub const DISMISS: &str = "; dismiss it (for example with Escape) to reach the window behind";
+
+/// Whether this is what Chrome says while Leadhand's extension drives a tab:
+/// `"Leadhand" started debugging this browser`, in any language that begins
+/// with the name.
+#[cfg(windows)]
+pub fn says_debugging(text: &str) -> bool {
+    let text = text.trim_start();
+    let named = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    named != text && named.starts_with("Leadhand")
+}
+
 /// How a dialog is named in the dialog note: its role and name, and the window
 /// it blocks.
 pub fn dialog_label(role: &str, name: &str, window: Option<&str>) -> String {
@@ -735,6 +751,14 @@ mod tests {
         );
         assert!(DIALOG_NOTE.starts_with("note: a dialog is open — only its controls are listed"));
         assert_eq!(dialog_note(&[]), DIALOG_NOTE);
+        #[cfg(windows)]
+        {
+            use super::{DISMISS, says_debugging};
+            assert!(DIALOG_NOTE.ends_with(DISMISS) && dialog_note(&["x".into()]).ends_with(DISMISS));
+            assert!(says_debugging("\"Leadhand\" ha iniziato il debug del browser"));
+            assert!(says_debugging("„Leadhand“ hat mit dem Debuggen dieses Browsers begonnen"));
+            assert!(!says_debugging("Rimuovere \"Leadhand\"?") && !says_debugging("Leadhand"));
+        }
         let label = dialog_label("Window", "Confirm discard", Some("window 0 (window_id=12)"));
         assert_eq!(label, "Window \"Confirm discard\" in window 0 (window_id=12)");
         assert_eq!(

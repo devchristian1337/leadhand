@@ -3,7 +3,7 @@
 //! 61), and the thread that runs them. Every call goes through `call_tool`,
 //! so the user's app and site rules and the Escape stop hold here too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,17 +15,15 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
 
 use super::gemini::Call;
+use super::marks::{self, Listed, PAGE_IDS, Page, listed, page_number};
+use super::reach::{AtTheEnd, LettingGo, Reach};
+use super::spoken::Spoken;
 use super::{eyes, lock};
 use crate::annotate::Rect;
-use crate::platform::{Desktop, Point};
+use crate::browser::BrowserBridge;
+use crate::platform::Point;
 use crate::platform::windows::WindowsDesktop;
 use crate::capture::CaptureFrame;
-
-/// The longest result handed to the model.
-const MOST_TEXT: usize = 12_000;
-/// Of a longer one, how much of its beginning is kept. The rest is its end:
-/// that is where a dialog over the page is listed.
-const HEAD_TEXT: usize = 5_000;
 
 /// A tool as the model is told of it.
 struct Hand {
@@ -40,6 +38,9 @@ struct Hand {
 }
 
 const ELEMENT: (&str, &str, &str) = ("element_id", "string", "Element id such as e12, from the latest get_app_state or state of the app. Not a page's p12");
+/// Marking something takes a page's ids too (`marks`).
+const MARKED: (&str, &str, &str) =
+    ("element_id", "string", "Id of the thing: e12 from the latest get_app_state, or a page's p12 from its latest list");
 const X: (&str, &str, &str) =
     ("x", "number", "Only for what the app's reading does not list, instead of an element_id: position in the video image, 0 (left) to 1000 (right)");
 const Y: (&str, &str, &str) = ("y", "number", "0 (top) to 1000 (bottom)");
@@ -186,7 +187,7 @@ const HANDS: &[Hand] = &[
     Hand {
         name: "point_at",
         about: "Show the person where one thing is: your pointer goes there for a few seconds, with a short caption. It presses nothing and draws nothing: for an annotation, a mark, a circle or an arrow use annotate.",
-        params: &[ELEMENT, X, Y, ("label", "string", "Caption of a few words, in the person's language")],
+        params: &[MARKED, X, Y, ("label", "string", "Caption of a few words, in the person's language")],
         acts: false,
         state: false,
     },
@@ -230,7 +231,7 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "browser_snapshot",
-        about: "List the controls of a tab's page, with ids such as p12, which only the browser tools take.",
+        about: "List the controls of a tab's page, with ids such as p12, for the browser tools, point_at and annotate.",
         params: &[TAB, ("query", "string", "List only controls that contain this")],
         acts: false,
         state: false,
@@ -434,7 +435,7 @@ fn show_tab(tab: i64, mut tool: impl FnMut(&str, Value) -> Result<String, String
         if said.contains("NOT brought to front") { Err(said) } else { Ok(format!("the person now has tab {tab} in front")) }
     };
     match select(&mut tool) {
-        Err(error) if error.contains("not one of this agent's tabs") => {}
+        Err(error) if error.contains(super::reach::NOT_OURS) => {}
         done => return done,
     }
     tool("browser_use_tab", json!({ "tab_id": tab })).map_err(|error| {
@@ -490,7 +491,12 @@ pub fn count_together(calls: &mut [Call]) -> HashSet<String> {
 /// One line on a call for the terminal: what was asked and how it went, but
 /// not what was typed.
 pub fn trace(call: &Call, outcome: &Result<String, String>) -> String {
-    let asked: String = call
+    let marked = |one: &Value| match (&one["element_id"], &one["x"], &one["y"]) {
+        (Value::String(id), ..) => id.clone(),
+        (_, Value::Number(x), Value::Number(y)) => format!("({x}, {y})"),
+        _ => "?".to_string(),
+    };
+    let mut asked: String = call
         .args
         .as_object()
         .into_iter()
@@ -498,6 +504,10 @@ pub fn trace(call: &Call, outcome: &Result<String, String>) -> String {
         .filter(|(name, _)| !matches!(name.as_str(), "text" | "value" | "annotations"))
         .map(|(name, value)| format!(" {name}={value}"))
         .collect();
+    // What they say is left out, not what they are on.
+    if let Some(all) = call.args["annotations"].as_array() {
+        asked.push_str(&format!(" on {}", all.iter().map(marked).collect::<Vec<_>>().join(" ")));
+    }
     let (mark, said) = match outcome {
         Ok(said) => ("", said),
         Err(error) => ("FAILED: ", error),
@@ -631,9 +641,9 @@ fn annotation() -> Value {
         "type": "OBJECT",
         "properties": {
             "kind": field("STRING", "highlight (outline), circle (small controls), arrow, badge (a number) or caption"),
-            "element_id": field("STRING", "What it marks, from the latest state"),
+            "element_id": field("STRING", "What it marks: e12 of the window or p12 of a page, from the latest list"),
             "to_element_id": field("STRING", "For an arrow: what it points at"),
-            "x": field("NUMBER", "Only for what the app's reading does not list, instead of an element_id: 0 to 1000 in the video image"),
+            "x": field("NUMBER", "Only for a single thing that no list has, instead of an element_id: 0 to 1000 in the video image"),
             "y": field("NUMBER", "0 to 1000"),
             "text": field("STRING", "Caption, in the person's language: what the thing does or changes, in one plain sentence, not just its name"),
             "color": field("STRING", "Colour name")
@@ -647,7 +657,7 @@ fn annotation() -> Value {
 fn prepare(call: &Call, frame: Option<CaptureFrame>, last: bool) -> Result<Value, String> {
     let hand = HANDS.iter().find(|hand| hand.name == call.name).ok_or_else(|| format!("there is no tool '{}'", call.name))?;
     let mut args = call.args.clone();
-    own_ids(&mut args)?;
+    own_ids(&call.name, &mut args)?;
     place(&mut args, frame)?;
     if hand.state && last {
         args["return_state"] = json!(true);
@@ -657,16 +667,17 @@ fn prepare(call: &Call, frame: Option<CaptureFrame>, last: bool) -> Result<Value
 
 /// The page's controls and the window's are numbered apart, [4] and [e4], and
 /// the model took one for the other: for \"Aspetto\" on a page it pressed
-/// Chrome's own fourth button. To it, a page's are p4.
-pub fn own_ids(value: &mut Value) -> Result<(), String> {
+/// Chrome's own fourth button. To it, a page's are p4. `tool` is who gets
+/// them: to mark a thing, either will do.
+pub fn own_ids(tool: &str, value: &mut Value) -> Result<(), String> {
     match value {
-        Value::Array(items) => items.iter_mut().try_for_each(own_ids),
+        Value::Array(items) => items.iter_mut().try_for_each(|item| own_ids(tool, item)),
         Value::Object(fields) => fields.iter_mut().try_for_each(|(name, field)| {
-            let Some(id) = field.as_str().map(|id| id.trim().trim_matches(['[', ']']).to_lowercase()) else { return own_ids(field) };
+            let Some(id) = field.as_str().map(|id| id.trim().trim_matches(['[', ']']).to_lowercase()) else { return own_ids(tool, field) };
             if name == "index" {
                 let number = id.strip_prefix('p').unwrap_or(&id).parse::<i64>();
                 *field = json!(number.map_err(|_| format!("not done: {id} is no control of the page; {PAGE_IDS}"))?);
-            } else if name.ends_with("element_id") && id.strip_prefix('p').is_some_and(|rest| rest.parse::<i64>().is_ok()) {
+            } else if name.ends_with("element_id") && page_number(&id).is_some() && !marks_things(tool) {
                 return Err(format!("not done: {id} is an id of the page, for the browser tools; {WINDOW_IDS}"));
             }
             Ok(())
@@ -675,7 +686,10 @@ pub fn own_ids(value: &mut Value) -> Result<(), String> {
     }
 }
 
-const PAGE_IDS: &str = "those start with p, and browser_snapshot lists them";
+fn marks_things(tool: &str) -> bool {
+    matches!(tool, "annotate" | "point_at")
+}
+
 const WINDOW_IDS: &str = "here an element_id of the window is needed, which starts with e, from get_app_state";
 
 /// The page's controls in a browser tool's answer, numbered p4 instead of 4.
@@ -691,27 +705,20 @@ fn page_ids(text: &str) -> String {
 
 /// What to read again after a call that failed for old or mistaken ids: left
 /// to itself, the model tried the same id three times more. None when it
-/// failed for something else.
-pub fn read_again(call: &Call, error: &str) -> Option<(&'static str, Value)> {
+/// failed for something else. `page` is the tab whose controls it was given.
+pub fn read_again(call: &Call, error: &str, page: Option<i64>) -> Option<(&'static str, Value)> {
     let old = [STALE, PAGE_IDS, WINDOW_IDS, "changed since get_app_state", "call get_app_state", "no longer on the page", "call browser_snapshot"];
     if !old.iter().any(|said| error.contains(said)) {
         return None;
+    }
+    if marks_things(&call.name) && error.contains(PAGE_IDS) {
+        return page.map(|tab| ("browser_snapshot", json!({ "tab_id": tab })));
     }
     match call.args["tab_id"].as_i64() {
         Some(tab) if call.name.starts_with("browser_") => Some(("browser_snapshot", json!({ "tab_id": tab }))),
         _ if call.name.starts_with("browser_") => None,
         _ => Some(("get_app_state", json!({ "app": "frontmost" }))),
     }
-}
-
-/// The window's controls in a reading, by id: `Button "Indietro"`.
-fn names(text: &str) -> HashMap<String, String> {
-    let line = |line: &str| {
-        let (id, control) = line.trim_start().strip_prefix('[')?.split_once("] ")?;
-        id.strip_prefix('e')?.parse::<u32>().ok()?;
-        Some((id.to_string(), control.chars().take(60).collect()))
-    };
-    text.lines().filter_map(line).collect()
 }
 
 fn place(value: &mut Value, frame: Option<CaptureFrame>) -> Result<(), String> {
@@ -747,22 +754,19 @@ fn uses_ids(value: &Value) -> bool {
     }
 }
 
-/// The places on screen a call would act at by position alone. None for a
-/// call that names a control, or one whose place may be anywhere (a scroll, a drag).
+/// The places on screen a call would act at by position alone: none for what
+/// names a control, or may be anywhere (a scroll, a drag). Each annotation is
+/// looked at by itself: an id on one says nothing for the others.
 fn places(name: &str, args: &Value) -> Vec<(f64, f64)> {
-    if !matches!(name, "click" | "right_click" | "point_at" | "annotate") || uses_ids(args) {
+    if !matches!(name, "click" | "right_click" | "point_at" | "annotate") {
         return Vec::new();
     }
-    let place = |value: &Value| Some((value["x"].as_f64()?, value["y"].as_f64()?));
+    let place = |value: &Value| {
+        let named = value.as_object()?.keys().any(|key| key.ends_with("element_id"));
+        (!named).then_some((value["x"].as_f64()?, value["y"].as_f64()?))
+    };
     let drawn = args["annotations"].as_array().into_iter().flatten();
     std::iter::once(args).chain(drawn).filter_map(place).collect()
-}
-
-/// A control the app lists: its line in the reading (without the id), and where it is.
-struct Listed {
-    id: u32,
-    line: String,
-    rect: Rect,
 }
 
 /// How far from a place a control still counts as beside it, in 96-dpi pixels.
@@ -795,24 +799,6 @@ fn beside(controls: &[Listed], (x, y): (f64, f64), scale: f64, most: usize) -> V
         .collect()
 }
 
-/// The controls a reading lists, with where each is.
-fn listed(outline: &str, desktop: &mut (dyn Desktop + '_)) -> Vec<Listed> {
-    let until = Instant::now() + Duration::from_millis(900);
-    outline
-        .lines()
-        .filter_map(|line| {
-            let (id, rest) = line.trim_start().strip_prefix("[e")?.split_once("] ")?;
-            Some((id.parse::<u32>().ok()?, rest))
-        })
-        .map_while(|(id, rest)| (Instant::now() < until).then_some((id, rest)))
-        .filter_map(|(id, rest)| {
-            let (left, top, right, bottom) = desktop.locate_bounds(Point::Element(id))?;
-            let line: String = rest.chars().take(90).collect();
-            Some(Listed { id, line, rect: Rect::new(left, top, right, bottom) })
-        })
-        .collect()
-}
-
 /// Places the model was asked about, and when.
 type Asked = Option<(Vec<(f64, f64)>, Instant)>;
 
@@ -830,7 +816,7 @@ fn insists(asked: &Asked, places: &[(f64, f64)]) -> bool {
 /// was next to it, while the app listed a button called "Aggiorna". So before
 /// it acts at a place where the app lists controls, it is told which, and
 /// chooses by name. None when there are none, and the place is all there is.
-fn name_it(places: &[(f64, f64)], read: impl FnOnce(u32) -> Vec<Listed>) -> Option<String> {
+fn name_it(places: &[(f64, f64)], insisted: bool, read: impl FnOnce(u32) -> Vec<Listed>) -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     let owner = |place: &(f64, f64)| {
         let mut pid = 0;
@@ -838,19 +824,43 @@ fn name_it(places: &[(f64, f64)], read: impl FnOnce(u32) -> Vec<Listed>) -> Opti
         (pid != 0).then_some(pid)
     };
     let pid = places.iter().find_map(owner)?;
-    let controls = read(pid);
-    let most = if places.len() > 1 { 4 } else { 8 };
+    choose(places, insisted, &read(pid), |place| owner(place) == Some(pid))
+}
+
+/// The question of `name_it`. Several places at once are the controls of a
+/// page or a panel, and were nine times out of ten beside them: those are not
+/// taken by eye where there are controls near, however often it is asked, and
+/// where there are none near they are asked about once.
+fn choose(places: &[(f64, f64)], insisted: bool, controls: &[Listed], here: impl Fn(&(f64, f64)) -> bool) -> Option<String> {
+    let several = places.len() > 1;
+    if insisted && !several {
+        return None;
+    }
+    let most = if several { 4 } else { 8 };
     let near: Vec<String> = places
         .iter()
         .enumerate()
-        .filter(|(_, place)| owner(place) == Some(pid))
+        .filter(|(_, place)| here(place))
         .filter_map(|(index, place)| {
             let scale = crate::platform::annotate_overlay::display_at(place.0, place.1).map_or(1.0, |(scale, _)| scale);
-            let near = beside(&controls, *place, scale, most);
+            let near = beside(controls, *place, scale, most);
             let which = if places.len() > 1 { format!("At place {}:\n", index + 1) } else { String::new() };
             (!near.is_empty()).then(|| which + &near.join("\n"))
         })
         .collect();
+    if several {
+        let small = |control: &&Listed| !["Document", "Text"].iter().any(|kind| control.line.starts_with(kind));
+        let names: Vec<String> = controls.iter().filter(small).take(80).map(|control| format!("e{} {}", control.id, control.line)).collect();
+        let ask = !near.is_empty() || !insisted && names.len() >= places.len();
+        return ask.then(|| {
+            format!(
+                "not done: several things at once are not placed by eye, as the marks end up beside them. Give each its \
+element_id instead. The app lists these, with new ids:\n{}\nFor the controls of a page in Chrome the p ids of browser_snapshot do \
+as well. What no list has is marked by x and y in a call of its own",
+                names.join("\n")
+            )
+        });
+    }
     (!near.is_empty()).then(|| {
         format!(
             "not done yet, choose first: a place judged by eye is often the control beside the right one. The app lists \
@@ -926,34 +936,67 @@ pub fn start(
     look_only: bool,
     seen: Arc<Mutex<Option<CaptureFrame>>>,
     withdrawn: Withdrawn,
+    spoken: Arc<Mutex<Spoken>>,
     done: impl Fn(Done) + Send + 'static,
-) -> (Sender<Job>, Option<thread::JoinHandle<()>>) {
+) -> (Sender<Job>, Option<thread::JoinHandle<()>>, LettingGo) {
     let (sender, jobs) = channel();
-    let thread = thread::Builder::new()
-        .name("leadhand-voice-hands".into())
-        .spawn(move || work(look_only, &seen, &withdrawn, &jobs, &done));
-    (sender, thread.ok())
+    let browser = if crate::tools::browser_control_enabled() { BrowserBridge::new() } else { BrowserBridge::inert() };
+    let leaving = LettingGo::new(&browser);
+    let end = AtTheEnd(leaving.clone());
+    let thread = thread::Builder::new().name("leadhand-voice-hands".into()).spawn(move || {
+        // Lets go when this thread ends, whatever ends it.
+        let end = end;
+        let reach = Reach::new(look_only, browser, end.0.clone());
+        work(look_only, reach, &seen, &withdrawn, &spoken, &jobs, &done);
+    });
+    if !look_only {
+        leaving.take_back();
+    }
+    (sender, thread.ok(), leaving)
+}
+
+const NOT_ASKED: &str = "not done: Escape closes what the person is looking at, and they did not ask for that. Nothing is in \
+your way: leave it open and go on without it. If something really has to be closed first, ask them";
+const OUR_BAR: &str = "not done: that is the bar with which Chrome says that you work in the tab. It covers nothing, and its button \
+would cut you off from the page. Leave it and go on; it goes away by itself after browser_release_tab";
+
+/// Escape alone, under any of its names.
+fn is_escape(call: &Call) -> bool {
+    let held = call.args["modifiers"].as_array().is_some_and(|held| !held.is_empty());
+    let key = call.args["key"].as_str().unwrap_or_default();
+    matches!(call.name.as_str(), "press_key" | "browser_press_key")
+        && !held
+        && crate::keys::parse(key.trim()) == Some(crate::keys::Key::Named(crate::keys::Named::Escape))
+}
+
+/// Whether the person asked for something to be closed. What they said is
+/// written down a moment after the model has heard it, so a no waits for that.
+fn asked_to_close(spoken: &Mutex<Spoken>, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    loop {
+        if lock(spoken).wants_closing() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
 }
 
 fn work(
     look_only: bool,
+    mut reach: Reach,
     seen: &Mutex<Option<CaptureFrame>>,
     withdrawn: &Mutex<HashSet<String>>,
+    spoken: &Mutex<Spoken>,
     jobs: &Receiver<Job>,
     done: &impl Fn(Done),
 ) {
-    let mut desktop = crate::platform::backend().map_err(|error| eprintln!("leadhand: voice: {error}")).ok();
-    let mut browser = if crate::tools::browser_control_enabled() {
-        crate::browser::BrowserBridge::new()
-    } else {
-        crate::browser::BrowserBridge::inert()
-    };
     crate::launch::warm();
     let mut reading = 0;
     let mut asked: Asked = None;
-    let mut named: HashMap<String, String> = HashMap::new();
-    // Tabs the person was shown: theirs to keep when the session ends.
-    let mut shown: HashSet<i64> = HashSet::new();
+    let shown = reach.shown();
     while let Ok(mut job) = jobs.recv() {
         let link = job.link;
         let counted = count_together(&mut job.calls);
@@ -975,7 +1018,7 @@ fn work(
                 if !crate::tools::browser_control_enabled() {
                     return Some(Err("browser control is disabled in Leadhand's settings".to_string()));
                 }
-                let listed = match browser.call_value("list_tabs", &json!({ "all": true })) {
+                let listed = match reach.browser.call_value("list_tabs", &json!({ "all": true })) {
                     Ok(listed) => listed,
                     Err(error) => return Some(Err(format!("error: {error}"))),
                 };
@@ -985,10 +1028,7 @@ fn work(
                     Ok(found) => found,
                     Err(error) => return Some(Err(error)),
                 };
-                let mut tool = |name: &str, arguments: Value| {
-                    let params = json!({ "name": name, "arguments": arguments });
-                    read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
-                };
+                let mut tool = |name: &str, arguments: Value| reach.tool(name, arguments);
                 let mut done = show_tab(found.id, &mut tool);
                 if let Some((_, chrome)) = front
                     && done.as_ref().is_err_and(|error| error.contains("does not allow automating"))
@@ -998,7 +1038,7 @@ fn work(
                     *reading += 1;
                 }
                 if done.is_ok() {
-                    shown.insert(found.id);
+                    lock(&shown).insert(found.id);
                 }
                 let (at, of) = found.place;
                 return Some(done.map(|_| format!("the person now has tab {at} of {of}, \"{}\", in front (tab_id={})", found.title, found.id)));
@@ -1007,63 +1047,77 @@ fn work(
                 if crate::user_stop::stopped() {
                     return Some(Err(crate::user_stop::STOPPED_TEXT.to_string()));
                 }
-                return Some(close_tabs(&call.args, |args| browser.call(crate::browser::CLOSE_USER_TABS, args)));
+                return Some(close_tabs(&call.args, |args| reach.browser.call(crate::browser::CLOSE_USER_TABS, args)));
             }
             if call.name == "browser_open_tab" && !look_only {
-                return Some(open_tab(&call.args, |name, arguments| {
-                    let params = json!({ "name": name, "arguments": arguments });
-                    read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
-                }));
+                return Some(open_tab(&call.args, |name, arguments| reach.tool(name, arguments)));
             }
             if !hands(look_only, true).any(|hand| hand.name == call.name) {
                 return Some(Err(format!("there is no tool '{}'", call.name)));
+            }
+            if is_escape(call) && !asked_to_close(spoken, Duration::from_millis(800)) {
+                return Some(Err(NOT_ASKED.to_string()));
             }
             Some(prepare(call, *lock(seen), last).and_then(|mut args| {
                 let _pointer = crate::DesktopToolGuard::enter();
                 let _stop = crate::StopCallGuard::enter();
                 let places = places(&call.name, &args);
-                if !places.is_empty() && !crate::user_stop::stopped() && !insists(&asked.take(), &places) {
-                    let choose = name_it(&places, |pid| {
-                        let params = json!({ "name": "get_app_state", "arguments": { "app": pid.to_string() } });
-                        let outline = read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser));
-                        *reading += 1;
-                        match (outline, desktop.as_deref_mut()) {
-                            (Ok(outline), Some(desktop)) => listed(&outline, desktop),
-                            _ => Vec::new(),
+                if !places.is_empty() && !crate::user_stop::stopped() {
+                    let insisted = insists(&asked.take(), &places);
+                    // One that was asked about is taken as it is.
+                    if !insisted || places.len() > 1 {
+                        let choose = name_it(&places, insisted, |pid| {
+                            let outline = reach.whole("get_app_state", json!({ "app": pid.to_string() }));
+                            *reading += 1;
+                            match (outline, reach.desktop.as_deref_mut()) {
+                                (Ok(outline), Some(desktop)) => listed(&outline, desktop),
+                                _ => Vec::new(),
+                            }
+                        });
+                        if let Some(choose) = choose {
+                            asked = Some((places, Instant::now()));
+                            return Err(choose);
                         }
-                    });
-                    if let Some(choose) = choose {
-                        asked = Some((places, Instant::now()));
-                        return Err(choose);
                     }
                 }
-                let scrolled = (call.name == "scroll").then(|| scroll_area(&mut args, desktop.as_deref_mut())).flatten();
+                let not_marked = if marks_things(&call.name) { marks::onto_the_screen(&mut args, &mut reach)? } else { String::new() };
+                // Read by some call for itself since the model was told.
+                let index = args["index"].as_i64();
+                let other = index.is_some_and(|index| reach.page.as_ref().is_some_and(|page| args["tab_id"] == page.tab && page.moved(index)));
+                if other || reach.moved(&call.args) {
+                    return Err(STALE.to_string());
+                }
+                if matches!(call.name.as_str(), "click" | "right_click" | "perform_action")
+                    && let Some(target) = target(&args)
+                    && reach.desktop.as_deref_mut().is_some_and(|desktop| desktop.on_debugging_bar(target))
+                {
+                    return Err(OUR_BAR.to_string());
+                }
+                let scrolled = (call.name == "scroll").then(|| scroll_area(&mut args, reach.desktop.as_deref_mut())).flatten();
                 let before = scrolled.and_then(eyes::glance);
-                let mut run = |args: Value| {
-                    let params = json!({ "name": call.name, "arguments": args });
-                    read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
-                };
                 let result = match call.name.as_str() {
                     // Says which control that was, should it be another
                     // than the one that was meant.
                     "click" => {
                         let id = args["element_id"].as_str().unwrap_or_default().to_string();
-                        let pressed = click(args, run);
-                        match named.get(&id) {
+                        let name = reach.named(&id).cloned();
+                        let pressed = click(args, |args| reach.tool("click", args));
+                        match name {
                             Some(name) => pressed.map(|said| said.replacen(&format!("pressed {id}"), &format!("pressed {id}, {name}"), 1)),
                             None => pressed,
                         }
                     }
-                    "launch_app" => launch(args, |name, args| {
-                        let params = json!({ "name": name, "arguments": args });
-                        read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser))
-                    }),
+                    "launch_app" => launch(args, |name, args| reach.tool(name, args)),
                     // It has stopped after this list, having said that it
                     // was changing tab.
-                    "browser_list_tabs" => run(args).map(|list| list + LISTED),
-                    "browser_read" => run(args),
-                    name if name.starts_with("browser_") => run(args).map(|said| page_ids(&said)),
-                    _ => run(args),
+                    "browser_list_tabs" => reach.tool(&call.name, args).map(|list| list + LISTED),
+                    "browser_read" => reach.tool(&call.name, args),
+                    name if name.starts_with("browser_") => {
+                        let tab = args["tab_id"].as_i64();
+                        reach.tool(name, args).map(|said| page_read(&mut reach, tab, &said))
+                    }
+                    "annotate" => reach.tool("annotate", args).map(|said| said + &not_marked),
+                    name => reach.tool(name, args),
                 }?;
                 match scrolled.zip(before) {
                     Some((area, before)) => seen_to_move(area, &before, result),
@@ -1074,30 +1128,37 @@ fn work(
         let failed = outcomes.iter_mut().find_map(|(call, outcome)| Some((outcome.as_mut().err()?, call)));
         if let Some((error, call)) = failed
             && !crate::user_stop::stopped()
-            && let Some((name, args)) = read_again(call, error)
+            && let Some((name, args)) = read_again(call, error, reach.page.as_ref().map(|page| page.tab))
         {
-            let params = json!({ "name": name, "arguments": args });
-            if let Ok(state) = read_result(&crate::call_tool(&params, desktop.as_deref_mut(), &mut browser)) {
-                let state = if name == "browser_snapshot" { page_ids(&state) } else { state };
+            let tab = args["tab_id"].as_i64();
+            if let Ok(state) = reach.tool(name, args) {
+                let state = if name == "browser_snapshot" { page_read(&mut reach, tab, &state) } else { state };
                 error.push_str(&format!("\n\nThis is how it is now, with new ids. Take the right control from here and go on:\n{state}"));
                 reading += 1;
             }
         }
         for (_, outcome) in &outcomes {
             let (Ok(text) | Err(text)) = outcome;
-            let read = names(text);
-            if !read.is_empty() {
-                named = read;
-            }
+            reach.tell(text);
         }
         done(Done { outcomes, link, reading });
     }
-    if crate::tools::browser_control_enabled() && browser.is_connected() {
-        for tab in shown {
-            // Fails for one that was theirs, or is closed already.
-            let _ = browser.call("release_tab", &json!({ "tab_id": tab }));
-        }
-        let _ = browser.call("close_client_tabs", &json!({}));
+}
+
+/// A page tool's answer as the model gets it, and the controls in it kept.
+fn page_read(reach: &mut Reach, tab: Option<i64>, said: &str) -> String {
+    let text = page_ids(said);
+    if let Some(page) = tab.and_then(|tab| Page::read(tab, &text)) {
+        reach.page = Some(page);
+    }
+    text
+}
+
+/// What a click is aimed at.
+fn target(args: &Value) -> Option<Point> {
+    match args["element_id"].as_str() {
+        Some(id) => crate::element_id(id).ok().map(Point::Element),
+        None => Some(Point::Screen(args["x"].as_f64()?, args["y"].as_f64()?)),
     }
 }
 
@@ -1141,23 +1202,15 @@ fn seen_to_move(area: Rect, before: &RgbaImage, result: String) -> Result<String
     }
 }
 
-/// A tool result's text, cut to what a voice model should have to read.
-fn read_result(result: &Value) -> Result<String, String> {
-    let texts: Vec<&str> =
-        result["content"].as_array().into_iter().flatten().filter_map(|item| item["text"].as_str()).collect();
-    let mut text = texts.join("\n");
-    let count = text.chars().count();
-    if count > MOST_TEXT {
-        let head: String = text.chars().take(HEAD_TEXT).collect();
-        let tail: String = text.chars().skip(count - (MOST_TEXT - HEAD_TEXT)).collect();
-        text = format!("{head}\n… cut here: pass query to read what is missing …\n{tail}");
-    }
-    if result["isError"].as_bool() == Some(true) { Err(text) } else { Ok(text) }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::reach::{cut, whole_result};
     use super::*;
+    use std::collections::HashMap;
+
+    fn read_result(result: &Value) -> Result<String, String> {
+        whole_result(result).map(cut).map_err(cut)
+    }
 
     const FRAME: CaptureFrame = CaptureFrame { x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0 };
 
@@ -1441,6 +1494,9 @@ mod tests {
         assert_eq!(trace(&typed, &Ok("typed 6 characters\n\nstate".into())), "  [type_text element_id=\"e5\" → typed 6 characters]");
         let failed = trace(&call("click", json!({ "element_id": "e5" })), &Err("gone".into()));
         assert_eq!(failed, "  [click element_id=\"e5\" → FAILED: gone]");
+        let marks = json!({ "annotations": [{ "element_id": "p14", "text": "secret" }, { "x": 700, "y": 95.5 }, {}], "clear": ["all"] });
+        let drawn = trace(&call("annotate", marks), &Ok("drew 2 annotations".into()));
+        assert_eq!(drawn, "  [annotate clear=[\"all\"] on p14 (700, 95.5) ? → drew 2 annotations]", "where, but not what they say");
     }
 
     #[test]
@@ -1576,6 +1632,44 @@ mod tests {
         assert!(beside(&controls, (1000.0, 400.0), 1.0, 8).is_empty(), "a picture in the page has no control there");
     }
 
+    // Ten marks for the settings of a page, all by eye: nine were in the
+    // empty space beside the panel, on the toolbar and on the debugging bar.
+    #[test]
+    fn several_things_at_once_are_not_placed_by_eye_where_controls_are_listed() {
+        let row = |id: u32, y: f64| Listed { id, line: format!("Button \"Voce {id}\""), rect: Rect::sized(1200.0, y, 90.0, 30.0) };
+        let controls: Vec<Listed> = (1..=4).map(|id| row(id, f64::from(id) * 60.0)).collect();
+        let ask = |places: &[(f64, f64)], insisted: bool| choose(places, insisted, &controls, |_| true);
+        let empty = [(1700.0, 100.0), (1700.0, 700.0), (1700.0, 900.0)];
+        let said = ask(&empty, false).unwrap();
+        assert!(said.contains("e1 Button \"Voce 1\"") && said.contains("e4 ") && said.contains("p ids"), "{said}");
+        assert_eq!(ask(&empty, true), None, "a picture has no controls: asked about once");
+        let beside = [(1340.0, 75.0), (1700.0, 700.0)];
+        assert!(ask(&beside, false).is_some() && ask(&beside, true).is_some(), "however often it insists");
+        // One thing alone may be meant as it is.
+        assert!(ask(&beside[..1], false).unwrap().contains("choose first") && ask(&beside[..1], true).is_none());
+        assert!(choose(&empty, false, &[], |_| true).is_none(), "an app that lists nothing");
+    }
+
+    #[test]
+    fn escape_is_pressed_only_when_the_person_asked() {
+        for (name, key) in [("press_key", "escape"), ("press_key", "Esc"), ("browser_press_key", " Escape ")] {
+            assert!(is_escape(&call(name, json!({ "key": key, "modifiers": [] }))), "{name} {key}");
+        }
+        assert!(!is_escape(&call("press_key", json!({ "key": "return" }))));
+        assert!(!is_escape(&call("press_key", json!({ "key": "escape", "modifiers": ["ctrl"] }))), "the Start menu");
+        let spoken = Arc::new(Mutex::new(Spoken::default()));
+        lock(&spoken).heard("Annota tutte le impostazioni");
+        assert!(!asked_to_close(&spoken, Duration::ZERO));
+        // Written down only after the call has come.
+        let late = Arc::clone(&spoken);
+        let writing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            lock(&late).heard(" e chiudi il pannello");
+        });
+        assert!(asked_to_close(&spoken, Duration::from_secs(5)));
+        writing.join().unwrap();
+    }
+
     #[test]
     fn only_a_place_without_an_element_is_asked_about_and_only_once() {
         assert_eq!(places("click", &json!({ "x": 5, "y": 6 })), [(5.0, 6.0)]);
@@ -1584,11 +1678,78 @@ mod tests {
         let drawn = json!({ "annotations": [{ "kind": "circle", "x": 1, "y": 2 }, { "kind": "circle", "x": 300, "y": 4 }] });
         let two = places("annotate", &drawn);
         assert_eq!(two, [(1.0, 2.0), (300.0, 4.0)]);
-        // With an id among them the app was read, and the rest is what it does not list.
-        assert!(places("annotate", &json!({ "annotations": [{ "element_id": "e1" }, { "x": 1, "y": 2 }] })).is_empty());
+        // An id on one is no excuse for the others.
+        assert_eq!(places("annotate", &json!({ "annotations": [{ "element_id": "e1", "x": 9, "y": 9 }, { "x": 1, "y": 2 }] })), [(1.0, 2.0)]);
         let asked = Some((two.clone(), Instant::now()));
         assert!(insists(&asked, &two) && insists(&asked, &[(10.0, 12.0)]));
         assert!(!insists(&asked, &[(150.0, 4.0)]) && !insists(&None, &two));
+    }
+
+    /// The session that went wrong, on a real Chrome: shows a tab that is not
+    /// this program's, reads it, runs the clicks in `CLICKS` (labels, by `|`),
+    /// marks every control of the page by its p id, saves the screen to `OUT`
+    /// and ends. Point `COMPUTER_USE_BRIDGE_SOCKET` at a throwaway Chrome's
+    /// bridge, with the page in the tab called `TITLE`:
+    /// cargo test -- --ignored a_real_page_is_marked --nocapture
+    #[test]
+    #[ignore = "acts on a real Chrome"]
+    fn a_real_page_is_marked_control_by_control() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        assert!(!var("COMPUTER_USE_BRIDGE_SOCKET").is_empty(), "not on the person's own Chrome");
+        let (told, answers) = channel::<Done>();
+        let (jobs, thread, _leaving) = start(false, Default::default(), Default::default(), Default::default(), move |done| {
+            let _ = told.send(done);
+        });
+        let mut reading = 0;
+        let mut ask = |name: &str, args: Value| {
+            jobs.send(Job { calls: vec![call(name, args)], link: 1, reading }).unwrap();
+            let done = answers.recv_timeout(Duration::from_secs(40)).unwrap();
+            reading = done.reading;
+            let (call, outcome) = done.outcomes.into_iter().next().unwrap();
+            println!("{}", trace(&call, &outcome));
+            outcome
+        };
+        // The extension joins a moment after the start.
+        let until = Instant::now() + Duration::from_secs(15);
+        while ask("browser_show_tab", json!({ "title": var("TITLE") })).is_err() {
+            assert!(Instant::now() < until, "no such tab");
+            thread::sleep(Duration::from_millis(500));
+        }
+        let front = ask("browser_show_tab", json!({ "title": var("TITLE") })).unwrap();
+        let tab: i64 = front.rsplit("tab_id=").next().unwrap().trim_end_matches(')').parse().unwrap();
+        let mut page = ask("browser_snapshot", json!({ "tab_id": tab })).expect("their tab, taken over");
+        for label in var("CLICKS").split('|').filter(|label| !label.is_empty()) {
+            let line = page.lines().find(|line| line.contains(&format!("\"{label}\""))).unwrap_or_else(|| panic!("no {label} in {page}"));
+            let id = line.split(['[', ']']).nth(1).unwrap().to_string();
+            page = ask("browser_click", json!({ "tab_id": tab, "index": id })).unwrap();
+        }
+        thread::sleep(Duration::from_millis(1200));
+        let window = ask("get_app_state", json!({ "app": chrome_in_front().unwrap().1.to_string() })).unwrap();
+        assert!(!window.contains("Leadhand\" ha"), "the bar is left out");
+        assert!(ask("press_key", json!({ "key": "escape" })).unwrap_err().contains("did not ask"));
+        let controls: Vec<(&str, &str)> = page.lines().filter_map(|line| line.strip_prefix("  [")?.split_once("] ")).collect();
+        let marks: Vec<Value> = controls
+            .iter()
+            .take(20)
+            .map(|(id, line)| json!({ "kind": "circle", "element_id": id, "text": line.split('"').nth(1).unwrap_or("?") }))
+            .collect();
+        let began = Instant::now();
+        let drawn = ask("annotate", json!({ "annotations": marks }));
+        println!("{:?}\n{}", began.elapsed(), drawn.as_ref().unwrap_or_else(|error| error));
+        thread::sleep(Duration::from_millis(1500));
+        if !var("OUT").is_empty() {
+            let mut desktop = crate::platform::backend().unwrap();
+            let shot = json!({ "name": "screenshot", "arguments": { "display": 0, "annotations": true, "max_width": 1920 } });
+            let shot = crate::call_tool(&shot, Some(desktop.as_mut()), &mut BrowserBridge::inert());
+            let image = shot["content"].as_array().unwrap().iter().find_map(|part| part["data"].as_str()).expect("a picture");
+            use base64::Engine as _;
+            std::fs::write(var("OUT"), base64::engine::general_purpose::STANDARD.decode(image).unwrap()).unwrap();
+        }
+        drop(jobs);
+        let began = Instant::now();
+        thread.unwrap().join().unwrap();
+        println!("let go in {:?}", began.elapsed());
+        assert!(drawn.is_ok());
     }
 
     /// Asks about a place in the window in front of this PC:
@@ -1602,7 +1763,7 @@ mod tests {
         let mut desktop = crate::platform::backend().unwrap();
         let mut browser = crate::browser::BrowserBridge::inert();
         let began = Instant::now();
-        let choose = name_it(&[place], |pid| {
+        let choose = name_it(&[place], false, |pid| {
             let params = json!({ "name": "get_app_state", "arguments": { "app": pid.to_string() } });
             let outline = read_result(&crate::call_tool(&params, Some(&mut *desktop), &mut browser)).unwrap();
             listed(&outline, &mut *desktop)
@@ -1637,9 +1798,14 @@ mod tests {
         let window = prepare(&call("browser_click", json!({ "tab_id": 5, "index": "e4" })), None, false).unwrap_err();
         assert!(window.contains("start with p"), "{window}");
         let drawn = call("annotate", json!({ "annotations": [{ "kind": "circle", "element_id": "p4" }] }));
-        let error = prepare(&drawn, None, false).unwrap_err();
+        assert_eq!(prepare(&drawn, None, false).unwrap(), drawn.args, "to mark it, the page's will do");
+        assert!(prepare(&call("point_at", json!({ "element_id": "p4" })), None, false).is_ok());
+        let gone = format!("not done: p4 is no longer on the page as it was; {PAGE_IDS}");
+        assert_eq!(read_again(&drawn, &gone, Some(5)), Some(("browser_snapshot", json!({ "tab_id": 5 }))));
+        let pressed = call("click", json!({ "element_id": "p4" }));
+        let error = prepare(&pressed, None, false).unwrap_err();
         assert!(error.contains("starts with e"), "{error}");
-        assert_eq!(read_again(&drawn, &error), Some(("get_app_state", json!({ "app": "frontmost" }))));
+        assert_eq!(read_again(&pressed, &error, Some(5)), Some(("get_app_state", json!({ "app": "frontmost" }))));
         assert!(prepare(&call("click", json!({ "element_id": "e4" })), None, false).is_ok());
     }
 
@@ -1647,24 +1813,16 @@ mod tests {
     fn old_ids_bring_the_state_as_it_is_now_and_other_failures_do_not() {
         let page = call("browser_click", json!({ "tab_id": 5, "index": "p77" }));
         let gone = "error: element 77 is no longer on the page";
-        assert_eq!(read_again(&page, gone), Some(("browser_snapshot", json!({ "tab_id": 5 }))));
-        assert_eq!(read_again(&page, STALE).unwrap().0, "browser_snapshot");
+        assert_eq!(read_again(&page, gone, None), Some(("browser_snapshot", json!({ "tab_id": 5 }))));
+        assert_eq!(read_again(&page, STALE, None).unwrap().0, "browser_snapshot");
         let window = call("annotate", json!({}));
-        assert_eq!(read_again(&window, "error: e15 changed since get_app_state (was …)").unwrap().0, "get_app_state");
-        assert_eq!(read_again(&window, "error: annotate draws on Windows only"), None);
-        assert_eq!(read_again(&page, crate::user_stop::STOPPED_TEXT), None);
-        let named = names("9736 (pid 9736)\n  [e4] Button \"Indietro\"\n    [e15] Button \"Luca\"\n  [p4] button");
+        assert_eq!(read_again(&window, "error: e15 changed since get_app_state (was …)", None).unwrap().0, "get_app_state");
+        assert_eq!(read_again(&window, "error: annotate draws on Windows only", None), None);
+        assert_eq!(read_again(&page, crate::user_stop::STOPPED_TEXT, None), None);
+        for no in [NOT_ASKED, OUR_BAR] {
+            assert_eq!(read_again(&window, no, Some(5)), None, "nothing to look up: {no}");
+        }
+        let named: HashMap<String, String> = super::super::reach::names("9736 (pid 9736)\n  [e4] Button \"Indietro\"\n    [e15] Button \"Luca\"\n  [p4] button");
         assert_eq!((named["e4"].as_str(), named.len()), ("Button \"Indietro\"", 2));
-    }
-
-    #[test]
-    fn results_are_text_and_not_too_much_of_it() {
-        assert_eq!(read_result(&crate::text_result("done", false)), Ok("done".into()));
-        assert_eq!(read_result(&crate::text_result("error: no", true)), Err("error: no".into()));
-        let long = read_result(&crate::text_result("è".repeat(MOST_TEXT + 5), false)).unwrap();
-        assert!(long.contains("cut here") && long.chars().count() < MOST_TEXT + 100);
-        let dialog = format!("window\n{}\ndialog", "x\n".repeat(MOST_TEXT));
-        let long = read_result(&crate::text_result(dialog, false)).unwrap();
-        assert!(long.starts_with("window") && long.ends_with("dialog"), "a dialog is listed last");
     }
 }
