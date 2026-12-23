@@ -519,6 +519,36 @@ try {
     assert.ok(!/Airport|Background/.test(closing.empty), "the note counts controls, it never quotes them");
     console.log("PASS a fading-out menu is hidden, and an empty snapshot says what it left out");
 
+    // A person watching saw the control react first and the finger come to it
+    // afterwards. By the time of the press it is there, and down.
+    const paintCode = source.slice(source.indexOf("async function clickAt("), source.indexOf("async function hideCursor("));
+    const pressCode = source.slice(source.indexOf("async function pressAt("), source.indexOf("\nasync function typeText("));
+    const clickAt = vm.runInNewContext(paintCode + pressCode + "; clickAt", {
+      send: (_tab, method, params) => command(method, params), markTab: async () => {}, setTimeout,
+      chrome: { runtime: { getURL: () => "data:image/gif;base64,R0lGODlhAQABAAAAACw=" } },
+    });
+    const here = await command("Target.getTargetInfo", {});
+    await command("Target.activateTarget", { targetId: here.targetInfo.targetId });
+    await set('<button style="position:fixed;left:40px;top:40px;width:80px;height:40px">One</button><button style="position:fixed;left:500px;top:300px;width:80px;height:40px">Two</button>');
+    await evaluate(`window.presses = []; document.body.onpointerdown = (e) => {
+      const hand = document.getElementById('__munimAgentCursor');
+      const at = new DOMMatrix(getComputedStyle(hand).transform);
+      const scale = new DOMMatrix(getComputedStyle(hand.querySelector('img')).transform).a;
+      presses.push({ on: e.target.textContent, off: Math.hypot(at.e + 56 - e.clientX, at.f + 56 - e.clientY), scale, waves: hand.querySelectorAll('div').length });
+    }; true`);
+    const plain = { count: 1, button: "left", mask: 1, plain: true };
+    for (const [x, y] of [[80, 60], [540, 320], [540, 320]]) {
+      const began = Date.now();
+      assert.equal((await clickAt(1, x, y, plain)).cursor.ok, true);
+      assert.ok(Date.now() - began < 600, "the finger holds the click up for " + (Date.now() - began) + " ms");
+    }
+    const presses = await evaluate("presses");
+    assert.deepEqual(presses.map((press) => press.on), ["One", "Two", "Two"]);
+    for (const press of presses) assert.ok(press.off < 1 && press.scale < 0.95 && press.waves === 2, JSON.stringify(press));
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(await evaluate("document.querySelectorAll('#__munimAgentCursor div').length"), 0, "the waves are taken away");
+    console.log("PASS the finger is there and down when a click is made, and waves run out from it");
+
     // #54: Backspace checks the field changed, and deletes itself when Chrome
     // did not (a background tab runs the page's handlers but not the edit).
     const editStart = source.indexOf("const EDIT_PROBE_JS =");

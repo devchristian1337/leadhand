@@ -11,6 +11,7 @@
 //!   catches up while the action is already running.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speed {
@@ -66,18 +67,31 @@ impl Speed {
     }
 }
 
-static SPEED: OnceLock<Speed> = OnceLock::new();
-
 /// The pace this process runs at, read once.
 pub fn current() -> Speed {
+    static SPEED: OnceLock<Speed> = OnceLock::new();
     *SPEED.get_or_init(|| Speed::parse(crate::identity::env_var("SPEED").as_deref()))
 }
 
-/// Run at this pace unless the setting names one. For the start of a process:
-/// once a pace is in use it stays.
+/// Whether somebody watches every action, as in a voice session.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn prefer(speed: Speed) {
-    let _ = SPEED.set(crate::identity::env_var("SPEED").map_or(speed, |set| Speed::parse(Some(&set))));
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn watched() {
+    WATCHED.store(true, Ordering::SeqCst);
+}
+
+/// Whether a press waits until the pointer is there and its finger is down,
+/// also where the control needs no pointer: for a person watching, who would
+/// else see the control react first and the pointer come to it afterwards.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn shows_presses() -> bool {
+    match current() {
+        Speed::Smooth => true,
+        Speed::Fast => WATCHED.load(Ordering::SeqCst),
+        Speed::Fastest => false,
+    }
 }
 
 #[cfg(test)]

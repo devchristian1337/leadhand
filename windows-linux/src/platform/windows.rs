@@ -903,15 +903,15 @@ impl WindowsDesktop {
     fn press_through_patterns(&self, id: u32, element: &UIElement, window: HWND, minimized: bool) -> Option<String> {
         if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
             // Show the agent pointer heading there. Invoke needs no pointer,
-            // so its flight is only a visual and is not waited for, except at
-            // `smooth`: that pace is for a person watching, who should see the
-            // pointer arrive before the control reacts.
+            // so its flight is only a visual and is not waited for, except
+            // for a person watching, who should see the finger press before
+            // the control reacts.
             if !minimized && let Ok((x, y)) = Self::center(element) {
                 self.aim_pointer(id, element, window, x, y);
-                if crate::speed::current() == crate::speed::Speed::Smooth {
+                if crate::speed::shows_presses() {
                     AgentCursor::shared().press(x, y);
                 } else {
-                    AgentCursor::shared().glide(x, y);
+                    AgentCursor::shared().press_behind(x, y);
                 }
             }
             if invoke.invoke().is_ok() {

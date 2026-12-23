@@ -1037,7 +1037,7 @@ test("a click index that is not a plain number never reaches the page as script"
  * real input sent and whether the press was played as page events.
  */
 function playClick({ found, hover = true, press = true, gone = false }) {
-  const log = { input: [], pageEvents: 0, hoverChecks: 0 };
+  const log = { input: [], pageEvents: 0, hoverChecks: 0, inputBeforeHand: null };
   let probes = 0;
   // `hover` may list what each hover check sees, in turn.
   const hovers = Array.isArray(hover) ? hover : [hover];
@@ -1048,6 +1048,7 @@ function playClick({ found, hover = true, press = true, gone = false }) {
       return {};
     }
     const expression = params.expression ?? "";
+    if (expression.includes("__munimAgentCursor")) log.inputBeforeHand ??= log.input.length;
     if (expression.includes("scrollIntoView")) return { result: { value: { ok: true, tag: "div", label: "More", x: 5, y: 6, ...found } } };
     if (expression.includes("window.__cuClickProbe")) {
       if (expression.includes("probe.seen.hover")) {
@@ -1071,6 +1072,7 @@ test("a click in a shown tab is a real press once the hover reached the element"
   const log = playClick({ found: { reachable: true } });
   const result = await callAndWait("click", { tabId: pageTab, index: 4 });
   assert.deepEqual(log.input, ["mouseMoved", "mousePressed", "mouseReleased"]);
+  assert.equal(log.inputBeforeHand, 0, "the hand gets there before the click, not after it");
   assert.equal(log.pageEvents, 0, "the press was played twice");
   assert.equal(result.route, "input");
   assert.equal(result.target, '[4] div "More"');

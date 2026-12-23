@@ -3,7 +3,8 @@
 //! Flies like `macos/Sources/AgentCursor.swift`:
 //! curved Bezier flight, fade in and out. The pointer itself is a pixel-art
 //! hand (see `cursor_rgba`), drawn upright with no glow; the macOS arrow turns
-//! with its flight. No click ring. Disabled with `COMPUTER_USE_AGENT_CURSOR=0`.
+//! with its flight. On a press the finger dips and waves run out from its tip
+//! (`draw_waves`). Disabled with `COMPUTER_USE_AGENT_CURSOR=0`.
 //!
 //! Fade is driven by Computer Use `tools/call` activity (see
 //! `note_desktop_tool_*`), not a wall-clock idle after the last move.
@@ -56,7 +57,7 @@ const WM_AGENT_LABEL: u32 = WM_USER + 43;
 const WM_AGENT_REST: u32 = WM_USER + 44;
 /// How long the pointer is left alone once it has landed, whatever happens to
 /// what it is on: a press that closes its own target is still seen landing.
-const DWELL: Duration = Duration::from_millis(500);
+const DWELL: Duration = Duration::from_millis(650);
 /// How long the pointer that did a scroll stays where the scrolling was done.
 const SCROLL_DWELL: Duration = Duration::from_millis(1200);
 /// Brief grace after the last desktop tools/call before fading — cancelled if
@@ -65,8 +66,26 @@ const DEFAULT_TASK_FADE: Duration = Duration::from_secs(8);
 const FADE_OUT_MS: f64 = 350.0;
 const FADE_IN_MS: f64 = 500.0;
 const TICK_MS: u32 = 16; // ~60fps
+/// The same for a pointer that comes up to press at once.
+const PRESS_FADE_IN_MS: f64 = 110.0;
+/// A press, in seconds from the landing: the finger is down after `DIP`, which
+/// is when the click is made and the first wave starts, and up after `RISE`
+/// more. The second wave follows the first by `WAVE_GAP`.
+const DIP: f64 = 0.07;
+const RISE: f64 = 0.15;
+const WAVE: f64 = 0.42;
+const WAVE_GAP: f64 = 0.11;
+/// How far a wave gets from the fingertip.
+const WAVE_REACH: f64 = 26.0;
+/// How much of its size the hand loses while the finger is down.
+const DIPPED: f64 = 0.18;
+/// How much later than expected the finger may be down before the click is
+/// made without it: the pointer is only a visual.
+const PRESS_LATE: Duration = Duration::from_millis(150);
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// Goes up each time the finger is down.
+static FINGER_DOWN: AtomicU64 = AtomicU64::new(0);
 static HWND_PTR: AtomicIsize = AtomicIsize::new(0);
 static CURSOR: OnceLock<AgentCursor> = OnceLock::new();
 static LAST_POINT: Mutex<Option<(f64, f64)>> = Mutex::new(None);
@@ -154,7 +173,14 @@ impl AgentCursor {
     /// Non-blocking hop for mid-drag visuals (must not sleep while a button is down).
     pub fn glide(&self, x: f64, y: f64) {
         if ENABLED.load(Ordering::Relaxed) {
-            move_no_wait(x, y);
+            move_no_wait(x, y, false);
+        }
+    }
+
+    /// A press that is made without waiting for the pointer to show it.
+    pub fn press_behind(&self, x: f64, y: f64) {
+        if ENABLED.load(Ordering::Relaxed) {
+            move_no_wait(x, y, true);
         }
     }
 
@@ -362,6 +388,7 @@ fn move_and_wait_keeping_caption(x: f64, y: f64, press: bool) {
         (micros, from)
     };
     let unseen = rest(x, y, from);
+    let pressed = FINGER_DOWN.load(Ordering::SeqCst);
     post(
         if press {
             WM_AGENT_PRESS
@@ -374,17 +401,24 @@ fn move_and_wait_keeping_caption(x: f64, y: f64, press: bool) {
     if unseen {
         post_with(WM_AGENT_REST, 1, 0.0, 0.0);
     }
+    if press && !unseen && crate::speed::shows_presses() {
+        let until = Instant::now() + Duration::from_micros(wait) + Duration::from_secs_f64(DIP) + PRESS_LATE;
+        while FINGER_DOWN.load(Ordering::SeqCst) == pressed && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        return;
+    }
     if wait > 0 {
         thread::sleep(Duration::from_micros(wait));
     }
 }
 
 /// Fire-and-forget move for mid-drag hops — never blocks with the button held.
-fn move_no_wait(x: f64, y: f64) {
+fn move_no_wait(x: f64, y: f64, press: bool) {
     drop_caption();
     let from = LAST_POINT.lock().ok().and_then(|mut last| last.replace((x, y)));
     let unseen = rest(x, y, from.filter(|_| !VEILED.load(Ordering::SeqCst)));
-    post(WM_AGENT_MOVE, x, y);
+    post(if press { WM_AGENT_PRESS } else { WM_AGENT_MOVE }, x, y);
     if unseen {
         post_with(WM_AGENT_REST, 1, 0.0, 0.0);
     }
@@ -639,6 +673,13 @@ struct Anim {
     /// Off screen until the watcher says its spot shows again (`WM_AGENT_REST`):
     /// still the pointer, with its caption, just not drawn.
     veiled: bool,
+    /// It is on its way to press.
+    press_due: bool,
+    /// Seconds since it landed to press; None when no press is shown.
+    press: Option<f64>,
+    fade_in_ms: f64,
+    /// When the last frame was drawn: the timer's ticks are not 16 ms apart.
+    drawn: Option<Instant>,
 }
 
 impl Anim {
@@ -661,6 +702,10 @@ impl Anim {
             fading: false,
             visible: false,
             veiled: false,
+            press_due: false,
+            press: None,
+            fade_in_ms: FADE_IN_MS,
+            drawn: None,
         }
     }
 }
@@ -1224,9 +1269,13 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
+fn begin(state: &mut Anim, x: f64, y: f64, pressing: bool) {
     state.target = (x, y);
     state.veiled = false;
+    state.press_due = pressing;
+    state.press = None;
+    // The time it stood still is no part of this movement.
+    state.drawn = None;
     let fresh = state.current.is_none() || !state.visible || state.alpha < 0.05;
     if fresh {
         state.current = Some((x, y));
@@ -1235,6 +1284,7 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
         state.tilt = 0.0;
         // Fade in — never pop to full opacity.
         state.alpha = 0.0;
+        state.fade_in_ms = if pressing { PRESS_FADE_IN_MS } else { FADE_IN_MS };
         state.fading = false;
         state.visible = true;
         return;
@@ -1332,9 +1382,12 @@ unsafe fn ensure_shown(hwnd: HWND, state: &Anim) {
 /// Returns false when the animation can sleep (timer may stop).
 unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool {
     let mut busy = false;
+    // A thread held up for a moment does not make the pointer jump.
+    let dt = state.drawn.replace(Instant::now()).map_or(0.0, |drawn| drawn.elapsed().as_secs_f64()).clamp(0.001, 0.05);
+    let passed_ms = dt * 1000.0;
 
     if state.fading {
-        state.alpha = (state.alpha - (TICK_MS as f64) / FADE_OUT_MS).max(0.0);
+        state.alpha = (state.alpha - passed_ms / FADE_OUT_MS).max(0.0);
         busy = state.alpha > 0.0;
         if state.alpha <= 0.0 {
             state.visible = false;
@@ -1349,7 +1402,7 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
     } else if state.veiled {
         // Off screen until its spot shows again: faded out, then kept as it
         // is with the timer stopped.
-        state.alpha = (state.alpha - (TICK_MS as f64) / FADE_OUT_MS).max(0.0);
+        state.alpha = (state.alpha - passed_ms / FADE_OUT_MS).max(0.0);
         if state.alpha <= 0.0 {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1360,13 +1413,12 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
         busy = true;
     } else if state.visible && state.alpha < 1.0 {
         // Fade in on first appear (and after a prior fade-out).
-        state.alpha = (state.alpha + (TICK_MS as f64) / FADE_IN_MS).min(1.0);
+        state.alpha = (state.alpha + passed_ms / state.fade_in_ms).min(1.0);
         busy = true;
     }
 
     if let Some(mut cur) = state.current {
         if state.path_active {
-            let dt = TICK_MS as f64 / 1000.0;
             state.path_elapsed += dt;
             let u = (state.path_elapsed / state.path_duration.max(0.001)).min(1.0);
             let t = u * u * (3.0 - 2.0 * u);
@@ -1435,6 +1487,17 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
                 );
             }
         }
+    }
+
+    if let Some(since) = state.press {
+        let now = since + dt;
+        if since < DIP && now >= DIP {
+            FINGER_DOWN.fetch_add(1, Ordering::SeqCst);
+        }
+        state.press = (now < DIP + WAVE_GAP + WAVE).then_some(now);
+    } else if state.press_due && !state.path_active && state.alpha >= 0.9 {
+        state.press_due = false;
+        state.press = Some(0.0);
     }
 
     if state.visible && state.alpha > 0.05 {
@@ -1558,11 +1621,48 @@ fn put_px(buf: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
     buf[i + 3] = out_a.min(255) as u8;
 }
 
-unsafe fn render(fb: &mut Framebuf, _state: &Anim) {
+unsafe fn render(fb: &mut Framebuf, state: &Anim) {
     let len = (SIDE * SIDE * 4) as usize;
     let buf = unsafe { std::slice::from_raw_parts_mut(fb.bits, len) };
+    draw(buf, state.press);
+}
+
+/// One frame: the hand, and what a press this long ago still shows.
+fn draw(buf: &mut [u8], press: Option<f64>) {
     buf.fill(0);
-    blit_cursor_png(buf);
+    if let Some(since) = press {
+        draw_waves(buf, since);
+    }
+    blit_cursor_png(buf, 1.0 - DIPPED * press.map_or(0.0, dip));
+}
+
+/// How far the finger is down, 0 to 1.
+fn dip(since: f64) -> f64 {
+    let down = if since < DIP { since / DIP } else { 1.0 - (since - DIP) / RISE };
+    let down = down.clamp(0.0, 1.0);
+    down * down * (3.0 - 2.0 * down)
+}
+
+/// Two thin rings that run out from the fingertip and fade: a light touch, in
+/// a grey that shows on a dark window and on a white one.
+fn draw_waves(buf: &mut [u8], since: f64) {
+    for start in [DIP, DIP + WAVE_GAP] {
+        let age = (since - start) / WAVE;
+        if !(0.0..1.0).contains(&age) {
+            continue;
+        }
+        let out = 1.0 - (1.0 - age).powi(3);
+        let fade = 0.8 * (1.0 - age * age);
+        let radius = 4.0 + (WAVE_REACH - 4.0) * out;
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let from = (f64::from(x) + 0.5 - HOTSPOT).hypot(f64::from(y) + 0.5 - HOTSPOT);
+                let off = (from - radius).abs();
+                let line = (0.6 - off + 0.5).clamp(0.0, 1.0);
+                put_px(buf, x, y, 140, 140, 140, (line * fade * 255.0).round() as u8);
+            }
+        }
+    }
 }
 
 /// The pointer's artwork: "Bold Cartoon Pixel - Link" by JosiElPro, released
@@ -1587,18 +1687,110 @@ fn cursor_rgba() -> &'static [(u8, u8, u8, u8)] {
     })
 }
 
-/// Copy the hand onto the frame as it is: upright and unscaled, so the pixel
-/// art stays crisp. Its fingertip is the sprite's centre, the window's hotspot.
-fn blit_cursor_png(buf: &mut [u8]) {
-    for (index, &(r, g, b, a)) in cursor_rgba().iter().enumerate() {
-        let index = index as i32;
-        put_px(buf, index % SIDE, index / SIDE, r, g, b, a);
+/// Copy the hand onto the frame, upright. At rest it is unscaled, so the pixel
+/// art stays crisp; a finger going down draws it a little smaller for a
+/// moment. Its fingertip is the sprite's centre, the window's hotspot, and
+/// stays where it is.
+fn blit_cursor_png(buf: &mut [u8], scale: f64) {
+    let hand = cursor_rgba();
+    let source = |at: i32| ((f64::from(at) + 0.5 - HOTSPOT) / scale + HOTSPOT).floor() as i32;
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let (from_x, from_y) = (source(x), source(y));
+            if (0..SIDE).contains(&from_x) && (0..SIDE).contains(&from_y) {
+                let (r, g, b, a) = hand[(from_y * SIDE + from_x) as usize];
+                put_px(buf, x, y, r, g, b, a);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::caption_origin;
+    use super::*;
+
+    /// A landing at the clock's pace, without a window.
+    #[test]
+    fn a_press_dips_the_finger_and_sends_out_waves() {
+        let frame = |press: Option<f64>| {
+            let mut buf = vec![0; (SIDE * SIDE * 4) as usize];
+            draw(&mut buf, press);
+            buf
+        };
+        let rest = frame(None);
+        for (pixel, &(_, _, _, a)) in rest.chunks_exact(4).zip(cursor_rgba()) {
+            assert_eq!(pixel[3], a, "at rest it is the artwork as it is");
+        }
+        assert_eq!((dip(0.0), dip(DIP), dip(DIP + RISE)), (0.0, 1.0, 0.0));
+        assert_ne!(frame(Some(DIP)), rest);
+        // How far left of the fingertip anything is drawn: the hand is not.
+        let reach = |press: f64| {
+            let row = (HOTSPOT as i32 * SIDE * 4) as usize;
+            let buf = frame(Some(press));
+            (0..HOTSPOT as usize).find(|x| buf[row + x * 4 + 3] > 0).map_or(0, |x| HOTSPOT as usize - x)
+        };
+        assert!(reach(DIP + 0.05) < reach(DIP + 0.15) && reach(DIP + 0.15) < reach(DIP + 0.3), "it runs out");
+        for press in 0..60 {
+            let buf = frame(Some(f64::from(press) / 100.0));
+            let edge = |at: i32| at == 0 || at == SIDE - 1;
+            let cut = (0..SIDE * SIDE).any(|i| (edge(i % SIDE) || edge(i / SIDE)) && buf[(i * 4 + 3) as usize] > 0);
+            assert!(!cut, "cut off at the window's edge after {press} cs");
+        }
+        assert_eq!(frame(Some(DIP + WAVE_GAP + WAVE)), rest);
+    }
+
+    /// Shows three presses on this screen, without clicking anything, and says
+    /// how long each would have held the click up; OUT gets a picture of one:
+    /// OUT=press.png cargo test -- --ignored a_press_is_waited_for --nocapture
+    #[test]
+    #[ignore = "draws on this screen"]
+    fn a_press_is_waited_for_only_when_somebody_watches() {
+        let cursor = AgentCursor::shared();
+        let mut took = |x: f64, y: f64, press: fn(&AgentCursor, f64, f64)| {
+            let (began, before) = (Instant::now(), FINGER_DOWN.load(Ordering::SeqCst));
+            press(cursor, x, y);
+            (began.elapsed(), FINGER_DOWN.load(Ordering::SeqCst) > before)
+        };
+        let (behind, _) = took(300.0, 300.0, AgentCursor::press_behind);
+        assert!(behind < Duration::from_millis(20), "{behind:?}");
+        thread::sleep(Duration::from_millis(900));
+        crate::speed::watched();
+        for (x, y) in [(900.0, 500.0), (960.0, 520.0), (960.0, 520.0)] {
+            let (held, down) = took(x, y, AgentCursor::press);
+            println!("held for {} ms", held.as_millis());
+            assert!(down && held < Duration::from_millis(420), "{held:?}, finger down: {down}");
+        }
+        thread::sleep(Duration::from_millis(170));
+        if let Ok(out) = std::env::var("OUT") {
+            let shot = xcap::Monitor::all().unwrap()[0].capture_image().unwrap();
+            image::imageops::crop_imm(&shot, 880, 440, 160, 160).to_image().save(out).unwrap();
+        }
+        thread::sleep(Duration::from_millis(500));
+        cursor.hide();
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    /// Writes a press as a strip of frames, on white and on dark, to look at:
+    /// OUT=strip.png cargo test -- --ignored a_press_to_look_at
+    #[test]
+    #[ignore = "writes a picture"]
+    fn a_press_to_look_at() {
+        let times = [0.0, 0.035, 0.07, 0.12, 0.18, 0.25, 0.33, 0.42, 0.52];
+        let side = SIDE as u32;
+        let mut strip = image::RgbaImage::new(side * times.len() as u32, side * 2);
+        for (at, since) in times.iter().enumerate() {
+            let mut buf = vec![0; (SIDE * SIDE * 4) as usize];
+            draw(&mut buf, Some(*since));
+            for (row, ground) in [255u32, 32].into_iter().enumerate() {
+                for (i, px) in buf.chunks_exact(4).enumerate() {
+                    let over = |c: u8| (u32::from(c) + ground * (255 - u32::from(px[3])) / 255).min(255) as u8;
+                    let (x, y) = (i as u32 % side + at as u32 * side, i as u32 / side + row as u32 * side);
+                    strip.put_pixel(x, y, image::Rgba([over(px[2]), over(px[1]), over(px[0]), 255]));
+                }
+            }
+        }
+        strip.save(std::env::var("OUT").expect("OUT")).unwrap();
+    }
 
     const DISPLAY: Option<(i32, i32, i32, i32)> = Some((0, 0, 1920, 1040));
 

@@ -2458,7 +2458,7 @@ async function dialogSnapshot(tabId, dialog, offset, limit) {
 
 async function clickAt(tabId, x, y, how = clickHow({})) {
   // Show the same agent pointer the desktop overlay uses, painted into the page.
-  const cursor = await paintCursor(tabId, x, y);
+  const cursor = await paintCursor(tabId, x, y, true);
   // A hover first, then press/release carrying the button bitmask. Single-page
   // apps route clicks through pointer/hover handlers, and without the leading
   // mouseMoved (or with buttons unset) the press lands on nothing.
@@ -2489,18 +2489,19 @@ async function clickAt(tabId, x, y, how = clickHow({})) {
 /// The overlay asset is the 2x render (224px shown at 112 CSS px) so it stays as
 /// crisp as the desktop panel on Retina/HiDPI displays; the 1x file is kept for
 /// the tab favicon.
-/// Motion mirrors the desktop overlay: slow fade-in, cubic flight with tip
-/// following path tangent, and fade-out after Computer Use tools stop (not a
-/// short idle after the last pixel move).
+/// Motion mirrors the desktop overlay: a short fade-in, cubic flight, and
+/// fade-out after Computer Use tools stop (not a short idle after the last
+/// pixel move). To press, it lands, the finger dips, and waves run out from its
+/// tip; the caller presses once `waitMs` is over, which is when it is down.
 const CURSOR_IMG_URL = chrome.runtime.getURL("icons/cursor-224.png");
 const CURSOR_HOTSPOT = 56; // OverlayController.hotspot — tip at centre of 112×112
-const CURSOR_FADE_IN_MS = 500;
+const CURSOR_FADE_IN_MS = 120;
 const CURSOR_FADE_OUT_MS = 350;
 /** Match desktop `COMPUTER_USE_AGENT_CURSOR_TASK_FADE_SECS` default (8s). */
 const CURSOR_TASK_FADE_MS = 8000;
 
 const PAINT_CURSOR_JS = `
-  (function paint(x, y, src, fadeInMs, fadeOutMs, taskFadeMs, hotspot) {
+  (function paint(x, y, src, fadeInMs, fadeOutMs, taskFadeMs, hotspot, press) {
     const ID = '__munimAgentCursor';
     const easeInOut = (t) => t * t * (3 - 2 * t);
     const bezier = (p0, p1, p2, p3, t) => {
@@ -2558,7 +2559,7 @@ const PAINT_CURSOR_JS = `
     const dist = Math.hypot(dx, dy);
     const fresh = parseFloat(getComputedStyle(el).opacity) < 0.05;
 
-    let waitMs = 80;
+    let waitMs = 0;
     if (fresh) {
       place(x, y, 0);
       el.style.transition = 'opacity ' + fadeInMs + 'ms ease-out';
@@ -2566,13 +2567,13 @@ const PAINT_CURSOR_JS = `
       void el.offsetWidth;
       el.style.opacity = '1';
       ensureBreathe();
-      waitMs = fadeInMs + 40;
+      waitMs = fadeInMs;
     } else if (dist < 3) {
       el.style.transition = 'opacity ' + fadeInMs + 'ms ease-out';
       el.style.opacity = '1';
       place(x, y, 0);
       ensureBreathe();
-      waitMs = 60;
+      waitMs = 0;
     } else {
       el.style.transition = 'opacity 120ms linear';
       el.style.opacity = '1';
@@ -2596,8 +2597,9 @@ const PAINT_CURSOR_JS = `
       const approach = Math.min(handle * 0.85, Math.max(20, dist * 0.16));
       const c2x = x;
       const c2y = y + approach;
-      const duration = Math.min(0.85, Math.max(0.28, 0.20 + dist / 1100.0));
-      waitMs = Math.round(duration * 1000) + 40;
+      // Long enough to be followed, short enough not to be waited for.
+      const duration = Math.min(0.26, Math.max(0.12, 0.09 + dist / 4000));
+      waitMs = Math.round(duration * 1000) + 16;
       const t0 = performance.now();
       const tick = (now) => {
         const u = Math.min(1, (now - t0) / (duration * 1000));
@@ -2627,6 +2629,38 @@ const PAINT_CURSOR_JS = `
       st.raf = requestAnimationFrame(tick);
     }
 
+    // What an earlier press still shows goes with it.
+    for (const old of el.__cupress || []) old.cancel();
+    el.__cupress = [];
+    // Nobody sees a page that is not shown.
+    if (document.visibilityState !== 'visible') {
+      waitMs = 0;
+    } else if (press) {
+      const img = el.querySelector('img');
+      const down = 70;
+      el.__cupress.push(img.animate(
+        [{ transform: 'scale(1)' }, { transform: 'scale(.82)', offset: down / 220 }, { transform: 'scale(1)' }],
+        { delay: waitMs, duration: 220, easing: 'ease-in-out' }));
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      for (const after of still ? [0] : [0, 110]) {
+        const wave = document.createElement('div');
+        // A light touch, in a grey that shows on a dark page and on a white one.
+        wave.style.cssText = 'position:absolute;box-sizing:border-box;width:52px;height:52px;border-radius:50%;' +
+          'left:' + (hotspot - 26) + 'px;top:' + (hotspot - 26) + 'px;opacity:0;border:1.25px solid rgb(140,140,140);';
+        el.insertBefore(wave, img);
+        const timing = { delay: waitMs + down + after, duration: 440 };
+        el.__cupress.push(wave.animate(
+          // Its size, not its scale, which would thin the line out as well.
+          [still ? 32 : 8, still ? 32 : 52].map((size) => ({
+            width: size + 'px', height: size + 'px', left: (hotspot - size / 2) + 'px', top: (hotspot - size / 2) + 'px' })),
+          { ...timing, easing: 'cubic-bezier(.2,.7,.3,1)', fill: 'backwards' }));
+        const fade = wave.animate([{ opacity: 0.8 }, { opacity: 0.67, offset: 0.4 }, { opacity: 0 }], timing);
+        fade.onfinish = fade.oncancel = () => wave.remove();
+        el.__cupress.push(fade);
+      }
+      waitMs += down;
+    }
+
     el.__cuhide = setTimeout(function () {
       if (st.breatheRaf) { cancelAnimationFrame(st.breatheRaf); st.breatheRaf = 0; }
       const img = el.querySelector('img');
@@ -2644,13 +2678,13 @@ const PAINT_CURSOR_JS = `
   })
 `;
 
-async function paintCursor(tabId, x, y) {
+async function paintCursor(tabId, x, y, press = false) {
   try {
     const res = await send(tabId, "Runtime.evaluate", {
       expression:
         `(() => {` +
         `  const r = (${PAINT_CURSOR_JS})(${Number(x)}, ${Number(y)}, ${JSON.stringify(CURSOR_IMG_URL)},` +
-        `    ${CURSOR_FADE_IN_MS}, ${CURSOR_FADE_OUT_MS}, ${CURSOR_TASK_FADE_MS}, ${CURSOR_HOTSPOT});` +
+        `    ${CURSOR_FADE_IN_MS}, ${CURSOR_FADE_OUT_MS}, ${CURSOR_TASK_FADE_MS}, ${CURSOR_HOTSPOT}, ${press === true});` +
         `  const el = document.getElementById('__munimAgentCursor');` +
         `  if (!el) return { ok: false, reason: 'paint produced no element' };` +
         `  const img = el.querySelector('img');` +
@@ -2945,6 +2979,9 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
     );
   }
   const { x, y } = point;
+  // The finger first, then the press. Whatever moved meanwhile is noticed by
+  // the hover below.
+  const cursor = await paintCursor(tabId, x, y, true);
   let route = "page-events";
   let why = found.why;
   if (found.reachable) {
@@ -3014,7 +3051,6 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
       if (after.state === found.before) note = `its state did not change (still ${after.state || "the same"})`;
     }
   }
-  const cursor = await paintCursor(tabId, x, y);
   await markTab(tabId);
   return {
     ok: true, tag: found.tag, href: found.href, x, y, route,

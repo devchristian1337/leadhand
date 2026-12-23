@@ -252,8 +252,8 @@ fn talk(options: &Options) -> Result<(), String> {
         println!("The voice session was open: closed it.");
         return Ok(());
     }
-    // Nobody who has just said it wants to watch the pointer get there first.
-    crate::speed::prefer(crate::speed::Speed::Fastest);
+    // They watch what they asked for being done: the finger, then the click.
+    crate::speed::watched();
     let key = key::load();
     // Started from a shortcut, the console window is only in the way, and
     // the indicator says what a terminal would.
