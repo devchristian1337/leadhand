@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
 
+use super::asked::Asked as Wanted;
 use super::gemini::Call;
 use super::marks::{self, Listed, PAGE_IDS, Page, listed, page_number};
 use super::reach::{AtTheEnd, LettingGo, Reach, SESSION};
@@ -835,6 +836,30 @@ fn done_already(last: &mut LastDone, call: &Call, what: &str, spoken: &Mutex<Spo
     }
 }
 
+/// Whether a call presses the control it is on.
+pub fn presses(call: &Call) -> bool {
+    let quiet = ["scroll_into_view", "expand", "collapse"];
+    match call.name.as_str() {
+        "click" | "browser_click" | "invoke_menu" => true,
+        "perform_action" => !call.args["action"].as_str().is_some_and(|action| quiet.contains(&action)),
+        _ => false,
+    }
+}
+
+/// Why this press is not made (`asked`), once what they said has had the time
+/// to be written down.
+fn not_asked(wanted: &mut Wanted, spoken: &Mutex<Spoken>, control: &str) -> Option<String> {
+    let began = Instant::now();
+    loop {
+        let refusal = wanted.refuses(&lock(spoken), control)?;
+        if began.elapsed() >= refusal.wait {
+            wanted.refused(control);
+            return Some(refusal.why);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Kinds that are not pressed themselves: a button's caption is a Text in it.
 const NOT_PRESSED: [&str; 8] = ["Text", "Document", "Window", "Pane", "Group", "Image", "TitleBar", "ToolBar"];
 
@@ -859,7 +884,9 @@ pub fn by_name(outline: &str, name: &str) -> Result<(String, String), String> {
         let (more, _) = after.split_once('"')?;
         let whole = more.is_empty();
         // A shortcut or a count is no part of the name: "Cerca (Ctrl+F)".
-        let beside = more.starts_with(" (") && more.ends_with(')') || !whole && !more.contains(char::is_alphabetic);
+        // And a row says all that is in it: "Ayu, 1.6.0, Verified Publisher".
+        let row = ["ListItem", "DataItem", "TreeItem"].contains(&kind) && more.starts_with(", ");
+        let beside = row || more.starts_with(" (") && more.ends_with(')') || !whole && !more.contains(char::is_alphabetic);
         (whole || beside).then(|| (whole, format!("e{id}"), control.chars().take(60).collect::<String>()))
     };
     let found: Vec<_> = if wanted.is_empty() { Vec::new() } else { outline.lines().filter_map(control).collect() };
@@ -1115,6 +1142,7 @@ fn work(
     let mut reading = 0;
     let mut asked: Asked = None;
     let mut last_done = LastDone::default();
+    let mut wanted = Wanted::default();
     let mut step = 0;
     let shown = reach.shown();
     while let Ok(mut job) = jobs.recv() {
@@ -1242,11 +1270,16 @@ fn work(
                 let on = match (args["element_id"].as_str(), args["index"].as_i64()) {
                     (Some(id), _) => chosen.clone().or_else(|| reach.named(id).cloned()),
                     (_, Some(index)) => reach.page.as_ref().and_then(|page| page.named(index)).cloned(),
+                    _ if call.name == "invoke_menu" => args["path"].as_array().and_then(|path| path.last()?.as_str()).map(|last| format!("MenuItem \"{last}\"")),
                     _ => None,
                 };
                 let pressed = LastDone::what(call, on.as_deref()).filter(|_| call.name.ends_with("click"));
                 if let Some(answer) = pressed.as_ref().and_then(|what| done_already(&mut last_done, call, what, spoken, step)) {
                     return Ok(answer);
+                }
+                let control = on.filter(|_| presses(call));
+                if let Some(why) = control.as_ref().and_then(|control| not_asked(&mut wanted, spoken, control)) {
+                    return Err(why);
                 }
                 match pressed {
                     Some(pressed) => last_done.did(pressed, lock(spoken).times, step),
@@ -1279,6 +1312,9 @@ fn work(
                     "annotate" => reach.tool("annotate", args).map(|said| said + &not_marked),
                     name => reach.tool(name, args),
                 }?;
+                if let Some(control) = control {
+                    wanted.pressed(&lock(spoken), &control);
+                }
                 let result = if call.name.ends_with("scroll") { SCROLLED.to_string() + &result } else { result };
                 match scrolled.zip(before) {
                     Some((area, before)) => seen_to_move(area, &before, result),
@@ -1422,6 +1458,9 @@ mod tests {
                       [e8] Button \"Salva\"\n  [e9] Button \"Salva (tutto)\"\n  [e10] Edit = \"Aspetto\"";
         let id = |name: &str| by_name(window, name).map(|(id, _)| id);
         assert_eq!(by_name(window, " aspetto "), Ok(("e2".into(), "Button \"Aspetto\"".into())));
+        let rows = "[e1] ListItem \"Ayu, 1.6.0, A theme\"\n[e2] ListItem \"Ayu Icons, 1.0\"\n[e3] Button \"Salva, con nome\"";
+        assert_eq!(by_name(rows, "Ayu").map(|(id, _)| id), Ok("e1".into()));
+        assert!(by_name(rows, "Salva").is_err());
         assert_eq!((id("Cerca"), id("Posta"), id("Salva")), (Ok("e4".into()), Ok("e7".into()), Ok("e8".into())));
         for unsure in ["Elimina", "Chiudi", "Annulla", "Asp", ""] {
             let error = id(unsure).unwrap_err();

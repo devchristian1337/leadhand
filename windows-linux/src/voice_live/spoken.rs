@@ -5,13 +5,16 @@
 #[derive(Debug, Default)]
 pub struct Spoken {
     /// What the person said, since the assistant last spoke.
-    person: String,
+    pub person: String,
     /// What the assistant said before that: they may be answering it.
     before: String,
     /// What it has said since.
     since: String,
     /// Goes up whenever the person is heard to say something.
     pub times: u64,
+    /// Which request this is: a new one begins when they talk after the
+    /// assistant did.
+    pub request: u64,
 }
 
 /// Beginnings of words that ask for something to be closed.
@@ -27,7 +30,7 @@ const YES: [&str; 20] = [
     "sì", "si", "sí", "yes", "yeah", "yep", "ok", "okay", "certo", "vai", "bene", "sure", "please", "ja", "oui", "sim", "fallo", "네", "да", "はい",
 ];
 
-fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     let edge = |c: char| !c.is_alphanumeric();
     text.split_whitespace().map(|word| word.trim_matches(edge).to_lowercase()).filter(|word| !word.is_empty()).collect()
 }
@@ -54,6 +57,7 @@ impl Spoken {
         if !self.since.is_empty() {
             self.before = std::mem::take(&mut self.since);
             self.person.clear();
+            self.request += 1;
         }
         self.person.push_str(text);
         self.times += 1;
@@ -63,12 +67,29 @@ impl Spoken {
         self.since.push_str(text);
     }
 
+    /// Whether the person asked for one of these things, given by the
+    /// beginnings of their words, or said yes when they were asked about it.
+    pub fn wants(&self, stems: &[&str]) -> bool {
+        let names = |text: &str| {
+            let words = words(text);
+            words.iter().enumerate().any(|(at, word)| {
+                // "Non ho detto di disinstallarla."
+                stems.iter().any(|stem| word.starts_with(stem)) && !words[at.saturating_sub(5)..at].iter().any(|before| NOT.contains(&before.as_str()))
+            })
+        };
+        names(&self.person) || self.agrees() && names(&self.before)
+    }
+
+    /// A short yes to a question.
+    fn agrees(&self) -> bool {
+        let words = words(&self.person);
+        words.len() <= 5 && words.iter().any(|word| YES.contains(&word.as_str())) && !words.iter().any(|word| word == "no") && self.before.contains('?')
+    }
+
     /// Whether the person asked for something to be closed, or said yes when
     /// they were asked about that.
     pub fn wants_closing(&self) -> bool {
-        let words = words(&self.person);
-        let agrees = words.len() <= 5 && words.iter().any(|word| YES.contains(&word.as_str())) && !words.iter().any(|word| word == "no");
-        closes(&self.person) || agrees && self.before.contains('?') && closes(&self.before)
+        closes(&self.person) || self.agrees() && closes(&self.before)
     }
 }
 
