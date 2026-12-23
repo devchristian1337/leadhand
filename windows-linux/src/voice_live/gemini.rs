@@ -29,6 +29,12 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(8);
 /// Bytes queued while the network stalls, before the link counts as lost.
 const MOST_UNSENT: usize = 8 << 20;
 
+/// The silence after which the server takes the person to be done. Its own 800
+/// ms or so was most of the time between a request and its first action. Below
+/// 500 nothing is gained: the model takes some 700 ms from the last word
+/// anyway (measured 23 December 2026), and a breath would cut a sentence in two.
+const DONE_TALKING_MS: u32 = 500;
+
 /// What a session is opened with.
 #[derive(Debug, Clone)]
 pub struct Setup {
@@ -68,6 +74,7 @@ impl Setup {
             "systemInstruction": { "parts": [{ "text": self.instructions }] },
             "inputAudioTranscription": heard,
             "outputAudioTranscription": {},
+            "realtimeInputConfig": { "automaticActivityDetection": { "silenceDurationMs": DONE_TALKING_MS } },
             // Without compression a session with video ends after two minutes.
             "contextWindowCompression": { "slidingWindow": {} },
             "sessionResumption": resume.map_or(json!({}), |handle| json!({ "handle": handle }))
@@ -393,6 +400,7 @@ mod tests {
         assert!(sent["generationConfig"].get("speechConfig").is_none());
         assert_eq!(sent["contextWindowCompression"], json!({ "slidingWindow": {} }));
         assert_eq!(sent["sessionResumption"], json!({}));
+        assert_eq!(sent["realtimeInputConfig"]["automaticActivityDetection"], json!({ "silenceDurationMs": 500 }), "the rest is the server's");
         assert_eq!(sent["tools"][0]["functionDeclarations"][0]["name"], "click");
         assert_eq!(sent["inputAudioTranscription"], json!({}));
         let resumed = Setup { voice: Some("Puck".into()), functions: Vec::new(), language: Some("it-IT".into()), ..setup() }.message(Some("h1"));

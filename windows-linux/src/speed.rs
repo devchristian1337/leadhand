@@ -66,10 +66,18 @@ impl Speed {
     }
 }
 
+static SPEED: OnceLock<Speed> = OnceLock::new();
+
 /// The pace this process runs at, read once.
 pub fn current() -> Speed {
-    static SPEED: OnceLock<Speed> = OnceLock::new();
     *SPEED.get_or_init(|| Speed::parse(crate::identity::env_var("SPEED").as_deref()))
+}
+
+/// Run at this pace unless the setting names one. For the start of a process:
+/// once a pace is in use it stays.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn prefer(speed: Speed) {
+    let _ = SPEED.set(crate::identity::env_var("SPEED").map_or(speed, |set| Speed::parse(Some(&set))));
 }
 
 #[cfg(test)]

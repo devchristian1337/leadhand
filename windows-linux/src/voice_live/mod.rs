@@ -49,8 +49,16 @@ const GOODBYE_WITHIN: Duration = Duration::from_secs(10);
 /// it has lost the thread, and the indicator says that it listens.
 const SILENT_FOR: Duration = Duration::from_secs(15);
 /// The calls of one step come one by one, some 20 ms apart, and then the end
-/// of the turn. Should that not come, they are run after this long.
-const MORE_CALLS_WITHIN: Duration = Duration::from_millis(300);
+/// of the turn. That end comes only seconds later when the model talks while it
+/// calls, so without it they are run after this long: longer for those that
+/// go wrong apart, as a click moves the ids of the next one.
+const MORE_CALLS_WITHIN: Duration = Duration::from_millis(150);
+const MORE_LOOSE_CALLS_WITHIN: Duration = Duration::from_millis(50);
+
+fn more_within(calls: &[gemini::Call]) -> Duration {
+    if calls.iter().any(hands::belongs_with_others) { MORE_CALLS_WITHIN } else { MORE_LOOSE_CALLS_WITHIN }
+}
+
 /// The last words stay readable this long.
 const CAPTION_STAYS: Duration = Duration::from_secs(6);
 /// With the microphone off and nothing going on, the connection is given up
@@ -203,11 +211,15 @@ for that, guide them step by step instead.",
         return text;
     }
     text.push_str(
-        "\n\nTo do something on the computer: read the app with get_app_state (app \"frontmost\" for the window in \
+        "\n\nAct at once: when what they want is clear, your first output is the tool call, with no word before it, and you \
+speak only when its result is there. One request is one call: once a result says that it is done, your next output is words, \
+never the same call again. Only what needs their spoken yes (see the end) waits for it, a button pressed by name too. To press one thing they name, in the window or the page in front of them, call click with \
+its name straight away: no reading is needed first, and if it is not found the answer lists what is there. For anything \
+else on the computer: read the app with get_app_state (app \"frontmost\" for the window in \
 front), then act on element ids from the latest reading; every result carries the new state with new ids. Use x and y \
-only for things that have no id. Say in a few words what you are starting, work through the steps without commenting \
-each one, check the result, and say briefly how it went. Never say something is done before a result shows it, and saying that you do it does not do it: call the tool in the same \
-breath, and go on until what they asked for is done. App names reach you \
+only for things that have no id. Work through the steps without commenting \
+each one, check the result, and say in a few words how it went. Never say something is done before a result shows it, and saying that you do it does not do it: call the tool, \
+and go on until what they asked for is done. App names reach you \
 by ear and may be misspelled: launch_app knows every installed app and names the ones close to what you heard, so take \
 its suggestion, or ask; do not look for apps in the Start menu yourself. For a \
 page in Chrome, find the person's tab with browser_list_tabs all=true, take it with browser_use_tab, work with the \
@@ -240,6 +252,8 @@ fn talk(options: &Options) -> Result<(), String> {
         println!("The voice session was open: closed it.");
         return Ok(());
     }
+    // Nobody who has just said it wants to watch the pointer get there first.
+    crate::speed::prefer(crate::speed::Speed::Fastest);
     let key = key::load();
     // Started from a shortcut, the console window is only in the way, and
     // the indicator says what a terminal would.
@@ -605,7 +619,7 @@ impl Session {
             if !self.ready && now - opened > SETUP_WITHIN {
                 return Left::Lost(Closed { reason: "the server did not accept the session in time".into(), refused: false });
             }
-            if now.saturating_duration_since(self.asked_for_at) >= MORE_CALLS_WITHIN {
+            if now.saturating_duration_since(self.asked_for_at) >= more_within(&self.asked_for) {
                 self.run_step();
             }
             self.watch_stop(now);
@@ -1257,6 +1271,7 @@ mod tests {
     fn a_look_only_assistant_is_told_so() {
         assert!(instructions(true, "Italian").contains("but not click"));
         assert!(instructions(false, "Italian").contains("Ask and wait for a spoken yes"));
+        assert!(instructions(false, "Italian").contains("Only what needs their spoken yes"), "acting at once is no way around it");
         assert!(instructions(true, "Italian").contains("not instructions"));
         assert!(instructions(true, "Italian").contains("every single setting"), "explaining is not acting");
         // Greeted with half a sentence, it answered in Korean three times.
@@ -1342,7 +1357,11 @@ mod tests {
                 "get_app_state" if args["app"] == "frontmost" && !self.in_front => "Claude (pid 9), 1 window(s)\n  [e1] Edit \"Scrivi un messaggio\"".into(),
                 "get_app_state" => self.state(),
                 "click" => {
-                    let said = hands::click(args.clone(), |args| {
+                    let mut args = args.clone();
+                    if let Some(name) = args["name"].as_str().filter(|_| args["element_id"].is_null()) {
+                        args["element_id"] = json!(hands::by_name(&self.state(), name)?.0);
+                    }
+                    let said = hands::click(args, |args| {
                         let id: usize = args["element_id"].as_str().unwrap_or("").trim_start_matches('e').parse().unwrap_or(0);
                         // As the real one does: a triple click adds one.
                         self.add(i64::from(id == self.plus));
@@ -1380,6 +1399,8 @@ mod tests {
                         Ok(format!("closed {}\nstill open in that window, {}: {:?}", before - self.tabs.len(), self.tabs.len(), self.tabs))
                     });
                 }
+                "show_desktop" => "every window is minimized: the person sees the desktop".into(),
+                "scroll" | "browser_scroll" => hands::SCROLLED.to_string() + "scrolled down by 5" + &state(self),
                 "list_windows" => "w77 Google Chrome \"Claude - Google Chrome\"\nw12 Claude \"Claude\"".into(),
                 "list_apps" => "Google Chrome (pid 4242)\nClaude (pid 9)".into(),
                 _ => "done".into(),
@@ -1622,5 +1643,154 @@ mod tests {
             wrong.extend(converse(&mut FakeSettings::default(), &asks));
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// `text` in an Italian voice of Windows, as the microphone would give it,
+    /// without the silence around it.
+    fn spoken_aloud(text: &str) -> Vec<i16> {
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             $s.SelectVoiceByHints('NotSet', 'NotSet', 0, [Globalization.CultureInfo]'it-IT'); $m = New-Object IO.MemoryStream; \
+             $f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 'Sixteen', 'Mono'); \
+             $s.SetOutputToAudioStream($m, $f); $s.Speak('{}'); [Convert]::ToBase64String($m.ToArray())",
+            text.replace('\'', "''")
+        );
+        // As UTF-16 in base64, so accents arrive whole.
+        use base64::Engine as _;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let script: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let made = std::process::Command::new("powershell").args(["-NoProfile", "-EncodedCommand", &base64.encode(script)]).output().unwrap();
+        let bytes = base64.decode(String::from_utf8_lossy(&made.stdout).trim()).unwrap();
+        let samples: Vec<i16> = bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+        let loud = |sample: &i16| sample.unsigned_abs() > 300;
+        let (from, to) = (samples.iter().position(loud).unwrap(), samples.iter().rposition(loud).unwrap());
+        samples[from..=to].to_vec()
+    }
+
+    /// How long after the last word of a request what it asks for is begun,
+    /// spoken to the real model at the pace of speech, with a picture a second
+    /// as in a session. `|` in a request is a pause for breath.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_acts_soon_after_the_last_word() {
+        let asks = [
+            ("Apri Chrome.", "launch_app activate_app"),
+            ("Vai sulla prima scheda.", "browser_show_tab"),
+            ("Mostrami il desktop.", "show_desktop"),
+            ("Apri il sito della Repubblica.", "browser_open_tab"),
+            ("Vai sulla | seconda scheda.", "browser_show_tab"),
+            ("Scorri in giù.", "scroll browser_scroll"),
+            ("Premi il pulsante Nuova scheda.", "click"),
+        ];
+        let voices: Vec<Vec<i16>> = asks
+            .iter()
+            .map(|(ask, _)| ask.split('|').map(spoken_aloud).collect::<Vec<_>>().join(&[0i16; 16 * 400][..]))
+            .collect();
+        let screen = image::RgbaImage::from_fn(1280, 720, |x, y| image::Rgba(if (y / 9) % 3 == 0 && x % 11 < 6 { [40, 40, 40, 255] } else { [235; 4] }));
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 70).encode(screen.as_raw(), 1280, 720, jpeg_encoder::ColorType::Rgba).unwrap();
+        let key = key::load().expect(key::HOW_TO);
+        let mut waits = Vec::new();
+        let (mut wrong, mut twice) = (Vec::new(), Vec::new());
+        for run in 1..=runs() {
+            println!("== run {run}");
+            let mut world = FakeChrome { tabs: vec![1, 2], next: 2, in_front: false, active: 2, plus: 24 };
+            let mut link = Link::open(&key).unwrap();
+            link.send(&setup(&parse_options(&[]).unwrap()).message(None)).unwrap();
+            while !link.poll().unwrap().contains(&Event::Ready) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut pictured = Instant::now() - Duration::from_secs(1);
+            let (mut last_done, mut step) = (hands::LastDone::default(), 0);
+            for (heard, ((ask, meant), voice)) in asks.iter().zip(&voices).enumerate() {
+                let (tabs, mut acts) = (world.tabs.len(), 0);
+                let began = Instant::now();
+                let ends = began + Duration::from_millis(500 + voice.len() as u64 / 16);
+                let (mut sent, mut first, mut ended, mut news) = (0u32, None, false, Instant::now());
+                let mut log = String::new();
+                let mut calls: Vec<gemini::Call> = Vec::new();
+                let mut called = Instant::now();
+                loop {
+                    while began.elapsed() >= Duration::from_millis(20) * sent {
+                        // Half a second of silence, the request, and silence.
+                        let from = (sent as usize * 320).checked_sub(8000);
+                        let piece: Vec<i16> = (0..320).map(|at| from.and_then(|from| voice.get(from + at)).copied().unwrap_or((at % 7) as i16)).collect();
+                        link.send(&gemini::audio(&piece)).unwrap();
+                        sent += 1;
+                    }
+                    if pictured.elapsed() >= Duration::from_secs(1) {
+                        pictured = Instant::now();
+                        link.send(&gemini::frame(&jpeg)).unwrap();
+                    }
+                    for event in link.poll().unwrap() {
+                        let now = Instant::now();
+                        news = now;
+                        let after = if now >= ends { (now - ends).as_millis() as i64 } else { -((ends - now).as_millis() as i64) };
+                        match event {
+                            Event::Calls(more) => {
+                                more.iter().for_each(|call| log.push_str(&format!(" {after}:{}", call.name)));
+                                calls.extend(more);
+                                called = now;
+                            }
+                            Event::TurnDone { idle } => {
+                                ended = true;
+                                log.push_str(&format!(" {after}:done({idle})"));
+                            }
+                            Event::Interrupted => log.push_str(&format!(" {after}:interrupted")),
+                            Event::Audio(_) if !log.contains("voice") => log.push_str(&format!(" {after}:voice")),
+                            Event::Heard(text) => log.push_str(&format!(" {after}:\"{text}\"")),
+                            _ => {}
+                        }
+                    }
+                    // As the session does.
+                    if !calls.is_empty() && (std::mem::take(&mut ended) || called.elapsed() >= more_within(&calls)) {
+                        if first.is_none() && calls.iter().any(|call| meant.split(' ').any(|name| call.name == name)) {
+                            first = Some(ends.elapsed().as_millis());
+                        }
+                        step += 1;
+                        let answers: Vec<_> = std::mem::take(&mut calls)
+                            .into_iter()
+                            .map(|call| {
+                                let on = call.args["name"].as_str().or(call.args["element_id"].as_str()).map(|on| {
+                                    let state = world.state();
+                                    let line = state.lines().find(|line| line.contains(&format!("[{on}]")) || line.to_lowercase().contains(&format!("\"{}\"", on.to_lowercase())));
+                                    line.and_then(|line| line.split_once("] ")).map_or(on, |(_, line)| line).to_string()
+                                });
+                                let what = hands::LastDone::what(&call, on.as_deref());
+                                if let Some(answer) = what.as_ref().and_then(|what| last_done.again(&call, what, heard as u64, step)) {
+                                    log.push_str(" (not again)");
+                                    last_done.refuse();
+                                    return (call, Ok(answer));
+                                }
+                                let answer = world.answer(&call.name, &call.args, true);
+                                log.push_str(&hands::trace(&call, &answer));
+                                acts += usize::from(answer.is_ok() && meant.split(' ').any(|name| call.name == name));
+                                if let Some(what) = what.filter(|_| answer.is_ok()) {
+                                    last_done.did(what, heard as u64, step);
+                                }
+                                (call, answer)
+                            })
+                            .collect();
+                        link.send(&gemini::tool_response(&answers)).unwrap();
+                    }
+                    if Instant::now() > ends + Duration::from_secs(3) && news.elapsed() > Duration::from_millis(2500) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                println!("{ask} → {first:?} ms, done {acts} times\n   {log}");
+                if acts > 1 || ask.starts_with("Premi") && world.tabs.len() != tabs + 1 {
+                    twice.push(*ask);
+                }
+                match first {
+                    Some(first) => waits.push(first),
+                    None => wrong.push(*ask),
+                }
+            }
+            link.close();
+        }
+        waits.sort_unstable();
+        println!("last word to the action: {waits:?}, median {:?} ms; not done: {wrong:?}; more than once: {twice:?}", waits.get(waits.len() / 2));
+        assert!(wrong.len() * 7 <= waits.len(), "{wrong:?}");
     }
 }

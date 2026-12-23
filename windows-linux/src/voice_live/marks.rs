@@ -40,6 +40,11 @@ impl Page {
         (!told.is_empty()).then(|| Self { tab, now: told.clone(), told })
     }
 
+    /// The control of this number, as the model was told of it.
+    pub fn named(&self, index: i64) -> Option<&String> {
+        self.told.get(&index)
+    }
+
     /// Whether a number is another control by now than the model was told.
     pub fn moved(&self, index: i64) -> bool {
         self.told.get(&index).is_some_and(|told| self.now.get(&index).is_none_or(|now| what(now) != what(told)))
@@ -47,7 +52,7 @@ impl Page {
 }
 
 /// A control's line without its state: a switch is the same one when it is on.
-fn what(line: &str) -> &str {
+pub fn what(line: &str) -> &str {
     let line = line.trim_end_matches("  (scrolled out of view)");
     match line.rfind("\" (") {
         Some(at) => &line[..=at],

@@ -10,6 +10,8 @@ pub struct Spoken {
     before: String,
     /// What it has said since.
     since: String,
+    /// Goes up whenever the person is heard to say something.
+    pub times: u64,
 }
 
 /// Beginnings of words that ask for something to be closed.
@@ -54,6 +56,7 @@ impl Spoken {
             self.person.clear();
         }
         self.person.push_str(text);
+        self.times += 1;
     }
 
     pub fn said(&mut self, text: &str) {

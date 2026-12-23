@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect
 
 use super::gemini::Call;
 use super::marks::{self, Listed, PAGE_IDS, Page, listed, page_number};
-use super::reach::{AtTheEnd, LettingGo, Reach};
+use super::reach::{AtTheEnd, LettingGo, Reach, SESSION};
 use super::spoken::Spoken;
 use super::{eyes, lock};
 use crate::annotate::Rect;
@@ -86,8 +86,9 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "click",
-        about: "Click a control.",
+        about: "Click a control. By its name this needs no get_app_state first.",
         params: &[
+            ("name", "string", "The control's name as it is written on screen, in the window in front, instead of an element_id"),
             ELEMENT,
             X,
             Y,
@@ -336,7 +337,9 @@ pub fn close_tabs(args: &Value, close: impl FnOnce(&Value) -> Result<String, Str
         }
         keep = Value::Null;
     }
-    close(&json!({ "tab_ids": these, "except_tab_ids": keep })).map_err(|error| {
+    // Under the name its own tabs were opened with: without it they counted as
+    // another agent's, and the three it had just opened could not be closed.
+    close(&json!({ "tab_ids": these, "except_tab_ids": keep, "session_id": SESSION })).map_err(|error| {
         if error.contains("unknown command") {
             "error: no tab was closed. The Leadhand extension in Chrome is an older one that cannot do it: the person has \
 to press the reload arrow on it once, at chrome://extensions. Tell them so, and do not try another way"
@@ -474,7 +477,7 @@ pub fn count_together(calls: &mut [Call]) -> HashSet<String> {
         let count = call.args["click_count"].as_i64().unwrap_or(1);
         call.args["times"].as_i64().unwrap_or(1).max(if count > 2 { count } else { 1 })
     };
-    let target = |call: &Call| ["element_id", "x", "y"].map(|key| call.args[key].clone());
+    let target = |call: &Call| ["name", "element_id", "x", "y"].map(|key| call.args[key].clone());
     let mut counted = HashSet::new();
     let row = |a: &Call, b: &Call| a.name == "click" && b.name == "click" && target(a) == target(b);
     for presses in calls.chunk_by_mut(row) {
@@ -522,6 +525,10 @@ pub fn trace(call: &Call, outcome: &Result<String, String>) -> String {
 /// What follows a list of tabs.
 pub const LISTED: &str = "\n\nThis only lists them; nothing has changed yet. If the person asked for something to be done with a tab, call \
 that tool now.";
+
+/// What comes before a scroll's answer: "scorri in giù" was done twice.
+/// Looking for something further down takes several, so it is not refused.
+pub const SCROLLED: &str = "done: if they asked only to scroll, this was it, so tell them and do not scroll again.\n";
 
 /// The most presses one call may ask for.
 const MOST_TIMES: i64 = 20;
@@ -751,6 +758,117 @@ fn uses_ids(value: &Value) -> bool {
             fields.iter().any(|(name, field)| name.ends_with("element_id") || name == "index" || uses_ids(field))
         }
         _ => false,
+    }
+}
+
+/// Whether a call is better run together with those that come right after it:
+/// a click may be one of several meant as one (`count_together`), and ids are
+/// good only until the next reading.
+pub fn belongs_with_others(call: &Call) -> bool {
+    call.name == "click" || uses_ids(&call.args)
+}
+
+/// The last thing done for the person, to notice when it is asked for again.
+/// Told that a tab was in front, or a button pressed, the model called for the
+/// same up to nine times more before it said so: each press a real one.
+#[derive(Default)]
+pub struct LastDone {
+    /// What it was, how often the person had been heard by then, and the step.
+    done: Option<(String, u64, u64)>,
+    /// It was asked for again and not done: asked once more, it is meant, as
+    /// Next is on every page of a wizard.
+    refused: bool,
+}
+
+impl LastDone {
+    /// What a call comes to, where doing it twice for one request is a
+    /// mistake. `control` is what a click is on.
+    pub fn what(call: &Call, control: Option<&str>) -> Option<String> {
+        match call.name.as_str() {
+            "launch_app" | "activate_app" | "show_desktop" | "browser_show_tab" => Some(format!("{} {}", call.name, call.args)),
+            "click" | "browser_click" => control.map(|control| format!("click {}", marks::what(control))),
+            _ => None,
+        }
+    }
+
+    /// The answer to a call for what was just done, in an earlier step and for
+    /// the same words. A click with several `times` is meant.
+    pub fn again(&self, call: &Call, what: &str, heard: u64, step: u64) -> Option<String> {
+        let (done, then, at) = self.done.as_ref()?;
+        let several = call.args["times"].as_i64().is_some_and(|times| times > 1);
+        if done != what || *then != heard || *at == step || several || self.refused {
+            return None;
+        }
+        Some(
+            "this was done already, by your call before, and was not done again now: tell them that it is done. Only if what they \
+asked for really takes it once more, call again"
+                .to_string(),
+        )
+    }
+
+    pub fn refuse(&mut self) {
+        self.refused = true;
+    }
+
+    pub fn did(&mut self, what: String, heard: u64, step: u64) {
+        self.done = Some((what, heard, step));
+        self.refused = false;
+    }
+
+    /// Something else was done: the same thing again may be the next step.
+    pub fn other(&mut self) {
+        self.done = None;
+    }
+}
+
+/// `LastDone::again`, for a request the model may have heard before it was
+/// written down here.
+fn done_already(last: &mut LastDone, call: &Call, what: &str, spoken: &Mutex<Spoken>, step: u64) -> Option<String> {
+    let until = Instant::now() + Duration::from_millis(300);
+    loop {
+        let answer = last.again(call, what, lock(spoken).times, step)?;
+        if Instant::now() >= until {
+            last.refuse();
+            return Some(answer);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Kinds that are not pressed themselves: a button's caption is a Text in it.
+const NOT_PRESSED: [&str; 8] = ["Text", "Document", "Window", "Pane", "Group", "Image", "TitleBar", "ToolBar"];
+
+/// The control called `name` in a reading: its id and its line. To press a
+/// named button took two answers of the model, one to read the window and one
+/// to choose the id, each most of a second. Only a name that is one control's
+/// is taken, whole: "Elimina" is not "Elimina tutto", and which of two is
+/// meant is the model's to say. The error has the window read again
+/// (`read_again`), so then it is as if it had asked for that.
+pub fn by_name(outline: &str, name: &str) -> Result<(String, String), String> {
+    let wanted = name.trim().to_lowercase();
+    let control = |line: &str| {
+        let (id, control) = line.trim_start().strip_prefix("[e")?.split_once("] ")?;
+        let (kind, rest) = control.split_once(" \"")?;
+        // `Edit = "x"` has no name, only a value.
+        if NOT_PRESSED.contains(&kind) || kind.contains(' ') {
+            return None;
+        }
+        // Up to the quote that ends the name, whatever quotes are in it.
+        let rest = rest.to_lowercase();
+        let after = rest.strip_prefix(&wanted)?;
+        let (more, _) = after.split_once('"')?;
+        let whole = more.is_empty();
+        // A shortcut or a count is no part of the name: "Cerca (Ctrl+F)".
+        let beside = more.starts_with(" (") && more.ends_with(')') || !whole && !more.contains(char::is_alphabetic);
+        (whole || beside).then(|| (whole, format!("e{id}"), control.chars().take(60).collect::<String>()))
+    };
+    let found: Vec<_> = if wanted.is_empty() { Vec::new() } else { outline.lines().filter_map(control).collect() };
+    let exact: Vec<_> = found.iter().filter(|(whole, ..)| *whole).collect();
+    let best = if exact.is_empty() { found.iter().collect() } else { exact };
+    match best.as_slice() {
+        [(_, id, line)] => Ok((id.clone(), line.clone())),
+        [] => Err(format!("not done: nothing to press is called \"{name}\" in the window in front; call get_app_state and give the element_id")),
+        several => Err(format!("not done: {} controls are called \"{name}\"; call get_app_state and give the element_id of the one that is meant", several.len())),
     }
 }
 
@@ -996,8 +1114,11 @@ fn work(
     crate::launch::warm();
     let mut reading = 0;
     let mut asked: Asked = None;
+    let mut last_done = LastDone::default();
+    let mut step = 0;
     let shown = reach.shown();
     while let Ok(mut job) = jobs.recv() {
+        step += 1;
         let link = job.link;
         let counted = count_together(&mut job.calls);
         let mut outcomes = run_together(job, &mut reading, |call, last, reading| {
@@ -1006,6 +1127,17 @@ fn work(
             }
             if counted.contains(&call.id) {
                 return Some(Ok("counted in: the click after it presses for all of these".to_string()));
+            }
+            // A click is looked at once it is known what it is on.
+            let what = LastDone::what(call, None);
+            if let Some(answer) = what.as_ref().and_then(|what| done_already(&mut last_done, call, what, spoken, step)) {
+                return Some(Ok(answer));
+            }
+            match what {
+                Some(what) => last_done.did(what, lock(spoken).times, step),
+                None if call.name.ends_with("click") => {}
+                None if HANDS.iter().any(|hand| hand.name == call.name && !hand.acts) => {}
+                None => last_done.other(),
             }
             if call.name == SHOW_DESKTOP.name && !look_only {
                 if crate::user_stop::stopped() {
@@ -1061,6 +1193,20 @@ fn work(
             Some(prepare(call, *lock(seen), last).and_then(|mut args| {
                 let _pointer = crate::DesktopToolGuard::enter();
                 let _stop = crate::StopCallGuard::enter();
+                // What a click by name turned out to be.
+                let mut chosen = None;
+                if call.name == "click"
+                    && let Some(name) = args.as_object_mut().and_then(|fields| fields.remove("name"))
+                    && args["element_id"].is_null()
+                    && args["x"].is_null()
+                {
+                    let name = name.as_str().unwrap_or_default();
+                    let outline = reach.whole("get_app_state", json!({ "app": "frontmost", "query": name }))?;
+                    *reading += 1;
+                    let (id, line) = by_name(&outline, name)?;
+                    args["element_id"] = json!(id);
+                    chosen = Some(line);
+                }
                 let places = places(&call.name, &args);
                 if !places.is_empty() && !crate::user_stop::stopped() {
                     let insisted = insists(&asked.take(), &places);
@@ -1093,6 +1239,20 @@ fn work(
                 {
                     return Err(OUR_BAR.to_string());
                 }
+                let on = match (args["element_id"].as_str(), args["index"].as_i64()) {
+                    (Some(id), _) => chosen.clone().or_else(|| reach.named(id).cloned()),
+                    (_, Some(index)) => reach.page.as_ref().and_then(|page| page.named(index)).cloned(),
+                    _ => None,
+                };
+                let pressed = LastDone::what(call, on.as_deref()).filter(|_| call.name.ends_with("click"));
+                if let Some(answer) = pressed.as_ref().and_then(|what| done_already(&mut last_done, call, what, spoken, step)) {
+                    return Ok(answer);
+                }
+                match pressed {
+                    Some(pressed) => last_done.did(pressed, lock(spoken).times, step),
+                    None if call.name.ends_with("click") => last_done.other(),
+                    None => {}
+                }
                 let scrolled = (call.name == "scroll").then(|| scroll_area(&mut args, reach.desktop.as_deref_mut())).flatten();
                 let before = scrolled.and_then(eyes::glance);
                 let result = match call.name.as_str() {
@@ -1100,7 +1260,7 @@ fn work(
                     // than the one that was meant.
                     "click" => {
                         let id = args["element_id"].as_str().unwrap_or_default().to_string();
-                        let name = reach.named(&id).cloned();
+                        let name = chosen.or_else(|| reach.named(&id).cloned());
                         let pressed = click(args, |args| reach.tool("click", args));
                         match name {
                             Some(name) => pressed.map(|said| said.replacen(&format!("pressed {id}"), &format!("pressed {id}, {name}"), 1)),
@@ -1119,6 +1279,7 @@ fn work(
                     "annotate" => reach.tool("annotate", args).map(|said| said + &not_marked),
                     name => reach.tool(name, args),
                 }?;
+                let result = if call.name.ends_with("scroll") { SCROLLED.to_string() + &result } else { result };
                 match scrolled.zip(before) {
                     Some((area, before)) => seen_to_move(area, &before, result),
                     None => Ok(result),
@@ -1140,6 +1301,10 @@ fn work(
         for (_, outcome) in &outcomes {
             let (Ok(text) | Err(text)) = outcome;
             reach.tell(text);
+        }
+        if outcomes.iter().any(|(_, outcome)| outcome.is_err()) {
+            // Trying again is right then.
+            last_done.other();
         }
         done(Done { outcomes, link, reading });
     }
@@ -1196,7 +1361,7 @@ fn seen_to_move(area: Rect, before: &RgbaImage, result: String) -> Result<String
             return Ok(result);
         }
         if Instant::now() >= deadline {
-            return Err(format!("{DID_NOT_MOVE}\n\n{result}"));
+            return Err(format!("{DID_NOT_MOVE}\n\n{}", result.trim_start_matches(SCROLLED)));
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -1229,7 +1394,7 @@ mod tests {
             let schema = &tool["inputSchema"];
             for (name, kind, _) in hand.params {
                 // The voice assistant's own: see `click` and `own_ids`.
-                if (hand.name, *name) == ("click", "times") || *name == "index" {
+                if matches!((hand.name, *name), ("click", "times" | "name")) || *name == "index" {
                     continue;
                 }
                 assert!(schema["properties"].get(*name).is_some(), "{} has no {name}", hand.name);
@@ -1248,6 +1413,53 @@ mod tests {
             // Drawing and pointing change nothing in any app.
             assert!(hand.acts != looks || hand.name == "annotate" || hand.name == "point_at", "{}: acts is wrong", hand.name);
         }
+    }
+
+    #[test]
+    fn a_control_is_found_by_its_whole_name_and_only_when_it_is_the_one() {
+        let window = "Impostazioni (pid 9), 1 window(s)\nfilter: x\n\n── window 0: \"Aspetto\"  window_id=3\n  [e1] Text \"Aspetto\"\n    [e2] Button \"Aspetto\"\n  \
+                      [e3] Button \"Elimina tutto\"\n  [e4] Button \"Cerca (Ctrl+F)\"\n  [e5] Button \"Chiudi\"\n  [e6] Button \"Chiudi\"\n  [e7] TabItem \"Posta 12\" (selected)\n  \
+                      [e8] Button \"Salva\"\n  [e9] Button \"Salva (tutto)\"\n  [e10] Edit = \"Aspetto\"";
+        let id = |name: &str| by_name(window, name).map(|(id, _)| id);
+        assert_eq!(by_name(window, " aspetto "), Ok(("e2".into(), "Button \"Aspetto\"".into())));
+        assert_eq!((id("Cerca"), id("Posta"), id("Salva")), (Ok("e4".into()), Ok("e7".into()), Ok("e8".into())));
+        for unsure in ["Elimina", "Chiudi", "Annulla", "Asp", ""] {
+            let error = id(unsure).unwrap_err();
+            let again = read_again(&call("click", json!({ "name": unsure })), &error, None);
+            assert_eq!(again.map(|(name, _)| name), Some("get_app_state"), "{unsure}: it is told what there is");
+        }
+        // Two different ones, asked for together, are two presses.
+        let mut two = [call("click", json!({ "name": "Salva", "times": 2 })), call("click", json!({ "name": "Cerca" }))];
+        assert!(count_together(&mut two).is_empty());
+        assert!(belongs_with_others(&two[0]) && belongs_with_others(&call("type_text", json!({ "element_id": "e1" }))));
+        assert!(!belongs_with_others(&call("launch_app", json!({ "app": "Chrome" }))));
+    }
+
+    #[test]
+    fn what_was_just_done_is_not_done_again_for_the_same_words() {
+        let mut last = LastDone::default();
+        let show = call("browser_show_tab", json!({ "position": 1 }));
+        let what = LastDone::what(&show, None).unwrap();
+        assert_eq!(last.again(&show, &what, 1, 1), None);
+        last.did(what.clone(), 1, 1);
+        assert!(last.again(&show, &what, 1, 2).unwrap().contains("done already"));
+        assert_eq!(last.again(&show, &what, 2, 2), None, "they asked again");
+        // The same button, whatever its id by now and whether it is lit.
+        let press = |args: Value| call("click", args);
+        let on = |state: &str| LastDone::what(&press(json!({})), Some(&format!("Button \"Nuova scheda\"{state}"))).unwrap();
+        last.did(on(""), 2, 3);
+        assert!(last.again(&press(json!({ "element_id": "e28" })), &on(" (focused)"), 2, 4).is_some());
+        assert!(last.again(&press(json!({ "element_id": "e28", "times": 1 })), &on(""), 2, 4).is_some());
+        assert_eq!(last.again(&press(json!({ "element_id": "e28", "times": 2 })), &on(""), 2, 4), None, "meant");
+        assert_eq!(last.again(&press(json!({ "element_id": "e28" })), &on(""), 2, 3), None, "several of one step are counted elsewhere");
+        last.refuse();
+        assert_eq!(last.again(&press(json!({ "element_id": "e28" })), &on(""), 2, 5), None, "Next, on the next page");
+        last.did(on(""), 2, 5);
+        assert!(last.again(&press(json!({ "element_id": "e28" })), &on(""), 2, 6).is_some());
+        last.other();
+        assert_eq!(last.again(&press(json!({ "element_id": "e28" })), &on(""), 2, 6), None);
+        // Three tabs may well be three calls.
+        assert_eq!(LastDone::what(&call("browser_open_tab", json!({ "url": "about:blank" })), None), None);
     }
 
     #[test]
@@ -1510,7 +1722,7 @@ mod tests {
         // The tabs to close and the one to keep, both named: close those.
         let both = json!({ "tab_ids": [2, 3, 7], "except_tab_ids": [7] });
         let done = close_tabs(&both, |args| Ok(args.to_string()));
-        assert_eq!(serde_json::from_str::<Value>(&done.unwrap()).unwrap(), json!({ "tab_ids": [2, 3], "except_tab_ids": null }));
+        assert_eq!(serde_json::from_str::<Value>(&done.unwrap()).unwrap(), json!({ "tab_ids": [2, 3], "except_tab_ids": null, "session_id": SESSION }));
         assert!(close_tabs(&json!({ "tab_ids": [7], "except_tab_ids": [7] }), |_| panic!("closes the one to keep")).is_err());
         let old = close_tabs(&keep, |_| Err("unknown command: close_user_tabs".into())).unwrap_err();
         assert!(old.contains("chrome://extensions") && old.contains("no tab was closed"), "{old}");
@@ -1520,6 +1732,23 @@ mod tests {
         let params = json!({ "name": "browser_close_user_tabs", "arguments": { "tab_ids": [7] } });
         let refused = read_result(&crate::call_tool(&params, None, &mut browser)).unwrap_err();
         assert!(refused.contains("there is no tool"), "{refused}");
+    }
+
+    /// Opens an empty tab in the real Chrome as the assistant does, and closes
+    /// it again: cargo test -- --ignored a_real_tab_of_its_own --nocapture
+    #[test]
+    #[ignore = "acts on a real Chrome"]
+    fn a_real_tab_of_its_own_is_closed() {
+        let mut browser = BrowserBridge::new();
+        let until = Instant::now() + Duration::from_secs(12);
+        while !browser.is_connected() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let opened = browser.call_value("open_tab", &json!({ "url": "about:blank", "session_id": SESSION })).unwrap();
+        let tab = opened["tabId"].as_i64().unwrap();
+        let said = close_tabs(&json!({ "tab_ids": [tab] }), |args| browser.call(crate::browser::CLOSE_USER_TABS, args)).unwrap();
+        println!("{}", said.lines().next().unwrap_or_default());
+        assert!(said.starts_with("closed 1"), "{said}");
     }
 
     /// Shows a tab by the tab strip of the Chrome that is in front, which
