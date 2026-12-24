@@ -92,9 +92,9 @@ func runScript(_ args: [String: Any]) -> [String: Any] {
         guard nameValue.isString, let name = nameValue.toString() else {
             return throwError("call(tool, args): tool must be a tool name")
         }
-        if UserStop.shared.isStopped {
-            stopReason = UserStop.refusal
-            return throwError(UserStop.refusal)
+        if let interruption = UserStop.shared.interruption {
+            stopReason = interruption
+            return throwError(interruption)
         }
         if Date() >= deadline {
             stopReason = "stopped after \(timeoutMs) ms (timeout_ms)"

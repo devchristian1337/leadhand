@@ -375,7 +375,15 @@ fn confirm(title: &str, message: &str) -> Option<bool> {
         };
         let _ = sender.send(answer == IDYES);
     });
-    Some(receiver.recv_timeout(std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS)).unwrap_or(false))
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS);
+    loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(answer) => return Some(answer),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if std::time::Instant::now() < deadline && !crate::cancel::requested() => {}
+            Err(_) => return Some(false),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

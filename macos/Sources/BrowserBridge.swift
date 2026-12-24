@@ -803,6 +803,18 @@ final class BrowserBridge {
         return message + "\nnext: \(next)."
     }
 
+    /// Wait for a reply, in slices, so a request the client cancels does not
+    /// hold the server until Chrome answers. nil once the reply is there.
+    private func awaitReply(
+        _ answered: DispatchSemaphore, until deadline: DispatchTime, _ command: String, _ timeout: TimeInterval
+    ) -> BridgeReply? {
+        while answered.wait(timeout: min(deadline, DispatchTime.now() + 0.05)) == .timedOut {
+            if Cancellation.shared.isRequestedHere { return .failure("the client cancelled this request") }
+            if DispatchTime.now() >= deadline { return .failure(browserTimeoutMessage(command, timeout)) }
+        }
+        return nil
+    }
+
     private func callViaRpc(
         _ fd: Int32, _ command: String, _ params: [String: Any], timeout: TimeInterval
     ) -> BridgeReply {
@@ -843,9 +855,9 @@ final class BrowserBridge {
             lock.lock(); rpcPending.removeValue(forKey: id); lock.unlock()
             return .link(.ownerGone)
         }
-        if semaphore.wait(timeout: writeDeadline) == .timedOut {
+        if let failure = awaitReply(semaphore, until: writeDeadline, command, timeout) {
             lock.lock(); rpcPending.removeValue(forKey: id); lock.unlock()
-            return .failure(browserTimeoutMessage(command, timeout))
+            return failure
         }
         return outcome
     }
@@ -913,9 +925,9 @@ final class BrowserBridge {
             return .link(.hostDropped)
         }
 
-        if semaphore.wait(timeout: writeDeadline) == .timedOut {
+        if let failure = awaitReply(semaphore, until: writeDeadline, command, timeout) {
             lock.lock(); pending.removeValue(forKey: id); lock.unlock()
-            return .failure(browserTimeoutMessage(command, timeout))
+            return failure
         }
         return outcome
     }

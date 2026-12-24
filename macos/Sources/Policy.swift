@@ -259,7 +259,15 @@ enum PolicyStore {
             // An unanswered prompt counts as "no" rather than stalling the server.
             let timer = Timer(timeInterval: promptTimeout, repeats: false) { _ in NSApp.abortModal() }
             RunLoop.main.add(timer, forMode: .modalPanel)
-            defer { timer.invalidate() }
+            // Nor does one whose request the client has cancelled stay up.
+            let cancelled = Timer(timeInterval: 0.1, repeats: true) { _ in
+                if Cancellation.shared.isRequested { NSApp.abortModal() }
+            }
+            RunLoop.main.add(cancelled, forMode: .modalPanel)
+            defer {
+                timer.invalidate()
+                cancelled.invalidate()
+            }
             return alert.runModal() == .alertFirstButtonReturn
         }
     }

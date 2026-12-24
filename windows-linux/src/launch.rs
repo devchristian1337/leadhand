@@ -320,7 +320,7 @@ pub fn launch_and_wait(app: &Installed, wait: Duration, extra: &[String]) -> Res
                 info.pid
             ));
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || crate::cancel::requested() {
             return Ok(format!(
                 "asked the system to start {}, but no new window appeared within {:.0} s — it may still be loading, or it \
                  opened in a copy that was already running. Call wait, then list_apps",

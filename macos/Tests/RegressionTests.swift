@@ -11,6 +11,46 @@ import XCTest
 // files are set up on first use and are safe.
 
 final class RegressionTests: XCTestCase {
+    // MARK: MCP messages
+
+    /// A cancelled call ran to its end and was answered all the same.
+    func testCancelledRequestsAreNotAnswered() {
+        let first = RequestID(1)!, second = RequestID("1")!
+        XCTAssertNotEqual(first, second)
+        var requests = OpenRequests()
+        requests.arrived(first)
+        requests.arrived(second)
+        XCTAssertTrue(requests.begin(first))
+        XCTAssertFalse(requests.cancel(second), "the running request goes on")
+        XCTAssertTrue(requests.finish(first))
+        XCTAssertFalse(requests.begin(second), "cancelled while it waited")
+        requests.arrived(first)
+        XCTAssertTrue(requests.begin(first))
+        XCTAssertTrue(requests.cancel(first))
+        XCTAssertFalse(requests.finish(first))
+        XCTAssertFalse(requests.cancel(first), "already done")
+    }
+
+    func testMessagesAreReadOrRefusedByTheJsonRpcRules() {
+        func code(_ line: String) -> Int? {
+            guard case .one(.invalid(_, let refusal)) = readInbound(Data(line.utf8)) else { return nil }
+            return refusal.code
+        }
+        XCTAssertEqual(code("42"), -32600)
+        XCTAssertEqual(code(#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#), -32600)
+        XCTAssertEqual(code(#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#), -32600)
+        XCTAssertEqual(code(#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#), -32600)
+        XCTAssertEqual(code(#"{"id":1,"method":"ping"}"#), -32600)
+        XCTAssertEqual(code(#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[1]}"#), -32602)
+        XCTAssertNil(code(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+        guard case .malformed = readInbound(Data([0x22, 0xFF, 0x22])) else { return XCTFail("not UTF-8") }
+        XCTAssertEqual(toolCallRefusal(["name": "nope"], known: ["wait"])?.code, -32602)
+        XCTAssertEqual(toolCallRefusal([:], known: ["wait"])?.code, -32602)
+        XCTAssertEqual(toolCallRefusal(["name": "wait", "arguments": "x"], known: ["wait"])?.code, -32602)
+        XCTAssertNil(toolCallRefusal(["name": "wait", "arguments": NSNull()], known: ["wait"]))
+        XCTAssertEqual(negotiatedProtocolVersion(["protocolVersion": "2099-01-01"]), "2025-11-25")
+    }
+
     // MARK: right_click
 
     /// A right-click on app B's window went to app A, the one last read, at a

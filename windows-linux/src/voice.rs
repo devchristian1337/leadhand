@@ -108,9 +108,9 @@ pub fn speak(request: &SpeakRequest) -> Result<String, String> {
                 let detail = read_pipe(child.stderr.take());
                 return Err(format!("text-to-speech failed: {}", last_line(&detail).unwrap_or("no reason given")));
             }
-            Ok(None) if crate::user_stop::stopped() => {
+            Ok(None) if crate::user_stop::interrupted() => {
                 let _ = child.kill();
-                return Err(crate::user_stop::STOPPED_TEXT.trim_start_matches("error: ").to_string());
+                return Err(crate::user_stop::interrupted_text().trim_start_matches("error: ").to_string());
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
@@ -300,7 +300,7 @@ pub fn listen(request: &ListenRequest) -> Result<Option<String>, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if crate::user_stop::stopped() => {
+            Ok(None) if crate::user_stop::interrupted() => {
                 let _ = child.kill();
                 return Ok(None);
             }

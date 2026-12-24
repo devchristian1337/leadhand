@@ -5,8 +5,9 @@
 // answer in the modern envelope (resultType, serverInfo, cache hints), an
 // unknown revision is refused with the supported list, and a request missing
 // required `_meta` is invalid params. Legacy clients that open with initialize
-// get exactly the answers they always did. Uses only the wait tool, which
-// needs no permission or open app.
+// keep the handshake envelope. In both, a cancelled request stops and is never
+// answered, and a malformed message is refused without ending the server. Runs
+// only wait, run_steps and run_script, which need no permission or open app.
 //
 //   node scripts/mcp-protocol.test.mjs <path to leadhand binary>
 import { spawn } from "node:child_process";
@@ -20,6 +21,12 @@ if (!binary) {
 }
 
 const MODERN = "2026-07-28";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const exited = (server) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("the server did not exit when stdin closed")), 10_000);
+    server.on("exit", () => (clearTimeout(timer), resolve()));
+  });
 const meta = (version = MODERN, extra = {}) => ({
   _meta: {
     "io.modelcontextprotocol/protocolVersion": version,
@@ -54,8 +61,17 @@ function start() {
       });
       server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }) + "\n");
     });
+  const raw = (line) => server.stdin.write(Buffer.isBuffer(line) ? Buffer.concat([line, Buffer.from("\n")]) : line + "\n");
+  // The next line that answers no request by id: an error with id null, or a batch.
+  const stray = async () => {
+    for (let waited = 0; waited < 10_000; waited += 20) {
+      if (unsolicited.length) return unsolicited.shift();
+      await sleep(20);
+    }
+    throw new Error("no answer");
+  };
   const notify = (method, params) => server.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-  return { server, request, notify, unsolicited };
+  return { server, request, notify, raw, stray, unsolicited };
 }
 
 // ── modern: no initialize at all ────────────────────────────────────────────
@@ -108,6 +124,16 @@ function start() {
   const unknown = await request("resources/list", meta());
   assert.equal(unknown.error?.code, -32601, JSON.stringify(unknown));
 
+  assert.equal((await request("ping", meta())).error?.code, -32601, "2026-07-28 has no ping");
+
+  // A call that reaches no tool is a protocol error, not a tool's.
+  for (const params of [{ name: "no_such_tool", arguments: {} }, { arguments: {} }, { name: "wait", arguments: "1" }]) {
+    const refused = await request("tools/call", { ...params, ...meta() });
+    assert.equal(refused.error?.code, -32602, JSON.stringify(refused));
+  }
+  const off = (await request("tools/call", { name: "browser_list_tabs", arguments: {}, ...meta() })).result;
+  assert.equal(off?.isError, true, "a tool that is switched off says so itself");
+
   assert.deepEqual(unsolicited, [], "nothing is written that was not asked for");
   server.stdin.end();
 }
@@ -119,9 +145,9 @@ function start() {
   assert.equal(init.protocolVersion, "2025-11-25");
   assert.equal(init.serverInfo.name, "mt-desktop");
   assert.deepEqual(init.capabilities, { tools: { listChanged: false } });
-  // A legacy client asking for a revision only the modern era has gets the oldest legacy one.
+  // A legacy client asking for a revision the handshake does not have gets the newest it does.
   const asked = (await request("initialize", { protocolVersion: MODERN, capabilities: {} })).result;
-  assert.equal(asked.protocolVersion, "2024-11-05");
+  assert.equal(asked.protocolVersion, "2025-11-25");
   notify("notifications/initialized", {});
 
   const listed = (await request("tools/list", {})).result;
@@ -141,4 +167,83 @@ function start() {
   server.stdin.end();
 }
 
-console.log("mcp protocol OK: 2026-07-28 per-request _meta, server/discover, errors; legacy initialize unchanged");
+// ── cancellation: the work stops, and the request is never answered ─────────
+{
+  const { server, raw, request, notify, unsolicited } = start();
+  await request("server/discover", meta());
+  const call = (id, name, args) => raw(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, ...meta() } }));
+  const long = { seconds: 15 };
+  for (const [name, args] of [
+    ["wait", long],
+    ["run_steps", { steps: [{ tool: "wait", args: long }, { tool: "wait", args: long }] }],
+    ["run_script", { script: "call('wait', { seconds: 15 }); call('wait', { seconds: 15 });", timeout_ms: 60000 }],
+  ]) {
+    call(`cancel-${name}`, name, args);
+    await sleep(300);
+    const began = Date.now();
+    notify("notifications/cancelled", { requestId: `cancel-${name}`, reason: "test", ...meta() });
+    await request("server/discover", meta());
+    assert.ok(Date.now() - began < 3000, `${name} went on for ${Date.now() - began} ms after it was cancelled`);
+  }
+  // Cancelled while it waited its turn: the running call goes on, that one never starts.
+  call(501, "wait", { seconds: 0.6 });
+  call(502, "wait", long);
+  notify("notifications/cancelled", { requestId: 502 });
+  // Neither an unknown id nor a finished one does anything.
+  notify("notifications/cancelled", { requestId: "never-sent" });
+  notify("notifications/cancelled", {});
+  const after = (await request("tools/call", { name: "wait", arguments: { seconds: 0.01 }, ...meta() })).result;
+  assert.equal(after.isError, false, "the next call is not cancelled with it");
+  assert.deepEqual(unsolicited.map((message) => message.id), [501], JSON.stringify(unsolicited));
+
+  // What was asked before stdin closes is still answered.
+  const last = request("tools/call", { name: "wait", arguments: { seconds: 0.3 }, ...meta() });
+  const gone = exited(server);
+  server.stdin.end();
+  assert.equal((await last).result.isError, false);
+  await gone;
+}
+
+// ── malformed messages, and batches in the one revision that has them ───────
+{
+  const { server, raw, stray, request, notify, unsolicited } = start();
+  const refused = async (line, code, id = null) => {
+    raw(line);
+    const answer = await stray();
+    assert.equal(answer.error?.code, code, `${line} → ${JSON.stringify(answer)}`);
+    assert.equal(answer.id, id, `${line} → ${JSON.stringify(answer)}`);
+  };
+  const ping = (id) => ({ jsonrpc: "2.0", id, method: "ping" });
+  await refused("{ not json", -32700);
+  await refused(Buffer.concat([Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping'), Buffer.from([0xff, 0xfe]), Buffer.from('"}')]), -32700);
+  await refused("42", -32600);
+  await refused(JSON.stringify(ping(null)), -32600);
+  await refused(JSON.stringify(ping(true)), -32600);
+  await refused(JSON.stringify({ id: 7, method: "ping" }), -32600, 7);
+  await refused(JSON.stringify({ jsonrpc: "2.0", id: 8 }), -32600, 8);
+  await refused(JSON.stringify({ ...ping(9), params: [1] }), -32602, 9);
+  await refused(JSON.stringify([ping(10)]), -32600);
+  assert.deepEqual((await request("ping")).result, {}, "still serving, and the refused batch left nothing behind");
+
+  const init = (await request("initialize", { protocolVersion: "2025-03-26", capabilities: {} })).result;
+  assert.equal(init.protocolVersion, "2025-03-26");
+  raw(JSON.stringify([
+    ping(11),
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "wait", arguments: { seconds: 0.01 } } },
+    { jsonrpc: "2.0", id: 13, method: "initialize", params: { protocolVersion: "2025-03-26" } },
+    1,
+  ]));
+  const batch = await stray();
+  assert.ok(Array.isArray(batch), JSON.stringify(batch));
+  assert.deepEqual(batch.map((answer) => [answer.id, answer.error?.code]), [[11, undefined], [12, undefined], [13, -32600], [null, -32600]]);
+  await refused("[]", -32600);
+  raw(JSON.stringify([{ jsonrpc: "2.0", method: "notifications/initialized" }]));
+  notify("notifications/initialized");
+  assert.deepEqual((await request("ping")).result, {});
+
+  assert.deepEqual(unsolicited, [], "a batch of notifications is not answered");
+  server.stdin.end();
+}
+
+console.log("mcp protocol OK: 2026-07-28 and legacy envelopes, errors, cancellation, malformed messages, batches");

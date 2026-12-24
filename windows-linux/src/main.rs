@@ -16,6 +16,7 @@ mod annotate;
 mod apps;
 mod bridge_diag;
 mod browser;
+mod cancel;
 mod capture;
 mod clipboard;
 mod cursor;
@@ -177,7 +178,6 @@ fn main() {
         return;
     }
 
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
 
     // A backend failure must not kill the process: `initialize` and `tools/list`
@@ -207,103 +207,50 @@ fn main() {
     #[cfg(windows)]
     launch::warm();
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(error) => {
-                eprintln!("leadhand: stdin closed: {error}");
-                break;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let request: Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
-            Err(error) => {
+    // Whether the client's handshake chose the one revision with batches.
+    let mut batching = false;
+    for inbound in read_stdin() {
+        let answer = match inbound {
+            Inbound::Malformed(error) => {
                 eprintln!("leadhand: malformed JSON: {error}");
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {
-                        "code": -32700,
-                        "message": format!("Parse error: {error}")
+                Some(error_response(&Value::Null, -32700, format!("Parse error: {error}"), None))
+            }
+            Inbound::One(message) => {
+                if let protocol::Message::Request { method, params, .. } = &message
+                    && method == "initialize"
+                {
+                    batching = negotiate_protocol_version(params) == protocol::BATCHING_PROTOCOL_VERSION;
+                }
+                serve(message, desktop.as_deref_mut(), &mut browser)
+            }
+            Inbound::Batch(messages) if batching && !messages.is_empty() => {
+                let answers: Vec<Value> = messages
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        protocol::Message::Request { id, method, .. } if method == "initialize" => {
+                            drop_request(&id).then(|| {
+                                let text = "Invalid Request: initialize cannot be part of a batch".to_string();
+                                error_response(&id, protocol::INVALID_REQUEST, text, None)
+                            })
+                        }
+                        message => serve(message, desktop.as_deref_mut(), &mut browser),
+                    })
+                    .collect();
+                (!answers.is_empty()).then_some(Value::Array(answers))
+            }
+            Inbound::Batch(messages) => {
+                for message in &messages {
+                    if let protocol::Message::Request { id, .. } = message {
+                        drop_request(id);
                     }
-                });
-                if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
-                    break;
                 }
-                continue;
+                let text = "Invalid Request: expected one JSON-RPC object with a method, not a batch".to_string();
+                Some(error_response(&Value::Null, protocol::INVALID_REQUEST, text, None))
             }
         };
-
-        let method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-
-        // Notifications carry no id and must never be answered.
-        let Some(id) = request.get("id").cloned() else {
-            if method == "notifications/cancelled" {
-                #[cfg(any(windows, target_os = "linux"))]
-                platform::agent_cursor::AgentCursor::shared().hide();
-            }
-            continue;
-        };
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut params = request.get("params").cloned().unwrap_or(json!({}));
-
-        // A modern (2026-07-28) request names its revision in `_meta`; one that
-        // cannot be served under any revision is refused before anything runs.
-        let era = match protocol::classify(&method, &params) {
-            Ok(era) => era,
-            Err(error) => {
-                let mut body = json!({ "code": error.code, "message": error.message });
-                if let Some(data) = error.data {
-                    body["data"] = data;
-                }
-                let response = json!({ "jsonrpc": "2.0", "id": id, "error": body });
-                if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        #[cfg(any(windows, target_os = "linux"))]
-        let _tool_guard = (method == "tools/call").then(|| DesktopToolGuard::enter());
-        let _stop_guard = (method == "tools/call").then(StopCallGuard::enter);
-
-        // A remote viewer's captures and input go to the secure desktop helper
-        // while a UAC or lock-screen prompt has the screen.
-        #[cfg(windows)]
-        let routed = (method == "tools/call" && identity::remote_control())
-            .then(|| secure_desktop::route(&mut params))
-            .flatten();
-        #[cfg(not(windows))]
-        let routed: Option<Value> = None;
-
-        let outcome = match routed {
-            // The secure desktop helper answered a tools/call: same envelope rule.
-            Some(result) => Ok(match era {
-                protocol::Era::Modern(_) => protocol::complete_modern_result(result, &server_info()),
-                protocol::Era::Legacy => result,
-            }),
-            None => dispatch_in(&era, &method, &params, desktop.as_deref_mut(), &mut browser),
-        };
-        let response = match outcome {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": error.0, "message": error.1 }
-            }),
-        };
-
-        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+        if let Some(answer) = answer
+            && (writeln!(stdout, "{answer}").is_err() || stdout.flush().is_err())
+        {
             break;
         }
     }
@@ -321,7 +268,147 @@ fn main() {
     platform::annotate_overlay::clear_all();
 }
 
-/// Echo the client's protocol version when it is a legacy one we speak, else fall back.
+/// One line from the client, parsed.
+enum Inbound {
+    One(protocol::Message),
+    Batch(Vec<protocol::Message>),
+    Malformed(String),
+}
+
+/// Read the client's messages on a thread of their own, so a cancellation is
+/// seen while the call it names is still running. The channel closes when
+/// stdin does; what was read before that is still answered.
+fn read_stdin() -> std::sync::mpsc::Receiver<Inbound> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new().name("leadhand-stdin".into()).spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            // Bytes, not text: a line that is not UTF-8 is one bad message,
+            // not the end of the input.
+            match stdin.read_until(b'\n', &mut line) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("leadhand: stdin closed: {error}");
+                    return;
+                }
+            }
+            let text = line.trim_ascii();
+            if text.is_empty() {
+                continue;
+            }
+            let inbound = match serde_json::from_slice::<Value>(text) {
+                Err(error) => Inbound::Malformed(error.to_string()),
+                Ok(Value::Array(messages)) => Inbound::Batch(messages.iter().map(receive).collect()),
+                Ok(message) => Inbound::One(receive(&message)),
+            };
+            if sender.send(inbound).is_err() {
+                return;
+            }
+        }
+    });
+    if let Err(error) = reader {
+        eprintln!("leadhand: could not start reading stdin: {error}");
+    }
+    receiver
+}
+
+/// Read one message, and note what cannot wait for its turn: that a request is
+/// there to be cancelled, and that one was.
+fn receive(message: &Value) -> protocol::Message {
+    let message = protocol::read_message(message);
+    match &message {
+        protocol::Message::Request { id, .. } => cancel::arrived(id),
+        protocol::Message::Notification { method, params } if method == "notifications/cancelled" => {
+            if let Some(id) = params.get("requestId") {
+                cancel::cancel(id);
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            platform::agent_cursor::AgentCursor::shared().hide();
+        }
+        _ => {}
+    }
+    message
+}
+
+/// Take a request that will not run off the list. False when it was cancelled,
+/// so it is not to be answered either.
+fn drop_request(id: &Value) -> bool {
+    cancel::begin(id) && cancel::finish(id)
+}
+
+fn error_response(id: &Value, code: i64, message: String, data: Option<Value>) -> Value {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}
+
+/// Run one message. `None` when there is nothing to answer: a notification, or
+/// a request the client cancelled.
+fn serve(
+    message: protocol::Message,
+    desktop: Option<&mut (dyn Desktop + '_)>,
+    browser: &mut browser::BrowserBridge,
+) -> Option<Value> {
+    let (id, method, params) = match message {
+        protocol::Message::Request { id, method, params } => (id, method, params),
+        protocol::Message::Invalid { id, error } => {
+            return Some(error_response(&id, error.code, error.message, error.data));
+        }
+        protocol::Message::Notification { .. } | protocol::Message::Ignored => return None,
+    };
+    if !cancel::begin(&id) {
+        return None;
+    }
+    let response = answer_request(&id, &method, params, desktop, browser);
+    cancel::finish(&id).then_some(response)
+}
+
+fn answer_request(
+    id: &Value,
+    method: &str,
+    #[cfg_attr(not(windows), allow(unused_mut))] mut params: Value,
+    desktop: Option<&mut (dyn Desktop + '_)>,
+    browser: &mut browser::BrowserBridge,
+) -> Value {
+    // A modern (2026-07-28) request names its revision in `_meta`; one that
+    // cannot be served under any revision is refused before anything runs.
+    let era = match protocol::classify(method, &params) {
+        Ok(era) => era,
+        Err(error) => return error_response(id, error.code, error.message, error.data),
+    };
+
+    #[cfg(any(windows, target_os = "linux"))]
+    let _tool_guard = (method == "tools/call").then(DesktopToolGuard::enter);
+    let _stop_guard = (method == "tools/call").then(StopCallGuard::enter);
+
+    // A remote viewer's captures and input go to the secure desktop helper
+    // while a UAC or lock-screen prompt has the screen.
+    #[cfg(windows)]
+    let routed =
+        (method == "tools/call" && identity::remote_control()).then(|| secure_desktop::route(&mut params)).flatten();
+    #[cfg(not(windows))]
+    let routed: Option<Value> = None;
+
+    let outcome = match routed {
+        // The secure desktop helper answered a tools/call: same envelope rule.
+        Some(result) => Ok(match era {
+            protocol::Era::Modern(_) => protocol::complete_modern_result(result, &server_info()),
+            protocol::Era::Legacy => result,
+        }),
+        None => dispatch_in(&era, method, &params, desktop, browser),
+    };
+    match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(error) => error_response(id, error.0, error.1, None),
+    }
+}
+
+/// Echo the client's protocol version when it is a legacy one we speak, else offer the newest.
 fn negotiate_protocol_version(params: &Value) -> &'static str {
     protocol::negotiate_legacy_version(params)
 }
@@ -345,7 +432,7 @@ fn server_capabilities() -> Value {
 struct RpcError(i64, String);
 
 fn method_not_found(method: &str) -> RpcError {
-    RpcError(-32601, format!("unknown method '{method}'"))
+    RpcError(protocol::METHOD_NOT_FOUND, format!("unknown method '{method}'"))
 }
 
 /// Answer one request under the revision `classify` chose for it. A modern
@@ -367,8 +454,10 @@ fn dispatch_in(
             "instructions": tools::SERVER_INSTRUCTIONS
         })),
         "tools/list" => protocol::cacheable(dispatch(method, params, desktop, browser)?),
-        // `initialize` never reaches here (classify keeps it legacy), and the
-        // modern revision has no ping; anything else answers as it always has.
+        // The modern revision has no ping.
+        "ping" => return Err(method_not_found(method)),
+        // `initialize` never reaches here (classify keeps it legacy); anything
+        // else answers as it always has.
         _ => dispatch(method, params, desktop, browser)?,
     };
     Ok(protocol::complete_modern_result(result, &server_info()))
@@ -388,7 +477,11 @@ fn dispatch(
             "instructions": tools::SERVER_INSTRUCTIONS
         })),
         "tools/list" => Ok(json!({ "tools": tools::tool_defs() })),
-        "tools/call" => Ok(recorded_call(params, desktop, browser)),
+        "tools/call" => {
+            protocol::check_tool_call(params, tools::is_known)
+                .map_err(|error| RpcError(error.code, error.message))?;
+            Ok(recorded_call(params, desktop, browser))
+        }
         // Ping is part of the base protocol and some clients probe with it.
         "ping" => Ok(json!({})),
         other => Err(method_not_found(other)),
@@ -545,8 +638,9 @@ fn call_tool(
 
     // After the person pressed Escape twice, only tools that look still run.
     // run_steps is refused whole, and each of its steps is checked again here.
-    if user_stop::stopped() && !tools::is_read_only(&name) {
-        return text_result(user_stop::STOPPED_TEXT, true);
+    // A cancelled request runs nothing more, looking included.
+    if cancel::requested() || (user_stop::stopped() && !tools::is_read_only(&name)) {
+        return text_result(user_stop::interrupted_text(), true);
     }
 
     if name == "run_steps" {
@@ -785,7 +879,7 @@ fn state_after_launch(desktop: Option<&mut (dyn Desktop + '_)>, launched: &str, 
     while let Ok(outline) = &read
         && still_loading(outline, query.is_some())
         && std::time::Instant::now() < deadline
-        && !user_stop::stopped()
+        && !user_stop::interrupted()
     {
         std::thread::sleep(std::time::Duration::from_millis(120));
         read = read_app_state(desktop, pid, options, query);
@@ -1186,18 +1280,20 @@ fn wait_request(args: &Value) -> Result<f64, DesktopError> {
     }
 }
 
-/// The refusal an acting tool returns once the person has pressed Escape twice.
-fn stopped_by_user() -> DesktopError {
-    DesktopError::new(user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT))
+/// What a wait returns once the person has pressed Escape twice, or the client
+/// has cancelled the request.
+fn interrupted() -> DesktopError {
+    let text = user_stop::interrupted_text();
+    DesktopError::new(text.strip_prefix("error: ").unwrap_or(text))
 }
 
-/// Sleep for `seconds`, in slices, so Escape pressed twice by the person ends
-/// it at once.
+/// Sleep for `seconds`, in slices, so Escape pressed twice by the person, or
+/// the client cancelling the request, ends it at once.
 fn pause(seconds: f64) -> Result<(), DesktopError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
     loop {
-        if user_stop::stopped() {
-            return Err(stopped_by_user());
+        if user_stop::interrupted() {
+            return Err(interrupted());
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -1427,7 +1523,7 @@ fn once_filled(
         std::thread::sleep(std::time::Duration::from_millis(70));
         let now = read()?;
         let settled = now == before && now != first;
-        if settled || std::time::Instant::now() >= deadline || user_stop::stopped() {
+        if settled || std::time::Instant::now() >= deadline || user_stop::interrupted() {
             return Ok(now);
         }
         before = now;
@@ -1634,7 +1730,7 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
         // then done, and the agent pressing it again would do it twice (a
         // second digit in Calculator) or act on whatever the page became.
         PointWait::Read if user_click::available() => {
-            match user_click::wait(click_area(), hold, &user_stop::stopped) {
+            match user_click::wait(click_area(), hold, &user_stop::interrupted) {
                 user_click::Outcome::TimedOut => Ok(format!(
                     "pointed at ({x:.0}, {y:.0}){caption} for {}s — no input was sent; act on it now",
                     format_seconds(seconds)
@@ -1644,7 +1740,7 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
                     cursor.unpoint();
                     Err(DesktopError::new(pressed_during_caption(&what, took.as_secs_f64())))
                 }
-                user_click::Outcome::Stopped => Err(stopped_by_user()),
+                user_click::Outcome::Stopped => Err(interrupted()),
             }
         }
         PointWait::Read => {
@@ -1656,7 +1752,7 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
         }
         PointWait::Click => {
             let area = click_area();
-            let outcome = user_click::wait(area, hold, &user_stop::stopped);
+            let outcome = user_click::wait(area, hold, &user_stop::interrupted);
             // Their turn is over either way: the caption comes down.
             #[cfg(any(windows, target_os = "linux"))]
             cursor.unpoint();
@@ -1675,7 +1771,7 @@ fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopEr
                     "timed out after {}s: the person did not click {what}{caption} — ask them whether to go on",
                     format_seconds(seconds)
                 ))),
-                user_click::Outcome::Stopped => Err(stopped_by_user()),
+                user_click::Outcome::Stopped => Err(interrupted()),
             }
         }
     }
@@ -1727,7 +1823,7 @@ fn repeated(text: &str, combo: &str, repeat: u64) -> String {
 /// What press_key answers when the person's Escape twice ended a repeat
 /// partway: the presses not made must not read as made.
 fn repeat_stopped(combo: &str, made: u64, asked: u64) -> DesktopError {
-    DesktopError::new(format!("{} ({combo} was pressed {made} of {asked} times)", stopped_by_user()))
+    DesktopError::new(format!("{} ({combo} was pressed {made} of {asked} times)", interrupted()))
 }
 
 /// wait_for: read the app with the query every 200 ms until something matches
@@ -1776,10 +1872,10 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
                 read => read,
             }
         },
-        user_stop::stopped,
+        user_stop::interrupted,
         |took, left| {
             if evented {
-                settle::wait_for_change_now(since.get(), took, left, &user_stop::stopped);
+                settle::wait_for_change_now(since.get(), took, left, &user_stop::interrupted);
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(200).min(left).max(std::time::Duration::from_millis(1)));
             }
@@ -1794,9 +1890,7 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
             },
             elapsed.as_millis()
         )),
-        Err(desktop_extra::PollEnd::Stopped) => Err(DesktopError::new(
-            user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT),
-        )),
+        Err(desktop_extra::PollEnd::Stopped) => Err(interrupted()),
         Err(desktop_extra::PollEnd::Failed(error)) => Err(error),
         Err(desktop_extra::PollEnd::TimedOut(elapsed, listing)) => {
             Err(DesktopError::new(desktop_extra::wait_timeout_text(state, query, &app, elapsed, &listing)))
@@ -1927,7 +2021,7 @@ fn run_desktop_tool(
             };
             let mut made = 1;
             let mut between = || {
-                if user_stop::stopped() {
+                if user_stop::interrupted() {
                     return false;
                 }
                 if escape {
@@ -2270,10 +2364,10 @@ mod tests {
         for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
             assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": version })), version);
         }
-        assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": "2099-01-01" })), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": "2099-01-01" })), "2025-11-25");
         // The modern revision has no handshake, so initialize never selects it.
-        assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": "2026-07-28" })), "2024-11-05");
-        assert_eq!(negotiate_protocol_version(&json!({})), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": "2026-07-28" })), "2025-11-25");
+        assert_eq!(negotiate_protocol_version(&json!({})), "2025-11-25");
     }
 
     #[test]
@@ -2319,6 +2413,17 @@ mod tests {
         assert_eq!(called["resultType"], json!("complete"));
         assert_eq!(called["isError"], json!(false));
         assert!(super::dispatch_in(&modern, "nope/nope", &json!({}), None, &mut browser).is_err());
+
+        let mut code = |era: &super::protocol::Era, method: &str, params: serde_json::Value| {
+            super::dispatch_in(era, method, &params, None, &mut browser).err().map(|error| error.0)
+        };
+        let legacy = super::protocol::Era::Legacy;
+        assert_eq!(code(&modern, "ping", json!({})), Some(-32601), "2026-07-28 has no ping");
+        assert_eq!(code(&legacy, "ping", json!({})), None);
+        for era in [&modern, &legacy] {
+            assert_eq!(code(era, "tools/call", json!({ "name": "nope" })), Some(-32602));
+            assert_eq!(code(era, "tools/call", json!({})), Some(-32602));
+        }
     }
 
     #[test]

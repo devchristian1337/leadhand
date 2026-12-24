@@ -168,6 +168,17 @@ pub fn stopped() -> bool {
     with_state(|state| state.is_stopped())
 }
 
+/// The call running now should end: the person took over, or the client
+/// cancelled the request.
+pub fn interrupted() -> bool {
+    stopped() || crate::cancel::requested()
+}
+
+/// What a tool that was interrupted returns.
+pub fn interrupted_text() -> &'static str {
+    if crate::cancel::requested() { crate::cancel::CANCELLED_TEXT } else { STOPPED_TEXT }
+}
+
 /// The person spoke to the voice assistant after stopping it: what they say
 /// next is a new request, with no need to wait for the quiet that lifts a stop.
 #[cfg_attr(not(windows), allow(dead_code))]

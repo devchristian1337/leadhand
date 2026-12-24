@@ -54,7 +54,7 @@ func toolWaitFor(_ args: [String: Any]) -> String {
     let started = Date()
     var firstRead = true
     while true {
-        if UserStop.shared.isStopped { return UserStop.refusal }
+        if let interruption = UserStop.shared.interruption { return interruption }
         let out = toolGetAppState(["app": target, "query": query])
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         if state == "gone" {

@@ -58,8 +58,15 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable 
         let quoted = text.count > 60 ? String(text.prefix(60)) + "…" : text
         guard wait else { return "said \"\(quoted)\" (still speaking)" }
         // Long enough for 1000 characters at the slowest rate.
-        if done.wait(timeout: .now() + 180) == .timedOut { return "error: speech did not finish within 180 s" }
-        if UserStop.shared.isStopped { return UserStop.refusal }
+        let limit = DispatchTime.now() + 180
+        while done.wait(timeout: min(limit, DispatchTime.now() + 0.05)) == .timedOut {
+            if Cancellation.shared.isRequested {
+                stop()
+                return Cancellation.text
+            }
+            if DispatchTime.now() >= limit { return "error: speech did not finish within 180 s" }
+        }
+        if let interruption = UserStop.shared.interruption { return interruption }
         return "said \"\(quoted)\""
     }
 
@@ -228,7 +235,7 @@ func toolListen(_ args: [String: Any]) -> String {
         let quietFor = Date().timeIntervalSince(lastChange)
         let anything = !heard.isEmpty
         lock.unlock()
-        if finished || UserStop.shared.isStopped { break }
+        if finished || UserStop.shared.interruption != nil { break }
         // The person stopped talking.
         if anything && quietFor > 1.5 { break }
     }
@@ -248,7 +255,7 @@ func toolListen(_ args: [String: Any]) -> String {
     let text = heard.trimmingCharacters(in: .whitespacesAndNewlines)
     let problem = failure
     lock.unlock()
-    if UserStop.shared.isStopped { return UserStop.refusal }
+    if let interruption = UserStop.shared.interruption { return interruption }
     if !text.isEmpty { return "heard: \"\(text)\"" }
     if let problem { return "error: speech recognition failed: \(problem)" }
     return "heard nothing within \(Int(timeout.rounded())) s"

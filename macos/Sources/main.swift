@@ -2386,7 +2386,7 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
     let pid = opened.processIdentifier
     let deadline = Date().addingTimeInterval(wait)
     var windows = onScreenWindowCount(pid: pid)
-    while windows == 0, Date() < deadline {
+    while windows == 0, Date() < deadline, !Cancellation.shared.isRequested {
         usleep(250_000)
         windows = onScreenWindowCount(pid: pid)
     }
@@ -3124,7 +3124,7 @@ func toolPointAt(_ args: [String: Any]) -> String {
             return "error: the person clicked \(what) themselves \(String(format: "%.1f", took))s into the caption, "
                 + "so this step is already done — do not perform it again: read the app, then go on from the next step"
         case .stopped:
-            return UserStop.refusal
+            return UserStop.shared.interruption ?? UserStop.refusal
         case .timedOut:
             return "pointed at \(place)\(caption) for \(formatSeconds(seconds)) — no input was sent; act on it now"
         }
@@ -3142,19 +3142,19 @@ func toolPointAt(_ args: [String: Any]) -> String {
             return "error: timed out after \(formatSeconds(seconds)): the person did not click \(what)\(caption) — "
                 + "ask them whether to go on"
         case .stopped:
-            return UserStop.refusal
+            return UserStop.shared.interruption ?? UserStop.refusal
         }
     default:
         return "pointing at \(place)\(caption) for \(formatSeconds(seconds)) — no input was sent"
     }
 }
 
-/// Sleep for `seconds` in slices, so Escape-twice from the user ends it at
-/// once. Returns the refusal when they stopped the agent.
+/// Sleep for `seconds` in slices, so Escape-twice from the user, or the client
+/// cancelling the request, ends it at once. Returns the reason when one did.
 func pauseUnlessStopped(_ seconds: Double) -> String? {
     let deadline = Date().addingTimeInterval(seconds)
     while true {
-        if UserStop.shared.isStopped { return UserStop.refusal }
+        if let interruption = UserStop.shared.interruption { return interruption }
         let left = deadline.timeIntervalSinceNow
         if left <= 0 { return nil }
         usleep(useconds_t(min(left, 0.05) * 1_000_000))
@@ -3209,7 +3209,7 @@ func waitForUserClick(in area: CGRect, limit: TimeInterval) -> UserClickOutcome 
     let started = Date()
     var watch = ClickWatch()
     while true {
-        if UserStop.shared.isStopped { return .stopped }
+        if UserStop.shared.interruption != nil { return .stopped }
         let down = CGEventSource.buttonState(.combinedSessionState, button: .left)
         if let at = CGEvent(source: nil)?.location, watch.step(down: down, inside: area.contains(at)) {
             return .clicked(Date().timeIntervalSince(started))
@@ -3275,7 +3275,7 @@ func toolWait(_ args: [String: Any]) -> String {
     // In slices, so Escape-twice from the user ends the wait at once.
     let deadline = Date().addingTimeInterval(seconds)
     while true {
-        if UserStop.shared.isStopped { return UserStop.refusal }
+        if let interruption = UserStop.shared.interruption { return interruption }
         let left = deadline.timeIntervalSinceNow
         if left <= 0 { break }
         usleep(useconds_t(min(left, 0.05) * 1_000_000))
@@ -7695,6 +7695,10 @@ func advertisedToolDefs() -> [[String: Any]] {
     }
 }
 
+/// Every tool this server has, shown to the client or not: a browser tool
+/// called while browser control is off says so itself.
+let knownToolNames = Set(toolDefs.compactMap { $0["name"] as? String })
+
 // MARK: - Server identity
 
 let serverVersion = "0.20.1"
@@ -8036,6 +8040,8 @@ func runSteps(_ args: [String: Any]) -> [String: Any] {
 /// One tool call's result, as `tools/call` answers it. `run_steps` calls this
 /// for every step, so a step gets exactly the checks a direct call would.
 func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
+    // A cancelled request runs nothing more, looking included.
+    if Cancellation.shared.isRequested { return textResult(Cancellation.text, isError: true) }
     // Handled ahead of the Accessibility check: screen capture is gated by
     // Screen Recording, a separate permission, so screenshots should still
     // work if only that one is granted.
@@ -8135,21 +8141,22 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
 
 // MARK: - JSON-RPC over stdio
 
-func send(_ payload: [String: Any]) {
+/// Write one message: an answer, or the answers to a batch.
+func send(_ payload: Any) {
     guard let data = try? JSONSerialization.data(withJSONObject: payload),
           let line = String(data: data, encoding: .utf8) else { return }
     print(line)
     fflush(stdout)
 }
 
-func respond(id: Any, result: [String: Any]) {
-    send(["jsonrpc": "2.0", "id": id, "result": result])
+func resultResponse(_ id: RequestID, _ result: [String: Any]) -> [String: Any] {
+    ["jsonrpc": "2.0", "id": id.json, "result": result]
 }
 
-func respondError(id: Any, code: Int, message: String, data: [String: Any]? = nil) {
-    var error: [String: Any] = ["code": code, "message": message]
-    if let data { error["data"] = data }
-    send(["jsonrpc": "2.0", "id": id, "error": error])
+func errorResponse(_ id: RequestID?, _ refusal: ProtocolRefusal) -> [String: Any] {
+    var error: [String: Any] = ["code": refusal.code, "message": refusal.message]
+    if let data = refusal.data { error["data"] = data }
+    return ["jsonrpc": "2.0", "id": id?.json ?? NSNull(), "error": error]
 }
 
 func textResult(_ s: String, isError: Bool = false) -> [String: Any] {
@@ -8287,59 +8294,80 @@ NSApp.setActivationPolicy(.accessory)
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
-// The JSON-RPC loop blocks on readLine, so it cannot own the main thread: AppKit
-// needs the main run loop to draw the overlay. Requests are handled on a
-// background queue and UI work hops back to main.
-func runJSONRPCLoop() {
-while let line = readLine(strippingNewline: true) {
-    if line.trimmingCharacters(in: CharacterSet.whitespaces).isEmpty { continue }
-    let parsed: Any
-    do {
-        parsed = try JSONSerialization.jsonObject(with: Data(line.utf8))
-    } catch {
-        // Same reply as the Rust server: a client that sent garbage should
-        // hear about it rather than wait forever on a request it thinks is live.
-        fputs("leadhand: malformed JSON: \(error.localizedDescription)\n", stderr)
-        respondError(id: NSNull(), code: -32700, message: "Parse error: \(error.localizedDescription)")
-        continue
-    }
-    guard let msg = parsed as? [String: Any], let method = msg["method"] as? String else {
-        // Valid JSON that is not a request. Answer only when there is an id to
-        // answer to (or no way to tell), never a notification.
-        let id = (parsed as? [String: Any])?["id"]
-        if (parsed as? [String: Any]) == nil || id != nil {
-            respondError(id: id ?? NSNull(), code: -32600, message: "Invalid Request: expected a JSON-RPC object with a method")
+let inboundQueue = InboundQueue()
+
+/// Read the client's messages on a thread of their own, so a cancellation is
+/// seen while the call it names is still running. What was read before stdin
+/// closes is still answered.
+func readStdin() {
+    while let line = readInputLine() {
+        // A blank line: nothing but spaces, tabs and line endings.
+        if line.allSatisfy({ $0 == 0x20 || (0x09...0x0D).contains($0) }) { continue }
+        let inbound = readInbound(line)
+        switch inbound {
+        case .one(let message): noteArrival(message)
+        case .batch(let messages): messages.forEach(noteArrival)
+        case .malformed: break
         }
-        continue
+        inboundQueue.push(inbound)
     }
+    inboundQueue.close()
+}
 
-    let id = msg["id"]
-    let requestParams = msg["params"] as? [String: Any] ?? [:]
+/// Note what cannot wait for its turn: that a request is there to be
+/// cancelled, and that one was.
+func noteArrival(_ message: ClientMessage) {
+    switch message {
+    case .request(let id, _, _):
+        Cancellation.shared.arrived(id)
+    case .notification("notifications/cancelled", let params):
+        if let id = RequestID(params["requestId"]) { Cancellation.shared.cancel(id) }
+        // Host aborted the turn — drop the pointer immediately.
+        AgentCursor.shared.hide()
+    default:
+        break
+    }
+}
 
+/// Run one message. nil when there is nothing to answer: a notification, or a
+/// request the client cancelled.
+func serve(_ message: ClientMessage) -> [String: Any]? {
+    switch message {
+    case .notification, .ignored:
+        return nil
+    case .invalid(let id, let refusal):
+        return errorResponse(id, refusal)
+    case .request(let id, let method, let params):
+        guard Cancellation.shared.begin(id) else { return nil }
+        let response: [String: Any]
+        switch answerRequest(method, params) {
+        case .success(let result): response = resultResponse(id, result)
+        case .failure(let refusal): response = errorResponse(id, refusal)
+        }
+        return Cancellation.shared.finish(id) ? response : nil
+    }
+}
+
+func answerRequest(_ method: String, _ params: [String: Any]) -> Result<[String: Any], ProtocolRefusal> {
     // A modern (2026-07-28) request names its revision in `_meta`; one that
     // cannot be served under any revision is refused before anything runs.
-    // Notifications are never answered, so only requests are checked.
-    var era = ProtocolEra.legacy
-    if let id {
-        switch classifyRequest(method, requestParams) {
-        case .success(let chosen): era = chosen
-        case .failure(let refusal):
-            respondError(id: id, code: refusal.code, message: refusal.message, data: refusal.data)
-            continue
-        }
+    let era: ProtocolEra
+    switch classifyRequest(method, params) {
+    case .success(let chosen): era = chosen
+    case .failure(let refusal): return .failure(refusal)
     }
     /// The answer in the envelope its revision expects: unchanged for legacy,
     /// with `resultType` and the server's identity for modern.
-    func answer(_ result: [String: Any], cacheable: Bool = false) {
-        guard case .modern = era else { return respond(id: id ?? NSNull(), result: result) }
+    func answer(_ result: [String: Any], cacheable: Bool = false) -> Result<[String: Any], ProtocolRefusal> {
+        guard case .modern = era else { return .success(result) }
         let body = cacheable ? cacheableResult(result) : result
-        respond(id: id ?? NSNull(), result: completeModernResult(body, serverInfo: serverInfo))
+        return .success(completeModernResult(body, serverInfo: serverInfo))
     }
 
     switch method {
     case "initialize":
-        respond(id: id ?? NSNull(), result: [
-            "protocolVersion": negotiatedProtocolVersion(requestParams),
+        return .success([
+            "protocolVersion": negotiatedProtocolVersion(params),
             "capabilities": serverCapabilities,
             "serverInfo": serverInfo,
             "instructions": serverInstructions,
@@ -8347,55 +8375,80 @@ while let line = readLine(strippingNewline: true) {
 
     case "server/discover":
         // Only a modern request gets here: classifyRequest refuses one without `_meta`.
-        guard id != nil else { break }
-        answer([
+        return answer([
             "supportedVersions": supportedProtocolVersions,
             "capabilities": serverCapabilities,
             "instructions": serverInstructions,
         ], cacheable: true)
 
     case "tools/list":
-        answer(["tools": advertisedToolDefs()], cacheable: true)
+        return answer(["tools": advertisedToolDefs()], cacheable: true)
 
     case "tools/call":
         // Pointer fade is keyed to Computer Use tool traffic: stay up while
         // tools are in flight / chained, fade once the task stops calling.
-        do {
-            AgentCursor.shared.noteDesktopToolStarted()
-            defer { AgentCursor.shared.noteDesktopToolFinished() }
+        AgentCursor.shared.noteDesktopToolStarted()
+        defer { AgentCursor.shared.noteDesktopToolFinished() }
 
-            guard let id else { break }
-            guard let name = requestParams["name"] as? String else {
-                respondError(id: id, code: -32602, message: "missing tool name")
-                break
-            }
-            let args = requestParams["arguments"] as? [String: Any] ?? [:]
+        if let refusal = toolCallRefusal(params, known: knownToolNames) { return .failure(refusal) }
+        let name = params["name"] as? String ?? ""
+        let args = params["arguments"] as? [String: Any] ?? [:]
 
-            if let refusal = UserStop.shared.admit(name) {
-                answer(textResult(refusal, isError: true))
-                break
-            }
-            let began = Date()
-            let result = topLevelCall(name, args)
-            if name != "start_recording" && name != "stop_recording" {
-                Recorder.shared.record(name, args, result, ms: Int(Date().timeIntervalSince(began) * 1000))
-            }
-            answer(result)
+        if let refusal = UserStop.shared.admit(name) { return answer(textResult(refusal, isError: true)) }
+        let began = Date()
+        let result = topLevelCall(name, args)
+        if name != "start_recording" && name != "stop_recording" {
+            Recorder.shared.record(name, args, result, ms: Int(Date().timeIntervalSince(began) * 1000))
         }
+        return answer(result)
 
-    case "ping":
-        // Gone from the modern revision; still answered for clients that probe with it.
-        answer([:])
-
-    case "notifications/cancelled":
-        // Host aborted the turn — drop the pointer immediately.
-        AgentCursor.shared.hide()
+    // The modern revision has no ping.
+    case "ping" where era == .legacy:
+        return .success([:])
 
     default:
-        // Notifications carry no id and require no reply.
-        if let id { respondError(id: id, code: -32601, message: "method not found: \(method)") }
+        return .failure(ProtocolRefusal(code: -32601, message: "method not found: \(method)", data: nil))
     }
 }
+
+// The JSON-RPC loop blocks waiting for messages, so it cannot own the main
+// thread: AppKit needs the main run loop to draw the overlay. Requests are
+// handled on a background queue and UI work hops back to main.
+func runJSONRPCLoop() {
+    // Whether the client's handshake chose the one revision with batches.
+    var batching = false
+    while let inbound = inboundQueue.next() {
+        switch inbound {
+        case .malformed(let why):
+            // Same reply as the Rust server: a client that sent garbage should
+            // hear about it rather than wait forever on a request it thinks is live.
+            fputs("leadhand: malformed JSON: \(why)\n", stderr)
+            send(errorResponse(nil, ProtocolRefusal(code: -32700, message: "Parse error: \(why)", data: nil)))
+
+        case .one(let message):
+            if case .request(_, "initialize", let params) = message {
+                batching = negotiatedProtocolVersion(params) == batchingProtocolVersion
+            }
+            if let answer = serve(message) { send(answer) }
+
+        case .batch(let messages) where batching && !messages.isEmpty:
+            let answers = messages.compactMap { message -> [String: Any]? in
+                if case .request(let id, "initialize", _) = message {
+                    guard Cancellation.shared.drop(id) else { return nil }
+                    return errorResponse(id, ProtocolRefusal(
+                        code: -32600, message: "Invalid Request: initialize cannot be part of a batch", data: nil))
+                }
+                return serve(message)
+            }
+            if !answers.isEmpty { send(answers) }
+
+        case .batch(let messages):
+            for case .request(let id, _, _) in messages { _ = Cancellation.shared.drop(id) }
+            send(errorResponse(nil, ProtocolRefusal(
+                code: -32600,
+                message: "Invalid Request: expected one JSON-RPC object with a method, not a batch", data: nil)))
+        }
+    }
     // stdin closed: the client is gone, so the process should follow.
     Recorder.shared.flushOnExit()
     cleanupAgentBrowserTabsOnExit()
@@ -8405,6 +8458,7 @@ while let line = readLine(strippingNewline: true) {
 }
 
 UserStop.shared.start()
-// A dedicated thread: the loop blocks on stdin for the life of the process.
-spawnBlockingThread("mcp.stdin") { runJSONRPCLoop() }
+// Dedicated threads: both block for the life of the process.
+spawnBlockingThread("mcp.stdin") { readStdin() }
+spawnBlockingThread("mcp.requests") { runJSONRPCLoop() }
 NSApp.run()

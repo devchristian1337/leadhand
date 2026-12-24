@@ -43,6 +43,20 @@ pub fn is_read_only(name: &str) -> bool {
         .any(|tool| tool == name)
 }
 
+/// Whether this server has a tool by that name, shown to the client or not: a
+/// browser tool called while browser control is off says so itself.
+pub fn is_known(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| match all_tool_defs() {
+            Value::Array(defs) => {
+                defs.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect()
+            }
+            _ => Default::default(),
+        })
+        .contains(name)
+}
+
 pub fn tool_defs() -> Value {
     let Value::Array(defs) = all_tool_defs() else {
         unreachable!("tool defs are an array literal");

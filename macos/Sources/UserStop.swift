@@ -137,6 +137,13 @@ final class UserStop: @unchecked Sendable {
         return state.stopped
     }
 
+    /// Why the call running now should end, or nil: the person took over, or
+    /// the client cancelled the request.
+    var interruption: String? {
+        if Cancellation.shared.isRequested { return Cancellation.text }
+        return isStopped ? Self.refusal : nil
+    }
+
     func noteAgentEscape() {
         lock.lock()
         state.agentSentEscape(at: Self.now())

@@ -200,9 +200,9 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
         match ask {
             Ask::Log(line) => push_log(&mut outcome.logs, &mut dropped_logs, line),
             Ask::Call(name, args) => {
-                let reply = if crate::user_stop::stopped() {
+                let reply = if crate::user_stop::interrupted() {
                     abort.store(true, Ordering::SeqCst);
-                    json!({ "thrown": crate::user_stop::STOPPED_TEXT.trim_start_matches("error: ") })
+                    json!({ "thrown": crate::user_stop::interrupted_text().trim_start_matches("error: ") })
                 } else if forbidden(&name) {
                     json!({ "thrown": format!("run_script cannot call {name}") })
                 } else if !known.iter().any(|tool| tool == &name) {
@@ -236,8 +236,8 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
                     Ending::Returned(value) => outcome.returned = value,
                     Ending::Threw(message) => {
                         let timed_out = Instant::now() >= deadline;
-                        outcome.threw = Some(if crate::user_stop::stopped() {
-                            crate::user_stop::STOPPED_TEXT.trim_start_matches("error: ").to_string()
+                        outcome.threw = Some(if crate::user_stop::interrupted() {
+                            crate::user_stop::interrupted_text().trim_start_matches("error: ").to_string()
                         } else if timed_out && message.contains("interrupted") {
                             format!("stopped after {} ms (timeout_ms)", started.elapsed().as_millis())
                         } else {
@@ -283,7 +283,7 @@ fn evaluate(
     runtime.set_max_stack_size(1024 * 1024);
     let interrupt = abort.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupt.load(Ordering::SeqCst) || Instant::now() >= deadline || crate::user_stop::stopped()
+        interrupt.load(Ordering::SeqCst) || Instant::now() >= deadline || crate::user_stop::interrupted()
     })));
     let context = match Context::full(&runtime) {
         Ok(context) => context,

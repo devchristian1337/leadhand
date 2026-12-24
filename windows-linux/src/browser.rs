@@ -27,7 +27,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,8 @@ use crate::bridge_diag::{self, OwnerRecord};
 
 /// Timeout for extension replies; a stuck call must not wedge a turn.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a waiting call checks whether the client cancelled it.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// How long a call made while the bridge is starting up waits for the
 /// extension to connect before it is answered with the startup error (#91).
 const STARTUP_WAIT: Duration = Duration::from_secs(10);
@@ -414,11 +416,22 @@ impl Hub {
             lock(pending).remove(&id);
             return Err(link);
         }
-        Ok(match reply.recv_timeout(timeout) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                lock(pending).remove(&id);
-                Err(CallError::Timeout(timeout_message(command, timeout)))
+        // In slices, so a request the client cancels does not hold the server
+        // until Chrome answers.
+        let deadline = Instant::now() + timeout;
+        Ok(loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match reply.recv_timeout(left.min(CANCEL_POLL)) {
+                Ok(outcome) => break outcome,
+                Err(_) if crate::cancel::requested_here() => {
+                    lock(pending).remove(&id);
+                    break Err(CallError::Timeout("the client cancelled this request".into()));
+                }
+                Err(RecvTimeoutError::Timeout) if left > CANCEL_POLL => {}
+                Err(_) => {
+                    lock(pending).remove(&id);
+                    break Err(CallError::Timeout(timeout_message(command, timeout)));
+                }
             }
         })
     }
