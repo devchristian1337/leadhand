@@ -45,6 +45,12 @@ const POINTER_SETTLE: std::time::Duration = std::time::Duration::from_millis(20)
 /// How long an app gets to read the keys sent to it before a keycode borrowed
 /// for them means something else again.
 const KEYS_READ: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long a field has to take the keys once it was asked to.
+const FOCUS_WAIT: std::time::Duration = std::time::Duration::from_millis(320);
+/// How long to go on asking its window to come forward. A window manager can be
+/// far behind: Openbox reads its key bindings again for every keycode that
+/// type_text borrows, and was still at it 2.3 s after a line of 50 accents.
+const RAISE_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How much of the front app is searched for a focused password field before
 /// text is typed without an element: enough for ordinary windows, without
@@ -420,25 +426,40 @@ impl LinuxDesktop {
         (front == 0 || pid == 0 || front == pid) && self.has_focus(element)
     }
 
-    /// `takes_keys`, given the moment a window needs to come forward.
-    fn soon_takes_keys(&self, element: &ElementRef) -> bool {
-        (0..16).any(|look| {
-            if look > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+    /// `takes_keys`, given the time a window needs to come forward.
+    fn soon_takes_keys(&self, element: &ElementRef, wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if self.takes_keys(element) {
+                return true;
             }
-            self.takes_keys(element)
-        })
+            if std::time::Instant::now() >= deadline || crate::user_stop::interrupted() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// For a toolkit or window manager that gives an element the focus inside
     /// a window it leaves behind: raise the window, then ask again.
     fn raise_and_focus(&self, element: &ElementRef) -> bool {
         let pid = self.pid_for_bus(&element.bus);
-        if pid != 0 {
-            let _ = self.raise_x11_window(pid);
+        let deadline = std::time::Instant::now() + RAISE_WAIT;
+        // Asked again until it holds: one that is behind still has earlier
+        // requests to get through, and with those done late the window that
+        // was in front before could end up there for good.
+        loop {
+            if pid != 0 {
+                let _ = self.raise_x11_window(pid);
+            }
+            let _ = self.grab_focus(element);
+            if self.soon_takes_keys(element, FOCUS_WAIT) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline || crate::user_stop::interrupted() {
+                return false;
+            }
         }
-        let _ = self.grab_focus(element);
-        self.soon_takes_keys(element)
     }
 
     /// The pid of the app in front; 0 when the window manager does not say.
@@ -459,7 +480,7 @@ impl LinuxDesktop {
         // key would then replace it: put the caret back afterwards.
         let caret = self.caret_offset(element).ok();
         let _ = self.grab_focus(element);
-        if !self.soon_takes_keys(element) && !self.raise_and_focus(element) {
+        if !self.soon_takes_keys(element, FOCUS_WAIT) && !self.raise_and_focus(element) {
             return Err(DesktopError::new(format!(
                 "e{id} did not take the keyboard focus, so nothing was typed: the text has a line break, which is \
                  typed as Return — click the field first, or use set_value"
@@ -915,8 +936,12 @@ impl LinuxDesktop {
     /// the app has had time to read it. An app looks a key up in the mapping
     /// when it gets to the event, not as it was when the key was sent: handed
     /// back right after the press, "perché" arrived as "perch".
+    ///
+    /// With none left to borrow, those already read are mapped anew without
+    /// being emptied first: every change makes the window manager and the apps
+    /// read the keyboard again.
     fn type_characters(&self, characters: impl Iterator<Item = char>) -> Result<()> {
-        let mut borrowed: Vec<Keycode> = Vec::new();
+        let mut borrowed = Borrowed::default();
         let mut typed = Ok(());
         for character in characters {
             typed = self.type_character(character, &mut borrowed);
@@ -932,38 +957,46 @@ impl LinuxDesktop {
         typed.and(returned)
     }
 
-    fn type_character(&self, character: char, borrowed: &mut Vec<Keycode>) -> Result<()> {
+    fn type_character(&self, character: char, borrowed: &mut Borrowed) -> Result<()> {
         let keysym = char_to_keysym(character);
         // Finds a character already borrowed for as well.
         if let Some((keycode, shift)) = self.keycode_for(keysym)? {
+            borrowed.pressed(keycode);
             return self.tap_keycode(keycode, shift);
         }
-        let (mut mapping, first) = self.keyboard_mapping()?;
+        let (mapping, first) = self.keyboard_mapping()?;
         let per = mapping.keysyms_per_keycode;
-        if spare_keycode(&mapping.keysyms, per, first).is_none() && !borrowed.is_empty() {
-            self.return_keycodes(borrowed)?;
-            mapping = self.keyboard_mapping()?.0;
-        }
-        let keycode = spare_keycode(&mapping.keysyms, per, first).ok_or_else(|| {
-            DesktopError::new(format!(
-                "'{character}' is not on the current keyboard layout and no spare keycode is free"
-            ))
-        })?;
-        // Noted first: a mapping that failed halfway is handed back too.
-        borrowed.push(keycode);
+        let keycode = match spare_keycode(&mapping.keysyms, per, first) {
+            Some(spare) => {
+                // Noted first: a mapping that failed halfway is handed back too.
+                borrowed.all.push(spare);
+                spare
+            }
+            None => {
+                if borrowed.read.is_empty() {
+                    std::thread::sleep(KEYS_READ);
+                    borrowed.all_read();
+                }
+                borrowed.read.pop_front().ok_or_else(|| {
+                    DesktopError::new(format!(
+                        "'{character}' is not on the current keyboard layout and no spare keycode is free"
+                    ))
+                })?
+            }
+        };
         self.map_keycode(keycode, &vec![keysym; per as usize])?;
         self.tap_keycode(keycode, false)
     }
 
     /// Hand borrowed keycodes back, empty as they were.
-    fn return_keycodes(&self, borrowed: &mut Vec<Keycode>) -> Result<()> {
-        if borrowed.is_empty() {
+    fn return_keycodes(&self, borrowed: &mut Borrowed) -> Result<()> {
+        if borrowed.all.is_empty() {
             return Ok(());
         }
         std::thread::sleep(KEYS_READ);
         let per = self.keyboard_mapping()?.0.keysyms_per_keycode as usize;
         let mut returned = Ok(());
-        for keycode in borrowed.drain(..) {
+        for keycode in borrowed.all.drain(..) {
             returned = self.map_keycode(keycode, &vec![0u32; per]).and(returned);
         }
         returned
@@ -1420,6 +1453,26 @@ fn focus_in_password<T>(roots: Vec<T>, limit: usize, mut read: impl FnMut(&T) ->
     false
 }
 
+/// The keycodes type_text has put characters on.
+#[derive(Default)]
+struct Borrowed {
+    all: Vec<Keycode>,
+    /// Those whose last press the app has had time to read, so that another
+    /// character can go on them.
+    read: std::collections::VecDeque<Keycode>,
+}
+
+impl Borrowed {
+    fn all_read(&mut self) {
+        self.read = self.all.iter().copied().collect();
+    }
+
+    /// Pressed again: what is on this one has to stay a while longer.
+    fn pressed(&mut self, keycode: Keycode) {
+        self.read.retain(|read| *read != keycode);
+    }
+}
+
 /// A keycode the layout leaves empty (every slot is NoSymbol), free to borrow.
 fn spare_keycode(keysyms: &[u32], per_keycode: u8, first: Keycode) -> Option<Keycode> {
     let index = keysyms.chunks(usize::from(per_keycode).max(1)).position(|slots| slots.iter().all(|symbol| *symbol == 0))?;
@@ -1787,7 +1840,7 @@ impl Desktop for LinuxDesktop {
                 // The focus inside a window that stays behind brings no keys:
                 // they would go to the window the person is in.
                 let behind = !crate::capture::on_wayland()
-                    && !self.soon_takes_keys(&reference)
+                    && !self.soon_takes_keys(&reference, FOCUS_WAIT)
                     && !(crate::policy::check_foreground("bring the field's window to the front for typing").is_ok()
                         && self.raise_and_focus(&reference));
                 let note = if behind {
@@ -2387,8 +2440,21 @@ impl Desktop for LinuxDesktop {
 mod tests {
     use super::{
         char_to_keysym, focus_in_password, insert_length, match_application, modifier_keysym, named_keysym,
-        spare_keycode, to_xtest_coord, truncate, typed_characters, typing_route, ElementRef, FocusNode, TypingRoute,
+        spare_keycode, to_xtest_coord, truncate, typed_characters, typing_route, Borrowed, ElementRef, FocusNode,
+        TypingRoute,
     };
+
+    #[test]
+    fn a_borrowed_keycode_pressed_again_is_not_the_next_to_change() {
+        let mut borrowed = Borrowed { all: vec![8, 97, 103], ..Default::default() };
+        assert!(borrowed.read.is_empty(), "nothing is known to be read yet");
+        borrowed.all_read();
+        borrowed.pressed(8);
+        borrowed.pressed(40);
+        assert_eq!(borrowed.read.pop_front(), Some(97));
+        assert_eq!(borrowed.read, [103]);
+        assert_eq!(borrowed.all, [8, 97, 103], "all of them are handed back");
+    }
 
     #[test]
     fn only_a_keycode_with_no_symbol_at_all_is_borrowed() {
