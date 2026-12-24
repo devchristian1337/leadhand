@@ -30,6 +30,16 @@ private let setExecutionTimeLimit: SetTimeLimit? = {
     return unsafeBitCast(symbol, to: SetTimeLimit.self)
 }()
 
+/// How often the engine asks whether a running script should stop.
+private let scriptWatchInterval = 0.1
+
+/// When a script has to stop; the engine's time limit callback asks it.
+private final class ScriptLimit {
+    let deadline: Date
+    init(deadline: Date) { self.deadline = deadline }
+    var isOver: Bool { Date() >= deadline || UserStop.shared.interruption != nil }
+}
+
 func runScript(_ args: [String: Any]) -> [String: Any] {
     guard let script = args["script"] as? String, !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         return textResult("error: missing required argument 'script'", isError: true)
@@ -128,11 +138,28 @@ func runScript(_ args: [String: Any]) -> [String: Any] {
     context.exceptionHandler = { _, exception in
         thrown = exception.map(describeException) ?? "error"
     }
+    // A script that catches what call() throws would go on until its timeout:
+    // the engine ends it, which a script cannot catch. When the callback says
+    // no, the script runs for another interval.
+    let limit = ScriptLimit(deadline: deadline)
     if let setExecutionTimeLimit {
-        setExecutionTimeLimit(JSContextGetGroup(context.jsGlobalContextRef), Double(timeoutMs) / 1000, nil, nil)
+        setExecutionTimeLimit(
+            JSContextGetGroup(context.jsGlobalContextRef), scriptWatchInterval,
+            { _, limit in
+                guard let limit else { return true }
+                return Unmanaged<ScriptLimit>.fromOpaque(limit).takeUnretainedValue().isOver
+            },
+            Unmanaged.passUnretained(limit).toOpaque())
     }
-    let value = context.evaluateScript("(function () {\n\(script)\n})()")
+    let value = withExtendedLifetime(limit) {
+        context.evaluateScript("(function () {\n\(script)\n})()")
+    }
+    if let setExecutionTimeLimit {
+        // Reading the results below is the server's work, not the script's.
+        setExecutionTimeLimit(JSContextGetGroup(context.jsGlobalContextRef), .infinity, nil, nil)
+    }
     let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+    if thrown != nil, stopReason == nil { stopReason = UserStop.shared.interruption }
     if thrown != nil, stopReason == nil, elapsed >= timeoutMs - 5 {
         stopReason = "stopped after \(timeoutMs) ms (timeout_ms)"
     }

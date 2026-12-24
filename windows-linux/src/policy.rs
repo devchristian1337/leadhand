@@ -352,10 +352,16 @@ fn foreground_required(action: &str, broken: Option<&str>) -> DesktopError {
 /// Seconds an approval prompt waits before counting as a refusal.
 #[cfg(any(windows, target_os = "linux"))]
 const PROMPT_TIMEOUT_SECS: u64 = 120;
+/// How often a prompt's answer, and whether it is still wanted, are looked at.
+#[cfg(any(windows, target_os = "linux", test))]
+const PROMPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Ask the user yes or no. `None` when no prompt can be shown on this system.
 #[cfg(windows)]
 fn confirm(title: &str, message: &str) -> Option<bool> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
@@ -364,7 +370,10 @@ fn confirm(title: &str, message: &str) -> Option<bool> {
     let (sender, receiver) = std::sync::mpsc::channel();
     // A message box blocks its thread until answered; waiting on a channel lets
     // an unanswered prompt count as "no" instead of stalling the server.
+    let thread = std::sync::Arc::new(AtomicU32::new(0));
+    let box_thread = thread.clone();
     std::thread::spawn(move || {
+        box_thread.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
         let answer = unsafe {
             MessageBoxW(
                 None,
@@ -375,29 +384,78 @@ fn confirm(title: &str, message: &str) -> Option<bool> {
         };
         let _ = sender.send(answer == IDYES);
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(PROMPT_TIMEOUT_SECS);
+    // A prompt nobody waits for any more is taken down, or a "Yes" given to it
+    // later would do nothing. The box may still be on its way up, so this is
+    // tried for a moment.
+    let give_up = deadline + Duration::from_secs(1);
+    let mut dropped: Option<Instant> = None;
     loop {
-        match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+        match receiver.recv_timeout(PROMPT_POLL) {
             Ok(answer) => return Some(answer),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                if std::time::Instant::now() < deadline && !crate::cancel::requested() => {}
-            Err(_) => return Some(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
+        let now = Instant::now();
+        if now < deadline && !crate::cancel::requested() {
+            continue;
+        }
+        if now >= give_up || dropped.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(1)) {
+            return Some(false);
+        }
+        dropped.get_or_insert(now);
+        answer_no(thread.load(Ordering::SeqCst));
+    }
+}
+
+/// Press "No" in the message box `thread` shows. A Yes/No box ignores being
+/// asked to close.
+#[cfg(windows)]
+fn answer_no(thread: u32) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, IDNO, PostMessageW, WM_COMMAND};
+    use windows::core::BOOL;
+    unsafe extern "system" fn press(window: HWND, _: LPARAM) -> BOOL {
+        let mut class = [0u16; 16];
+        let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+        // The class of every dialog box.
+        if String::from_utf16_lossy(&class[..length]) == "#32770" {
+            let _ = unsafe { PostMessageW(Some(window), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0)) };
+        }
+        true.into()
+    }
+    if thread != 0 {
+        let _ = unsafe { EnumThreadWindows(thread, Some(press), LPARAM(0)) };
     }
 }
 
 #[cfg(target_os = "linux")]
 fn confirm(title: &str, message: &str) -> Option<bool> {
-    use std::process::Command;
-    let timeout = PROMPT_TIMEOUT_SECS.to_string();
-    let zenity = Command::new("zenity")
-        .args(["--question", "--title", title, "--text", message, "--timeout", &timeout, "--no-wrap"])
-        .status();
-    if let Ok(status) = zenity {
-        return Some(status.success());
+    use std::process::{Command, Stdio};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PROMPT_TIMEOUT_SECS);
+    let mut zenity = Command::new("zenity");
+    zenity.args(["--question", "--title", title, "--text", message, "--no-wrap"]);
+    let mut kdialog = Command::new("kdialog");
+    kdialog.args(["--title", title, "--yesno", message]);
+    let child = [zenity, kdialog].into_iter().find_map(|mut prompt| prompt.stdin(Stdio::null()).spawn().ok())?;
+    Some(said_yes(child, deadline, &crate::cancel::requested))
+}
+
+/// Wait for a prompt run as a program: yes is a clean exit. One left without
+/// an answer, or no longer wanted, is ended and counts as no.
+#[cfg(any(target_os = "linux", test))]
+fn said_yes(mut prompt: std::process::Child, deadline: std::time::Instant, unwanted: &dyn Fn() -> bool) -> bool {
+    loop {
+        match prompt.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline && !unwanted() => std::thread::sleep(PROMPT_POLL),
+            _ => {
+                let _ = prompt.kill();
+                let _ = prompt.wait();
+                return false;
+            }
+        }
     }
-    let kdialog = Command::new("kdialog").args(["--title", title, "--yesno", message]).status();
-    kdialog.ok().map(|status| status.success())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -408,6 +466,35 @@ fn confirm(_title: &str, _message: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::{Policy, Rule};
+
+    /// Not a test of its own: the prompt `a_prompt_run_as_a_program…` starts.
+    #[test]
+    fn prompt_stand_in() {
+        if let Ok(seconds) = std::env::var("LEADHAND_TEST_PROMPT_SECS") {
+            std::thread::sleep(std::time::Duration::from_secs(seconds.parse().unwrap()));
+        }
+    }
+
+    // On Linux the prompt held the server until it was answered, also once the
+    // client had cancelled the request it was for.
+    #[test]
+    fn a_prompt_run_as_a_program_ends_when_it_is_not_wanted() {
+        use std::time::{Duration, Instant};
+        let prompt = |seconds: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "policy::tests::prompt_stand_in"])
+                .env("LEADHAND_TEST_PROMPT_SECS", seconds)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let far = || Instant::now() + Duration::from_secs(60);
+        assert!(super::said_yes(prompt("0"), far(), &|| false), "a clean exit is a yes");
+        let began = Instant::now();
+        assert!(!super::said_yes(prompt("30"), far(), &|| true));
+        assert!(!super::said_yes(prompt("30"), Instant::now(), &|| false));
+        assert!(began.elapsed() < Duration::from_secs(10), "took {:?}", began.elapsed());
+    }
 
     #[test]
     fn apps_match_name_or_id_ignoring_case_and_fall_back_to_star() {

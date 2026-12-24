@@ -177,6 +177,9 @@ function start() {
     ["wait", long],
     ["run_steps", { steps: [{ tool: "wait", args: long }, { tool: "wait", args: long }] }],
     ["run_script", { script: "call('wait', { seconds: 15 }); call('wait', { seconds: 15 });", timeout_ms: 60000 }],
+    // A script cannot go on by catching what a cancelled call throws.
+    ["run_script", { script: "while (true) { try { call('wait', { seconds: 15 }); } catch {} }", timeout_ms: 60000, max_calls: 1000 }],
+    ["run_script", { script: "while (true) {}", timeout_ms: 60000 }],
   ]) {
     call(`cancel-${name}`, name, args);
     await sleep(300);
