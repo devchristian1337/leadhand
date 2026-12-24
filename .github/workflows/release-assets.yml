@@ -1,6 +1,6 @@
 name: Release assets (Linux + Chrome extension)
 
-# The macOS (signed, universal) and Windows binaries are built on maintainer
+# The macOS (universal) and Windows binaries are built on maintainer
 # machines. This adds the assets an embedding app also needs and that no
 # maintainer machine builds: Linux x64/arm64 binaries and the Chrome extension.
 #
@@ -50,16 +50,16 @@ jobs:
       - name: Check the version it reports
         run: |
           reported=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-            | ./target/release/munim-computer-use | head -1 | grep -o '"version":"[^"]*"' | head -1)
+            | ./target/release/leadhand | head -1 | grep -o '"version":"[^"]*"' | head -1)
           echo "reported $reported"
           test "$reported" = '"version":"${{ inputs.version }}"'
       - name: Package
-        run: tar -czf "munim-computer-use-linux-${{ matrix.arch }}.tar.gz" -C target/release munim-computer-use
+        run: tar -czf "leadhand-linux-${{ matrix.arch }}.tar.gz" -C target/release leadhand
       - uses: actions/upload-artifact@v7
         with:
           retention-days: 1
           name: linux-${{ matrix.arch }}
-          path: windows-linux/munim-computer-use-linux-${{ matrix.arch }}.tar.gz
+          path: windows-linux/leadhand-linux-${{ matrix.arch }}.tar.gz
 
   extension:
     runs-on: ubuntu-latest
@@ -71,12 +71,12 @@ jobs:
       - name: Build and zip (manifest.json at the zip root)
         run: |
           node scripts/build-extension.mjs --out dist/chrome-extension
-          (cd dist/chrome-extension && zip -qr ../../munim-computer-use-chrome-extension.zip .)
+          (cd dist/chrome-extension && zip -qr ../../leadhand-chrome-extension.zip .)
       - uses: actions/upload-artifact@v7
         with:
           retention-days: 1
           name: chrome-extension
-          path: munim-computer-use-chrome-extension.zip
+          path: leadhand-chrome-extension.zip
 
   upload:
     needs: [linux, extension]
@@ -94,7 +94,7 @@ jobs:
           set -eu
           gh release upload "$TAG" assets/* --clobber --repo "$GITHUB_REPOSITORY"
           mkdir all && cd all
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'munim-computer-use-*'
-          sha256sum munim-computer-use-* | sort -k2 > SHA256SUMS.txt
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'leadhand-*'
+          sha256sum leadhand-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"

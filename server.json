@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.munimtechnologies/munim-computer-use",
-  "title": "Munim Computer Use",
+  "name": "io.github.devchristian1337/leadhand",
+  "title": "Leadhand",
   "description": "Accessibility-first desktop control for any agent: background input, agent pointer, zoom, Chrome.",
   "repository": {
-    "url": "https://github.com/munimtechnologies/munim-computer-use",
+    "url": "https://github.com/devchristian1337/leadhand",
     "source": "github"
   },
-  "websiteUrl": "https://munimtech.com/munim-computer-use",
+  "websiteUrl": "https://github.com/devchristian1337/leadhand",
   "version": "0.20.1",
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "munim-computer-use",
+      "identifier": "leadhand",
       "version": "0.20.1",
       "transport": {
         "type": "stdio"

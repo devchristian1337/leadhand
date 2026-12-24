@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       server:
-        description: "Server name, e.g. io.github.munimtechnologies/computer-use"
+        description: "Server name, e.g. io.github.devchristian1337/leadhand"
         required: true
       version:
         description: "Version to update (ignored when all-versions is true)"
@@ -24,7 +24,7 @@ on:
       message:
         description: "Message shown to clients"
         required: false
-        default: "Renamed to io.github.munimtechnologies/munim-computer-use"
+        default: "No longer maintained under this name"
 
 jobs:
   deprecate:

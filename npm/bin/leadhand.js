@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Launcher for the Computer Use MCP server.
+// Launcher for the Leadhand MCP server.
 //
 // The server itself is a native binary (Swift on macOS, Rust on Windows and
 // Linux). npm is the distribution channel MCP clients already know how to run,
-// so this script fetches the signed release binary that matches this package's
+// so this script fetches the release binary that matches this package's
 // version into a per-user cache on first run, then execs it with stdio passed
 // straight through — the MCP conversation never touches Node.
 "use strict";
@@ -14,27 +14,29 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 
 const pkg = require("../package.json");
-const REPO = "munimtechnologies/munim-computer-use";
+const REPO = "devchristian1337/leadhand";
 const VERSION = pkg.version;
 
 function assetFor(platform, arch) {
   if (platform === "darwin")
-    return { asset: "munim-computer-use-macos-universal.zip", binary: "munim-computer-use" };
+    return { asset: "leadhand-macos-universal.zip", binary: "leadhand" };
   if (platform === "win32" && arch === "x64")
-    return { asset: "munim-computer-use-windows-x64.zip", binary: "munim-computer-use.exe" };
+    return { asset: "leadhand-windows-x64.zip", binary: "leadhand.exe" };
   if (platform === "linux" && (arch === "x64" || arch === "arm64"))
-    return { asset: `munim-computer-use-linux-${arch}.tar.gz`, binary: "munim-computer-use" };
+    return { asset: `leadhand-linux-${arch}.tar.gz`, binary: "leadhand" };
   return null;
 }
 
+// On Windows %LOCALAPPDATA%\leadhand is also where the server keeps its own
+// files (policy.json, the native host), so the binaries get a folder in it.
 function cacheDir() {
   const base =
     process.env.COMPUTER_USE_CACHE_DIR ||
     (process.platform === "win32"
-      ? path.join(process.env.LOCALAPPDATA || os.homedir(), "munim-computer-use")
+      ? path.join(process.env.LOCALAPPDATA || os.homedir(), "leadhand", "npm")
       : path.join(
           process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"),
-          "munim-computer-use",
+          "leadhand",
         ));
   return path.join(base, VERSION);
 }
@@ -76,7 +78,7 @@ async function ensureBinary() {
   const target = assetFor(process.platform, process.arch);
   if (!target) {
     console.error(
-      `munim-computer-use: no prebuilt binary for ${process.platform}/${process.arch}.\n` +
+      `leadhand: no prebuilt binary for ${process.platform}/${process.arch}.\n` +
         `Build from source: https://github.com/${REPO}#build-from-source\n` +
         `then point COMPUTER_USE_BINARY at the result.`,
     );
@@ -96,7 +98,7 @@ async function ensureBinary() {
   try {
     const url = `https://github.com/${REPO}/releases/download/v${VERSION}/${target.asset}`;
     const zipPath = path.join(staging, target.asset);
-    console.error(`munim-computer-use: downloading ${target.asset} (v${VERSION})…`);
+    console.error(`leadhand: downloading ${target.asset} (v${VERSION})…`);
     await download(url, zipPath);
     extractZip(zipPath, staging);
     fs.rmSync(zipPath, { force: true });
@@ -130,12 +132,12 @@ async function main() {
     process.exit(code ?? 0);
   });
   child.on("error", (error) => {
-    console.error(`munim-computer-use: could not start ${binary}: ${error.message}`);
+    console.error(`leadhand: could not start ${binary}: ${error.message}`);
     process.exit(1);
   });
 }
 
 main().catch((error) => {
-  console.error(`munim-computer-use: ${error.message}`);
+  console.error(`leadhand: ${error.message}`);
   process.exit(1);
 });

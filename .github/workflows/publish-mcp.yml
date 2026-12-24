@@ -1,11 +1,11 @@
 name: Publish to npm and the MCP Registry
 
 # Publishing the GitHub release pushes its tag, which runs this: the npm
-# launcher (munim-computer-use) is published with npm trusted publishing, then
+# launcher (leadhand) is published with npm trusted publishing, then
 # the matching version is registered with the official MCP Registry. Both log
 # in with this job's GitHub OIDC token, so no npm token is stored anywhere and
 # no maintainer machine needs to be logged in to npm. npm trusts this workflow
-# by file name (`npm trust list munim-computer-use`); renaming it breaks that.
+# by file name (`npm trust list leadhand`); renaming it breaks that.
 #
 # The launcher downloads the binaries from the release, so publish the release
 # only once its assets are uploaded (see release-assets.yml).
@@ -47,9 +47,11 @@ jobs:
           # Trusted publishing needs npm 11.5.1 or later.
           node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)" \
             || { echo "npm $(npm --version) is too old for trusted publishing"; exit 1; }
-          if npm view "munim-computer-use@$VERSION" version >/dev/null 2>&1; then
-            echo "munim-computer-use@$VERSION is already on npm"
+          if npm view "leadhand@$VERSION" version >/dev/null 2>&1; then
+            echo "leadhand@$VERSION is already on npm"
           else
+            # The license travels with the package; npm takes it from its folder.
+            cp ../LICENSE .
             npm publish --access public
           fi
       - name: Install mcp-publisher

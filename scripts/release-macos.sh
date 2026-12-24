@@ -3,33 +3,33 @@
 #
 #   scripts/release-macos.sh [out-dir]
 #
-# Produces <out-dir>/munim-computer-use-macos-universal.zip (default out-dir:
+# Produces <out-dir>/leadhand-macos-universal.zip (default out-dir:
 # a new temp dir, printed at the end), ready to attach to the draft release.
 #
 # Notarization: a bare command-line binary cannot be stapled, so Gatekeeper
 # looks its ticket up online on first run. Notarizing does not change the
 # binary, so the zip's SHA-256 is the same before and after. It matters for
 # people who download the zip in a browser (quarantined); npx downloads are not
-# quarantined, and MT Code notarizes its own bundle.
+# quarantined.
 #
 # Environment:
-#   SIGN_IDENTITY   codesign identity (default: the Munim Developer ID)
-#   NOTARY_PROFILE  notarytool keychain profile (default: mtcode-notary;
+#   SIGN_IDENTITY   codesign identity, a "Developer ID Application: ..." (required)
+#   NOTARY_PROFILE  notarytool keychain profile (default: leadhand-notary;
 #                   create one with `xcrun notarytool store-credentials`)
 #   SKIP_NOTARIZE=1 build and sign only
 set -euo pipefail
 
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Sheehan Munim (6T5J6U2UVT)}"
-NOTARY_PROFILE="${NOTARY_PROFILE:-mtcode-notary}"
+SIGN_IDENTITY="${SIGN_IDENTITY:?set it to your Developer ID Application identity (security find-identity -v -p codesigning)}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-leadhand-notary}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/munim-computer-use-macos.XXXX")}"
+OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/leadhand-macos.XXXX")}"
 mkdir -p "$OUT"
-ZIP="$OUT/munim-computer-use-macos-universal.zip"
+ZIP="$OUT/leadhand-macos-universal.zip"
 
 cd "$ROOT/macos"
 swift build -c release --arch arm64 --arch x86_64
 BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
-BIN="$BIN_DIR/munim-computer-use"
+BIN="$BIN_DIR/leadhand"
 # This lipo takes one arch per -verify_arch call.
 for arch in arm64 x86_64; do lipo "$BIN" -verify_arch "$arch"; done
 
@@ -47,7 +47,7 @@ fi
 
 # ditto keeps the signature intact; the binary sits at the zip root.
 rm -f "$ZIP"
-(cd "$BIN_DIR" && ditto -c -k --sequesterRsrc munim-computer-use "$ZIP")
+(cd "$BIN_DIR" && ditto -c -k --sequesterRsrc leadhand "$ZIP")
 
 if [ "${SKIP_NOTARIZE:-0}" != "1" ]; then
   # --wait returns non-zero unless Apple accepts the submission.
