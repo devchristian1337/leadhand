@@ -1,13 +1,12 @@
-name: Release assets (Linux + Chrome extension)
+name: Release assets (Windows, Linux, Chrome extension)
 
-# The macOS (universal) and Windows binaries are built on maintainer
-# machines. This adds the assets an embedding app also needs and that no
-# maintainer machine builds: Linux x64/arm64 binaries and the Chrome extension.
+# Builds the Windows x64 and Linux x64/arm64 binaries and the Chrome extension.
+# The macOS binary (universal, signed) comes from a Mac: scripts/release-macos.sh.
 #
 # Run it against the DRAFT release before publishing it (a draft has no tag,
 # so nothing else fires):  gh workflow run release-assets.yml -f version=0.5.0
 # It rewrites SHA256SUMS.txt over every asset on the release, so run it after
-# the macOS and Windows zips are uploaded.
+# the macOS zip is uploaded.
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +18,49 @@ permissions:
   contents: write
 
 jobs:
+  windows:
+    name: windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      BINARY: windows-linux/target/x86_64-pc-windows-msvc/release/leadhand.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      # The C runtime goes into the binary: without it the server does not
+      # start on a PC that lacks the Visual C++ redistributable.
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path windows-linux/Cargo.toml
+      - name: Check that it needs no Visual C++ runtime
+        run: |
+          if grep -aqi 'vcruntime140' "$BINARY"; then
+            echo "leadhand.exe asks for the Visual C++ runtime"
+            exit 1
+          fi
+      - name: Check the version it reports
+        run: |
+          reported=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            | "$BINARY" | head -1 | grep -o '"version":"[^"]*"' | head -1)
+          echo "reported $reported"
+          test "$reported" = '"version":"${{ inputs.version }}"'
+      - name: MCP protocol over stdio
+        run: node scripts/mcp-protocol.test.mjs "$BINARY"
+      - name: Package (leadhand.exe at the zip root)
+        shell: pwsh
+        run: Compress-Archive -Path $env:BINARY -DestinationPath leadhand-windows-x64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          retention-days: 1
+          name: windows-x64
+          path: leadhand-windows-x64.zip
+
   linux:
     name: linux-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -79,7 +121,7 @@ jobs:
           path: leadhand-chrome-extension.zip
 
   upload:
-    needs: [linux, extension]
+    needs: [windows, linux, extension]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
