@@ -58,7 +58,7 @@ use platform::{Desktop, DesktopError, Point, ScrollDirection, StateOptions};
 const SERVER_NAME: &str = "mt-desktop";
 const SERVER_TITLE: &str = "Leadhand";
 const SERVER_WEBSITE: &str = "https://github.com/devchristian1337/leadhand";
-const SERVER_VERSION: &str = "0.20.1";
+const SERVER_VERSION: &str = "0.21.0";
 
 /// Keeps the agent pointer up for the duration of a `tools/call`, then
 /// schedules a fade once Computer Use tools stop for the task.

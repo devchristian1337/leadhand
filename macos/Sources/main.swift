@@ -7701,7 +7701,7 @@ let knownToolNames = Set(toolDefs.compactMap { $0["name"] as? String })
 
 // MARK: - Server identity
 
-let serverVersion = "0.20.1"
+let serverVersion = "0.21.0"
 /// Who this server is, as `initialize` and every modern result say it.
 let serverInfo: [String: Any] = [
     "name": "mt-desktop",
