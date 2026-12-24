@@ -40,6 +40,16 @@ private final class ScriptLimit {
     var isOver: Bool { Date() >= deadline || UserStop.shared.interruption != nil }
 }
 
+/// The engine's time limit callback: end the script now?
+private func scriptShouldStop(_ context: OpaquePointer?, _ limit: UnsafeMutableRawPointer?) -> Bool {
+    guard let limit, !Unmanaged<ScriptLimit>.fromOpaque(limit).takeUnretainedValue().isOver else { return true }
+    // Ask again after another interval. JavaScriptCore's header says that
+    // answering false does this, but its Watchdog then leaves the timer off,
+    // and an endless script ran for ever.
+    setExecutionTimeLimit?(JSContextGetGroup(context), scriptWatchInterval, scriptShouldStop, limit)
+    return false
+}
+
 func runScript(_ args: [String: Any]) -> [String: Any] {
     guard let script = args["script"] as? String, !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         return textResult("error: missing required argument 'script'", isError: true)
@@ -139,16 +149,11 @@ func runScript(_ args: [String: Any]) -> [String: Any] {
         thrown = exception.map(describeException) ?? "error"
     }
     // A script that catches what call() throws would go on until its timeout:
-    // the engine ends it, which a script cannot catch. When the callback says
-    // no, the script runs for another interval.
+    // the engine ends it, which a script cannot catch.
     let limit = ScriptLimit(deadline: deadline)
     if let setExecutionTimeLimit {
         setExecutionTimeLimit(
-            JSContextGetGroup(context.jsGlobalContextRef), scriptWatchInterval,
-            { _, limit in
-                guard let limit else { return true }
-                return Unmanaged<ScriptLimit>.fromOpaque(limit).takeUnretainedValue().isOver
-            },
+            JSContextGetGroup(context.jsGlobalContextRef), scriptWatchInterval, scriptShouldStop,
             Unmanaged.passUnretained(limit).toOpaque())
     }
     let value = withExtendedLifetime(limit) {

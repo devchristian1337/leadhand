@@ -26,7 +26,13 @@ let nextId = 0;
 const request = (method, params) =>
   new Promise((resolve) => {
     const id = ++nextId;
-    pending.set(id, resolve);
+    // A script that never ends must fail the test, not hold it for ever.
+    const timer = setTimeout(() => {
+      console.error(`no answer within 60 s to ${method} ${JSON.stringify(params)}`);
+      server.kill("SIGKILL");
+      process.exit(1);
+    }, 60_000);
+    pending.set(id, (message) => (clearTimeout(timer), resolve(message)));
     server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   });
 const call = async (name, args) => (await request("tools/call", { name, arguments: args })).result;
