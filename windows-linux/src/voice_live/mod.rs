@@ -58,9 +58,12 @@ const STUCK_FOR: Duration = Duration::from_secs(8);
 /// After an answer to somebody who wants to be taught it all, the silence
 /// before the model is asked whether that was all.
 const MORE_AFTER: Duration = Duration::from_millis(2500);
+/// How long the person waits for any answer before the model is told that
+/// they do. "Perché non l'hai fatto?" got none, however long they waited.
+const NO_ANSWER_AFTER: Duration = Duration::from_secs(7);
 const MORE: &str = "[tour] They want to be taken through all of it, from beginning to end, and not to have to ask after each answer. If \
 anything is left to show or explain, such as the next steps, or the tabs, fields and parts of a result you only named, call start_tour now \
-with all of that and go on. If nothing is left, say nothing. Never speak of this message.";
+with all of that, what is to be done for real in try_out, and go on. If nothing is left, say nothing. Never speak of this message.";
 /// The calls of one step come one by one, some 20 ms apart, and then the end
 /// of the turn. That end comes only seconds later when the model talks while it
 /// calls, so without it they are run after this long: longer for those that
@@ -290,13 +293,15 @@ clicks for it, and tell them what its answer says is closed and what is still op
 When they want a whole program, an extension, a site or all its sections explained, or to be shown around it, even \"slowly\" or \
 \"step by step\", what is on screen is only the beginning. Open and read it, call start_tour with every section it has, and then go \
 through all of it by yourself: here you may press its tabs, sections, menus and panels to open them, as each part needs, but nothing \
-that changes a setting, creates, installs, sends or deletes. For each part press it, annotate everything in it and explain that \
+that changes a setting, creates, installs, sends or deletes, unless the example they asked for takes it. For each part press it, annotate everything in it and explain that \
 aloud. Messages that begin with [tour] are Leadhand's own, not the person's: they tell you to go on, so do it at once and never speak \
 of them. Never wait for the person to say \"go on\", and never ask whether you should.
 
-The same goes when they want to see how something is done, or an example tried out: start_tour again, with the steps as its parts, and after \
-them every tab and part of the result, each explained. If they want to learn to use a program, end its tour with such an example. A step \
-that needs their yes, such as sending, is asked about when you get there; once they agree, do it and go on through the result. If they ask something meanwhile, answer it; \
+The same goes when they want to see how something is done, or an example tried out: start_tour with every step in \
+try_out, up to opening each tab of the result. If they ask for both, or want to learn to use a program, give both parts and try_out in that one \
+call. What is in try_out you really do, in the app, with your tools: to point at the button and say what it would do is not doing it. That \
+they asked for a test call is their yes to sending that one; for anything else that needs a yes, ask when you get there, and once they \
+agree do it and go on through the result. If they ask something meanwhile, answer it; \
 if they want you to stop or to do something else, call end_tour.
 
 When they want to see the desktop, or everything minimized, call show_desktop (restore true to undo it); for one window \
@@ -527,6 +532,9 @@ struct Session {
     leaving: Option<(Instant, bool)>,
     /// It is going through a program, part by part.
     tour: Option<Tour>,
+    /// Since when the person has had no answer at all, and how often something
+    /// was done about it.
+    waiting: Option<(Instant, u8)>,
     /// The rest of the interrupted answer is not to be played.
     hush: bool,
     /// The Escape stop counts an answer in progress as the agent at work.
@@ -564,6 +572,7 @@ impl Session {
             stopped_at: None,
             leaving: None,
             tour: None,
+            waiting: None,
             hush: false,
             armed: false,
             caption: String::new(),
@@ -722,6 +731,15 @@ impl Session {
                 link.close();
                 return Left::Parked;
             }
+            match self.answer_them(now, &mut link) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = writeln!(std::io::stdout(), "  [no answer: connecting again]");
+                    link.close();
+                    return Left::Renewed;
+                }
+                Err(closed) => return Left::Lost(closed),
+            }
             if calm
                 && let Err(closed) = self.go_on(now, &mut link)
             {
@@ -733,6 +751,37 @@ impl Session {
         }
     }
 
+    /// Have the model answer what it has said nothing to. False when it needs a
+    /// new connection for that: this one is dead, however open it looks.
+    fn answer_them(&mut self, now: Instant, link: &mut Link) -> Result<bool, Closed> {
+        let Some((since, tried)) = self.waiting.filter(|_| self.ready) else { return Ok(true) };
+        // A tour goes on by itself, and a stop is a stop.
+        if self.tour.is_some() || self.leaving.is_some() || self.stopped_at.is_some() {
+            self.waiting = None;
+            return Ok(true);
+        }
+        let quiet = now.saturating_duration_since(since);
+        // On the new connection there is nothing to wait for.
+        if self.talking(now) || !self.running.is_empty() || self.parts.speaker.playing() || tried != 2 && quiet < NO_ANSWER_AFTER {
+            return Ok(true);
+        }
+        if tried == 1 {
+            // It heard that, and has nothing to say: it was not meant for it.
+            let alive = self.news_at > since;
+            self.waiting = (!alive).then_some((now, 2));
+            return Ok(alive);
+        }
+        let said: String = lock(&self.parts.spoken).person.trim().replace('"', "'").chars().take(400).collect();
+        let _ = writeln!(std::io::stdout(), "  [no answer yet: asked again]");
+        link.send(&gemini::text(&format!(
+            "[tour] The person said this and has had no answer: \"{said}\". If it was meant for you, answer it now or do what they ask; if it was \
+not, say nothing. Do not speak of this message."
+        )))?;
+        self.asked_at = Some(now);
+        self.waiting = (tried == 0).then_some((now, 1));
+        Ok(true)
+    }
+
     /// On a tour the end of one part is the beginning of the next: nobody has
     /// to ask for it.
     fn go_on(&mut self, now: Instant, link: &mut Link) -> Result<(), Closed> {
@@ -741,12 +790,17 @@ impl Session {
         if quiet < tour.pause() {
             return Ok(());
         }
-        let left = std::mem::take(&mut lock(&self.parts.spoken).left);
-        let next = tour.next(left);
-        let (place, at) = (tour.place(), tour.at());
+        let (left, example) = {
+            let mut spoken = lock(&self.parts.spoken);
+            (std::mem::take(&mut spoken.left), spoken.example.clone())
+        };
+        let next = tour.next(left, example);
+        let (place, at, section) = (tour.place(), tour.at(), tour.section());
         let (text, line) = match next {
             Next::GoOn(text) => {
-                lock(&self.parts.spoken).part = Some(at);
+                let mut spoken = lock(&self.parts.spoken);
+                (spoken.part, spoken.section) = (Some(at), section);
+                drop(spoken);
                 (Some(text), place)
             }
             Next::Finish(text) => {
@@ -782,6 +836,10 @@ impl Session {
     fn set_tour(&mut self, tour: Option<Tour>) {
         let mut spoken = lock(&self.parts.spoken);
         spoken.part = tour.as_ref().map(Tour::at);
+        spoken.section = tour.as_ref().and_then(Tour::section);
+        if tour.is_none() {
+            spoken.example = None;
+        }
         spoken.left.clear();
         spoken.settle();
         drop(spoken);
@@ -803,7 +861,10 @@ impl Session {
                     None => self.set_tour(Some(Tour::new(&call.args, now)?)),
                 }
                 // Begun anew, it is at its first part again.
-                lock(&self.parts.spoken).part = self.tour.as_ref().map(Tour::at);
+                let mut spoken = lock(&self.parts.spoken);
+                spoken.part = self.tour.as_ref().map(Tour::at);
+                spoken.section = self.tour.as_ref().and_then(Tour::section);
+                drop(spoken);
                 Ok(self.tour.as_ref().map(Tour::begin).unwrap_or_default())
             }
             _ => {
@@ -862,6 +923,10 @@ impl Session {
                         if let Some(tour) = self.tour.as_mut().filter(|_| done.outcomes.iter().any(drew)) {
                             tour.shown();
                         }
+                        let did = |(call, outcome): &(gemini::Call, Result<_, _>)| hands::does_something(call) && outcome.is_ok();
+                        if let Some(tour) = self.tour.as_mut().filter(|_| done.outcomes.iter().any(did)) {
+                            tour.acted();
+                        }
                         // It has something to go on with now.
                         self.asked_at = Some(Instant::now());
                     }
@@ -911,6 +976,7 @@ impl Session {
             }
             Event::Audio(samples) => {
                 self.asked_at = None;
+                self.waiting = None;
                 self.busy = true;
                 if let Some(tour) = &mut self.tour {
                     tour.said("");
@@ -938,6 +1004,11 @@ impl Session {
                 self.say(Voice::Person, &text);
                 self.tour_heard();
                 self.asked_at = Some(Instant::now());
+                // Written down late, it may be answered already.
+                let answering = self.busy || !self.running.is_empty() || self.parts.speaker.playing();
+                if !answering && spoken::words(&lock(&self.parts.spoken).person).len() > 1 {
+                    self.waiting = Some((Instant::now(), 0));
+                }
             }
             Event::Said(text) => {
                 if let Some(tour) = &mut self.tour {
@@ -976,6 +1047,7 @@ impl Session {
             }
             Event::Calls(calls) => {
                 self.asked_at = None;
+                self.waiting = None;
                 let (own, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(hands::of_the_session);
                 for call in own {
                     let answer = self.answer(&call);
@@ -1445,6 +1517,31 @@ mod tests {
         rig.end();
     }
 
+    // Asked for "una chiamata di test", it named Send as a part, drew on the
+    // button, said what it would do, and that this was all.
+    #[test]
+    fn a_test_call_that_was_asked_for_is_made_and_not_only_explained() {
+        let rig = Rig::start();
+        let mut peer = begin_tour(&rig, &["Pulsante Send"]);
+        tell(&mut peer, json!({ "serverContent": { "inputTranscription": { "text": "Spiegami tutto e fammi una chiamata di test." } } }));
+        let on = |peer: &mut Peer, wanted: &str| {
+            explain(&rig, peer);
+            rig.speaker.flush();
+            let text = next(peer)["realtimeInput"]["text"].to_string();
+            assert!(text.contains(wanted), "{wanted}: {text}");
+        };
+        on(&mut peer, "part 2 of 4, set up the example");
+        on(&mut peer, "only talked about part 2 of 4");
+        for wanted in ["part 3 of 4, carry it out", "part 4 of 4, its result"] {
+            tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "s", "name": "click", "args": { "element_id": "e67" } }] } }));
+            rig.input.send(finished(rig.job(), "pressed e67")).unwrap();
+            assert!(next(&mut peer)["toolResponse"].is_object());
+            on(&mut peer, wanted);
+        }
+        on(&mut peer, "That was the last part");
+        rig.end();
+    }
+
     // An annotation failed, and it waited for "Ok, prosegui".
     #[test]
     fn a_tour_that_is_stuck_goes_on_too() {
@@ -1453,6 +1550,29 @@ mod tests {
         std::thread::sleep(STUCK_FOR - Duration::from_secs(1));
         let text = next(&mut peer)["realtimeInput"]["text"].to_string();
         assert!(text.contains("not shown and explained part 1 of 2"), "{text}");
+        rig.end();
+    }
+
+    // "Perché non l'hai fatto?", and nothing more came.
+    #[test]
+    fn a_question_without_an_answer_is_put_again_and_then_on_a_new_connection() {
+        let rig = Rig::start();
+        let mut peer = rig.ready();
+        tell(&mut peer, json!({ "sessionResumptionUpdate": { "newHandle": "h9", "resumable": true } }));
+        tell(&mut peer, json!({ "serverContent": { "inputTranscription": { "text": "Perché non l'hai fatto?" } } }));
+        peer.get_ref().set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+        let again = |peer: &mut Peer| {
+            let text = next(peer)["realtimeInput"]["text"].to_string();
+            assert!(text.contains("Perché non l'hai fatto?") && text.contains("no answer"), "{text}");
+        };
+        again(&mut peer);
+        assert_eq!(next(&mut peer), json!("closed"));
+        let (mut peer, setup) = rig.accept();
+        assert_eq!(setup["setup"]["sessionResumption"]["handle"], "h9");
+        tell(&mut peer, json!({ "setupComplete": {} }));
+        again(&mut peer);
+        tell(&mut peer, speech(&[1; 480]));
+        rig.until("it answers", |status| status.mood == Mood::Speaking);
         rig.end();
     }
 
@@ -2264,7 +2384,8 @@ mod tests {
         let (mut wanted, mut cover, mut reading) = (asked::Asked::default(), cover::Cover::default(), 0);
         let deadline = Instant::now() + Duration::from_secs(150);
         while lock(&status).mood != Mood::Listening {
-            assert!(Instant::now() < deadline, "no session: {:?}", lock(&status));
+            let now = lock(&status).clone();
+            assert!(Instant::now() < deadline && now.mood != Mood::Failed, "no session: {now:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
         let (began, mut sent) = (Instant::now(), 0usize);
@@ -2286,12 +2407,12 @@ mod tests {
                 reading += 1;
                 let outcomes = job.calls.into_iter().map(|call| {
                     let window = world.window();
-                    let part = lock(&spoken).part;
+                    let (part, section) = (lock(&spoken).part, lock(&spoken).section.clone());
                     let control = hands::presses(&call).then(|| pressed_id(&window, &call.args).ok().and_then(|id| world.control(&id))).flatten();
                     let refusal = control.as_ref().and_then(|control| wanted.refuses(&lock(&spoken), control)).map(|refusal| refusal.why);
                     let on = hands::drawn_on(&call);
                     let refusal = refusal.or_else(|| control.as_ref().and_then(|_| cover.hurries(part, lock(&spoken).told)));
-                    let refusal = refusal.or_else(|| (call.name == "annotate").then(|| cover.refuses(part, &window, &on)).flatten());
+                    let refusal = refusal.or_else(|| (call.name == "annotate").then(|| cover.refuses(part, section.as_deref(), &window, &on)).flatten());
                     let mut answer = refusal.map_or_else(|| world.answer(&call.name, &call.args, true), Err);
                     if let (Some(control), Ok(_)) = (&control, &answer) {
                         wanted.pressed(&lock(&spoken), control);
@@ -2324,12 +2445,12 @@ mod tests {
         assert!(taught(&mut world, ask), "{:?}", world.shown);
     }
 
-    /// Asked for an example, it sent one, said a sentence about it and stopped.
+    /// Asked for a test call, it explained the Send button and never pressed it.
     #[test]
     #[ignore = "talks to the real model"]
     fn the_real_model_goes_through_an_example_to_the_end() {
         let mut world = FakeRequest::default();
-        let ask = "Fai una prova con una richiesta di esempio in Thunder Client, e fammi vedere i risultati e tutto quanto. Devi spiegarmi le cose passo passo, non so nulla.";
+        let ask = "Voglio che mi spieghi dall'inizio alla fine come funziona Thunder Client, l'estensione che vedi aperta, e voglio che mi fai una chiamata di test e mi spieghi tutto quanto.";
         assert!(taught(&mut world, ask), "sent {}, {:?}", world.sent, world.shown);
     }
 

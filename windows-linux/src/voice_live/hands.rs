@@ -329,7 +329,10 @@ const CLOSE_TABS: Hand = Hand {
 pub const START_TOUR: Hand = Hand {
     name: "start_tour",
     about: "Call this first when the person wants a whole program, extension or site explained, or shown around, step by step, or how something is done tried out and explained: anything with more than the one screen in front of them. It has you go on from part to part by yourself, so they never have to say \"go on\". Call it again to add parts you find on the way.",
-    params: &[("parts", "strings!", "In order, every tab, section, panel or toolbar to explain, by its name on screen; or every step of what is tried out, and at the end every tab and part of its result")],
+    params: &[
+        ("parts", "strings", "In order, every tab, section, panel or toolbar to explain, by its name on screen, one name in each entry"),
+        ("try_out", "strings", "What is then done for real: whenever they ask for a test, a trial or an example, or to learn how to use it. One step in each entry, such as: choose the method, fill in the address, press Send, open Headers of the response"),
+    ],
     acts: true,
     state: false,
 };
@@ -899,6 +902,13 @@ fn done_already(last: &mut LastDone, call: &Call, what: &str, spoken: &Mutex<Spo
     }
 }
 
+/// Whether a call does something in an app, for a step that is to be done and
+/// not described. To look elsewhere is not enough.
+pub fn does_something(call: &Call) -> bool {
+    let looks = ["scroll", "browser_scroll", "launch_app", "activate_app", "browser_use_tab", "browser_release_tab"];
+    !looks.contains(&call.name.as_str()) && HANDS.iter().any(|hand| hand.name == call.name && hand.acts)
+}
+
 /// The ids an annotate call draws on.
 pub fn drawn_on(call: &Call) -> Vec<&str> {
     fn id(one: &Value) -> Option<&str> {
@@ -1421,9 +1431,9 @@ fn work(
                         reach.tool("get_app_state", args).map(|said| said + more)
                     }
                     "annotate" => {
-                        let part = lock(spoken).part;
+                        let (part, section) = (lock(spoken).part, lock(spoken).section.clone());
                         let ids = drawn_on(call);
-                        if let Some(why) = cover.refuses(part, &reach.outline, &ids) {
+                        if let Some(why) = cover.refuses(part, section.as_deref(), &reach.outline, &ids) {
                             return Err(why);
                         }
                         let more = if look_only || part.is_some() || ids.is_empty() { "" } else { ONE_SCREEN };

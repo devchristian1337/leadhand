@@ -23,6 +23,8 @@ pub struct Cover {
     /// In the parts before this one too.
     marked: HashSet<String>,
     refused: bool,
+    /// It was told to open the section first.
+    sent_in: bool,
     /// It drew, and how much it had said by then.
     unsaid: Option<usize>,
 }
@@ -63,6 +65,28 @@ fn panel<'a>(outline: &'a str, id: &str) -> Vec<(&'a str, String)> {
         .filter(|(_, _, control)| !QUIET.contains(&kind(control)) && (control.contains('"') || control.contains(" = ")))
         .filter_map(|(_, id, control)| Some(((*id)?, control.clone())))
         .collect()
+}
+
+/// The tab or entry that opens the section of this name, if one alone does and
+/// it is not open: its id.
+fn way_in(outline: &str, section: &str) -> Option<String> {
+    let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let wanted = letters(section);
+    let tabs: Vec<_> = outline
+        .lines()
+        .filter(|line| ["TabItem", "ListItem", "TreeItem"].contains(&kind(&read(line).2)))
+        .filter_map(|line| {
+            let (_, id, control) = read(line);
+            Some((id?.to_string(), letters(control.split_once('"')?.1.split('"').next()?), line.contains("(selected")))
+        })
+        .collect();
+    let alone = |fits: &dyn Fn(&str) -> bool| match tabs.iter().filter(|(_, name, _)| fits(name)).collect::<Vec<_>>().as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    };
+    // "Headers16" has a count; "Thunder Client (Ctrl+Shift+R)" a shortcut.
+    let found = alone(&|name| name == wanted).or_else(|| alone(&|name| name.starts_with(&wanted) && name.len() < wanted.len() + 15));
+    found.filter(|(_, _, open)| !wanted.is_empty() && !open).map(|(id, ..)| id)
 }
 
 impl Cover {
@@ -109,8 +133,22 @@ impl Cover {
 
     /// Why this is not drawn: on a tour, it would be only on what opened the
     /// part. Said once for each part: there may be nothing else.
-    pub fn refuses(&mut self, part: Option<usize>, outline: &str, ids: &[&str]) -> Option<String> {
+    /// A `section` that was not opened is to be opened first: it once went
+    /// through a whole program without pressing anything.
+    pub fn refuses(&mut self, part: Option<usize>, section: Option<&str>, outline: &str, ids: &[&str]) -> Option<String> {
         self.follow(part);
+        if let Some(section) = section
+            && part.is_some()
+            && !ids.is_empty()
+            && self.pressed.is_none()
+            && !self.sent_in
+            && let Some(id) = way_in(outline, section)
+        {
+            self.sent_in = true;
+            return Some(format!(
+                "not drawn: \"{section}\" is not open yet, and they want to see what is in it. Press {id} now, and then annotate what it shows"
+            ));
+        }
         let [id] = ids else { return None };
         let control = outline.lines().map(read).find(|(_, one, _)| one == &Some(*id))?.2;
         if part.is_none() || self.refused || self.pressed.as_deref() != Some(marks::what(&control)) {
@@ -165,15 +203,30 @@ mod tests {
     #[test]
     fn marking_only_the_way_in_is_not_enough_once() {
         let mut cover = Cover::default();
-        assert!(cover.refuses(None, CODE, &["e58"]).is_none());
+        assert!(cover.refuses(None, None, CODE, &["e58"]).is_none());
         cover.pressed(Some(3), "ListItem \"Env\" (selected)");
-        let why = cover.refuses(Some(3), CODE, &["e58"]).unwrap();
+        let why = cover.refuses(Some(3), None, CODE, &["e58"]).unwrap();
         assert!(why.contains("e59 ListItem \"No Environments") && !why.contains("File") && !why.contains("Send") && !why.contains("e58"), "{why}");
-        assert!(cover.refuses(Some(3), CODE, &["e58"]).is_none(), "there may be nothing else");
+        assert!(cover.refuses(Some(3), None, CODE, &["e58"]).is_none(), "there may be nothing else");
         cover.pressed(Some(4), "ListItem \"Env\"");
-        assert!(cover.refuses(Some(4), CODE, &["e58", "e59"]).is_none());
-        assert!(cover.refuses(Some(4), CODE, &["e59"]).is_none(), "that is in it");
-        assert!(cover.refuses(Some(4), "", &["e58"]).is_none(), "not in the reading");
+        assert!(cover.refuses(Some(4), None, CODE, &["e58", "e59"]).is_none());
+        assert!(cover.refuses(Some(4), None, CODE, &["e59"]).is_none(), "that is in it");
+        assert!(cover.refuses(Some(4), None, "", &["e58"]).is_none(), "not in the reading");
+    }
+
+    // Activity, Collections and Env were annotated without opening one.
+    #[test]
+    fn a_section_is_opened_before_it_is_explained() {
+        let mut cover = Cover::default();
+        let why = cover.refuses(Some(1), Some("Activity"), CODE, &["e56", "e58"]).unwrap();
+        assert!(why.contains("Press e56"), "{why}");
+        assert!(cover.refuses(Some(1), Some("Activity"), CODE, &["e56", "e58"]).is_none(), "once");
+        cover.pressed(Some(2), "ListItem \"Env\"");
+        assert!(cover.refuses(Some(2), Some("Env"), CODE, &["e59", "e54"]).is_none(), "it is open");
+        assert!(cover.refuses(Some(3), Some("Metodo e URL"), CODE, &["e65"]).is_none(), "nothing opens that");
+        assert!(way_in("[e1] TabItem \"Headers16\"", "Headers").is_some());
+        assert!(way_in("[e1] TabItem \"Headers16\" (selected)", "Headers").is_none());
+        assert!(way_in("[e1] TabItem \"Headers16\"\n[e2] TabItem \"Headers 2\"", "Headers").is_none(), "which?");
     }
 
     #[test]

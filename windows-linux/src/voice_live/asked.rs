@@ -119,7 +119,9 @@ impl Asked {
         self.follow(spoken);
         let name = parts(control).1;
         if let Some(stems) = risk(control) {
-            return (!spoken.wants(stems)).then(|| Refusal {
+            // "Fai una chiamata di test" is made with a button called Send.
+            let trial = stems.contains(&"send") && spoken.wants_a_call();
+            return (!trial && !spoken.wants(stems)).then(|| Refusal {
                 why: format!(
                     "not done: they did not ask for \"{name}\", and it may not be possible to undo. Do not look for another way to do \
 it. If what they asked for is done already, stop here and tell them; if it does need this, ask them and wait for their yes"
@@ -220,6 +222,8 @@ mod tests {
         assert!(!refused("Invia il messaggio", "button \"Send now\" (focused)"));
         assert!(!refused("Esci dal mio account, scollegami", "a \"Sign out\""));
         assert!(refused("No, non ho detto di disinstallarla, ti ho chiesto di aprirla.", "Button \"Uninstall\""));
+        assert!(!refused("Fammi una chiamata di test e spiegami tutto", "Button \"Send\""));
+        assert!(refused("Fammi una chiamata di test", "Button \"Delete\""));
         assert!(refused("Apri il carrello", "button \"Buy now\""));
         assert!(refused("Scrivi ciao a Marco", "Button \"Invia\""));
         assert!(refused("Disinstalla Ayu", "Button \"Buy now\""), "another matter");

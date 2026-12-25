@@ -17,6 +17,10 @@ pub struct Spoken {
     pub request: u64,
     /// Which part it is showing them while on a tour (`tour`).
     pub part: Option<usize>,
+    /// What that part is called, if it is a section to be opened.
+    pub section: Option<String>,
+    /// What they said when they asked for something to be tried out.
+    pub example: Option<String>,
     /// The names of what the panels of that part list besides (`cover`).
     pub left: Vec<String>,
     /// How much the assistant has said, in letters: more than before when it
@@ -52,6 +56,25 @@ const ALL_OF_IT: [&str; 24] = [
     "cada", "paso", "tout", "chaque", "étape", "alles", "schritt",
 ];
 const GO_ON: [&str; 6] = ["continu", "prosegu", "weiter", "keep going", "go on", "vai avanti"];
+
+/// "Una chiamata di test", "a sample request": what is made, and what for.
+const MADE: [&str; 5] = ["chiamat", "richiest", "request", "call", "llamad"];
+const TRIED: [&str; 9] = ["test", "prova", "provar", "esempi", "example", "sample", "demo", "trial", "ejemplo"];
+
+/// Whether a trial call is spoken of, as something to do. "Non hai fatto una
+/// chiamata di prova" is a complaint: `asked` leaves that out.
+fn trial_call(text: &str, asked: bool) -> bool {
+    let words = words(text);
+    let starts = |at: usize, stems: &[&str]| stems.iter().any(|stem| words[at].starts_with(stem));
+    (0..words.len()).filter(|at| starts(*at, &MADE)).any(|at| {
+        let near = at.saturating_sub(2)..words.len().min(at + 3);
+        let negated = (at.saturating_sub(5)..at).any(|before| {
+            let complains = words.get(before + 1).is_some_and(|next| ["hai", "have", "has"].contains(&next.as_str()));
+            NOT.contains(&words[before].as_str()) && (asked || !complains) || asked && ["didn't", "didn’t", "haven't", "haven’t"].contains(&words[before].as_str())
+        });
+        !negated && near.into_iter().any(|other| starts(other, &TRIED))
+    })
+}
 
 /// Whether they want to be taken through something from beginning to end.
 fn teaches(text: &str) -> bool {
@@ -90,12 +113,20 @@ fn closes(text: &str) -> bool {
 impl Spoken {
     pub fn heard(&mut self, text: &str) {
         if !self.since.is_empty() {
+            if self.part.is_none() {
+                self.example = None;
+            }
             self.before = std::mem::take(&mut self.since);
             self.person.clear();
             self.request += 1;
         }
         self.person.push_str(text);
         self.times += 1;
+        let words = words(&self.person);
+        let tried = words.iter().any(|word| TRIED.iter().any(|stem| word.starts_with(stem)));
+        if trial_call(&self.person, false) || tried && teaches(&self.person) {
+            self.example = Some(self.person.trim().to_string());
+        }
     }
 
     pub fn said(&mut self, text: &str) {
@@ -107,6 +138,12 @@ impl Spoken {
     /// answer what it said before, and still begins a new request.
     pub fn went_on(&mut self) {
         self.since = " ".into();
+    }
+
+    /// Whether they asked for a trial call to be made: that is the yes to
+    /// sending it.
+    pub fn wants_a_call(&self) -> bool {
+        trial_call(&self.person, true)
     }
 
     /// The last thing it said is a question, not answered yet.
@@ -121,7 +158,7 @@ impl Spoken {
         if self.settled == Some(self.request) || self.since.trim().is_empty() {
             return false;
         }
-        self.owed = teaches(&self.person) || self.owed && self.agrees();
+        self.owed = teaches(&self.person) || trial_call(&self.person, false) || self.owed && self.agrees();
         // Then what they say to that comes first.
         let more = self.owed && !self.asks();
         if more {
@@ -218,6 +255,31 @@ mod tests {
         spoken.heard("No, apri Chrome");
         spoken.said("Fatto.");
         assert!(!spoken.owes_more(), "something else now");
+    }
+
+    // As it happened on 26 December 2026.
+    #[test]
+    fn a_trial_call_that_was_asked_for_is_known() {
+        let calls = |text: &str| (trial_call(text, true), trial_call(text, false));
+        for asked in ["voglio che mi fai una chiamata di test e mi spieghi tutto", "Fai una richiesta di esempio", "make a sample request", "Send a test call"] {
+            assert_eq!(calls(asked), (true, true), "{asked}");
+        }
+        assert_eq!(calls("Sì, ma non hai fatto una una chiamata di prova, non hai cambiato metodo."), (false, true));
+        for other in ["Non fare chiamate di prova", "Prova a scrivere a Marco la mia richiesta", "Chiama Marco", "Apri la scheda Tests", ""] {
+            assert_eq!(calls(other), (false, false), "{other}");
+        }
+        let mut spoken = Spoken::default();
+        spoken.heard("Spiegami tutto dalla A alla Z e fai ");
+        assert!(spoken.example.is_none());
+        spoken.heard("una chiamata di test");
+        spoken.part = Some(0);
+        spoken.said("Ecco.");
+        spoken.heard("Ok");
+        assert!(spoken.example.is_some(), "still to be done on this tour");
+        spoken.part = None;
+        spoken.said("Ecco.");
+        spoken.heard("Apri Chrome");
+        assert!(spoken.example.is_none());
     }
 
     #[test]
