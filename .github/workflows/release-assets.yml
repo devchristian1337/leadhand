@@ -1,6 +1,8 @@
 name: Release assets (Windows, Linux, Chrome extension)
 
-# Builds the Windows x64 and Linux x64/arm64 binaries and the Chrome extension.
+# Builds the Windows x64 binary and the Chrome extension, and the Linux x64/arm64
+# binaries when asked to (-f linux=true). The npm launcher downloads only the
+# Windows one so far (assetFor in npm/bin/leadhand.js).
 # The macOS binary (universal, signed) comes from a Mac: scripts/release-macos.sh.
 #
 # Run it against the DRAFT release before publishing it (a draft has no tag,
@@ -13,6 +15,10 @@ on:
       version:
         description: "Release version without the v (the release must exist, draft is fine)"
         required: true
+      linux:
+        description: "Also build and upload the Linux binaries"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -63,6 +69,7 @@ jobs:
 
   linux:
     name: linux-${{ matrix.arch }}
+    if: ${{ inputs.linux }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -122,6 +129,8 @@ jobs:
 
   upload:
     needs: [windows, linux, extension]
+    # Also when the Linux builds were not asked for, which skips them.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}

@@ -17,13 +17,11 @@ const pkg = require("../package.json");
 const REPO = "devchristian1337/leadhand";
 const VERSION = pkg.version;
 
+// Only what the releases hold: Windows for now. The server also runs on macOS
+// and Linux, built from source.
 function assetFor(platform, arch) {
-  if (platform === "darwin")
-    return { asset: "leadhand-macos-universal.zip", binary: "leadhand" };
   if (platform === "win32" && arch === "x64")
     return { asset: "leadhand-windows-x64.zip", binary: "leadhand.exe" };
-  if (platform === "linux" && (arch === "x64" || arch === "arm64"))
-    return { asset: `leadhand-linux-${arch}.tar.gz`, binary: "leadhand" };
   return null;
 }
 
@@ -70,8 +68,8 @@ function extractZip(zipPath, dir) {
 }
 
 async function ensureBinary() {
-  // The override comes first so platforms without a prebuilt binary (Linux,
-  // Windows on ARM) can still run a binary built from source.
+  // The override comes first so platforms without a prebuilt binary (macOS,
+  // Linux, Windows on ARM) can still run a binary built from source.
   const override = process.env.COMPUTER_USE_BINARY;
   if (override) return override;
 
