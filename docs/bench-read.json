@@ -1,0 +1,268 @@
+{
+  "timestamp": "2026-12-25T13:59:59.183Z",
+  "revision": "536f76130dccc38874be0527a1fdded480c96f8f",
+  "windows": "10.0.26200",
+  "cpu": "13th Gen Intel(R) Core(TM) i7-13700KF",
+  "node": "v24.19.0",
+  "versions": {
+    "leadhand": "0.21.0",
+    "cua": "0.78.0",
+    "zavora": "8.0.1"
+  },
+  "warmups": 3,
+  "rounds": 24,
+  "cases": [
+    {
+      "rows": 3,
+      "columns": 4,
+      "samples": [
+        {
+          "zavora": 26.712,
+          "cua": 32.008,
+          "leadhand": 18.93
+        },
+        {
+          "cua": 33.433,
+          "leadhand": 19.178,
+          "zavora": 26.175
+        },
+        {
+          "leadhand": 19.702,
+          "zavora": 25.866,
+          "cua": 32.737
+        },
+        {
+          "leadhand": 18.815,
+          "cua": 32.178,
+          "zavora": 26.363
+        },
+        {
+          "cua": 32.804,
+          "zavora": 26.135,
+          "leadhand": 19.397
+        },
+        {
+          "zavora": 25.529,
+          "leadhand": 18.293,
+          "cua": 32.395
+        },
+        {
+          "zavora": 25.869,
+          "cua": 31.355,
+          "leadhand": 18.686
+        },
+        {
+          "cua": 31.76,
+          "leadhand": 19.037,
+          "zavora": 26.56
+        },
+        {
+          "leadhand": 18.646,
+          "zavora": 26.001,
+          "cua": 31.638
+        },
+        {
+          "leadhand": 18.704,
+          "cua": 31.771,
+          "zavora": 26.141
+        },
+        {
+          "cua": 32.263,
+          "zavora": 25.907,
+          "leadhand": 18.984
+        },
+        {
+          "zavora": 32.943,
+          "leadhand": 19.438,
+          "cua": 43.12
+        },
+        {
+          "zavora": 27.231,
+          "cua": 32.531,
+          "leadhand": 19.126
+        },
+        {
+          "cua": 34.484,
+          "leadhand": 19.448,
+          "zavora": 26.443
+        },
+        {
+          "leadhand": 19.532,
+          "zavora": 25.884,
+          "cua": 32.24
+        },
+        {
+          "leadhand": 18.752,
+          "cua": 32.559,
+          "zavora": 27.067
+        },
+        {
+          "cua": 32.333,
+          "zavora": 27.444,
+          "leadhand": 19.771
+        },
+        {
+          "zavora": 26.226,
+          "leadhand": 19.769,
+          "cua": 32.655
+        },
+        {
+          "zavora": 26.632,
+          "cua": 33.043,
+          "leadhand": 19.83
+        },
+        {
+          "cua": 33.43,
+          "leadhand": 19.653,
+          "zavora": 28.855
+        },
+        {
+          "leadhand": 19.152,
+          "zavora": 25.2,
+          "cua": 32.352
+        },
+        {
+          "leadhand": 18.817,
+          "cua": 32.312,
+          "zavora": 26.667
+        },
+        {
+          "cua": 33.331,
+          "zavora": 26.589,
+          "leadhand": 19.19
+        },
+        {
+          "zavora": 26.184,
+          "leadhand": 18.448,
+          "cua": 39.492
+        }
+      ]
+    },
+    {
+      "rows": 8,
+      "columns": 12,
+      "samples": [
+        {
+          "zavora": 161.392,
+          "cua": 186.53,
+          "leadhand": 128.668
+        },
+        {
+          "cua": 193.702,
+          "leadhand": 124.705,
+          "zavora": 180.428
+        },
+        {
+          "leadhand": 137.304,
+          "zavora": 174.938,
+          "cua": 253.305
+        },
+        {
+          "leadhand": 148.532,
+          "cua": 275.068,
+          "zavora": 171.582
+        },
+        {
+          "cua": 207.99,
+          "zavora": 201.082,
+          "leadhand": 125.029
+        },
+        {
+          "zavora": 186.92,
+          "leadhand": 120.495,
+          "cua": 203.6
+        },
+        {
+          "zavora": 179.258,
+          "cua": 288.594,
+          "leadhand": 137.853
+        },
+        {
+          "cua": 229.137,
+          "leadhand": 155.923,
+          "zavora": 213.664
+        },
+        {
+          "leadhand": 205.152,
+          "zavora": 259.556,
+          "cua": 367.812
+        },
+        {
+          "leadhand": 136.096,
+          "cua": 236.43,
+          "zavora": 220.788
+        },
+        {
+          "cua": 319.849,
+          "zavora": 164.6,
+          "leadhand": 133.815
+        },
+        {
+          "zavora": 178.227,
+          "leadhand": 123.03,
+          "cua": 285.131
+        },
+        {
+          "zavora": 204.435,
+          "cua": 287.612,
+          "leadhand": 135.483
+        },
+        {
+          "cua": 280.538,
+          "leadhand": 147.702,
+          "zavora": 173.732
+        },
+        {
+          "leadhand": 134.586,
+          "zavora": 166.833,
+          "cua": 199.724
+        },
+        {
+          "leadhand": 147.711,
+          "cua": 319.441,
+          "zavora": 173.322
+        },
+        {
+          "cua": 380.355,
+          "zavora": 164.905,
+          "leadhand": 131.831
+        },
+        {
+          "zavora": 190.109,
+          "leadhand": 129.01,
+          "cua": 237.666
+        },
+        {
+          "zavora": 174.596,
+          "cua": 261.675,
+          "leadhand": 144.804
+        },
+        {
+          "cua": 236.132,
+          "leadhand": 155.635,
+          "zavora": 168.231
+        },
+        {
+          "leadhand": 120.928,
+          "zavora": 163.569,
+          "cua": 239.067
+        },
+        {
+          "leadhand": 131.582,
+          "cua": 284.532,
+          "zavora": 159.914
+        },
+        {
+          "cua": 222.412,
+          "zavora": 181.725,
+          "leadhand": 125.247
+        },
+        {
+          "zavora": 163.555,
+          "leadhand": 127.918,
+          "cua": 233.404
+        }
+      ]
+    }
+  ]
+}

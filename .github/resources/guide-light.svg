@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="282" viewBox="0 0 900 282" role="img">
+<title>Guided example · Leadhand points to seat C03 and waits for your click</title>
+<rect x=".5" y=".5" width="899" height="281" rx="18" fill="#f6f8fc" stroke="#d7dfea"/>
+<g font-family="Segoe UI, Helvetica, Arial, sans-serif" fill="#142238">
+<defs><pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1.1" fill="#cbd5e1"/></pattern></defs>
+<rect x="8" y="8" width="884" height="266" rx="14" fill="url(#dots)"/>
+<rect x="38" y="40" width="354" height="184" rx="16" fill="#ffffff" stroke="#d7dfea"/>
+<path d="M38 104H392" stroke="#d7dfea"/>
+<path d="M62 65l8 7-8 7m13 0h9" fill="none" stroke="#7165d8" stroke-width="3" stroke-linecap="round"/>
+<text x="99" y="79" font-size="23" fill="#142238" font-weight="600">Show me seat C03.</text>
+<g font-family="Consolas, Menlo, monospace">
+<text x="62" y="139" font-size="18" fill="#52647b" font-weight="400">get_app_state</text>
+<text x="62" y="171" font-size="19" fill="#087868" font-weight="700">[e11] Button "C03"</text>
+<text x="62" y="202" font-size="18" fill="#52647b" font-weight="400">point_at  →  e11</text>
+</g>
+<path d="M393 160 C447 160 429 104 485 104" stroke="#087868" fill="none" stroke-width="2.5" stroke-dasharray="4 6" stroke-linecap="round"/>
+<path d="M475 95l10 9-10 9" stroke="#087868" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="506" y="24" width="346" height="216" rx="16" fill="#ffffff" stroke="#d7dfea"/>
+<path d="M506 74H852" stroke="#d7dfea"/>
+<circle cx="817" cy="49" r="5" fill="#087868"/>
+<text x="530" y="56" font-size="20" fill="#142238" font-weight="600">Seat map</text>
+<rect x="530" y="88" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="563.5" y="113" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">A01</text>
+<rect x="607" y="88" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="640.5" y="113" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">A02</text>
+<rect x="684" y="88" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="717.5" y="113" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">A03</text>
+<rect x="761" y="88" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="794.5" y="113" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">A04</text>
+<rect x="530" y="135" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="563.5" y="160" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">B01</text>
+<rect x="607" y="135" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="640.5" y="160" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">B02</text>
+<rect x="684" y="135" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="717.5" y="160" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">B03</text>
+<rect x="761" y="135" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="794.5" y="160" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">B04</text>
+<rect x="530" y="182" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="563.5" y="207" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">C01</text>
+<rect x="607" y="182" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="640.5" y="207" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">C02</text>
+<rect x="684" y="182" width="67" height="38" rx="8" fill="#ddf7ee" stroke="#087868" stroke-width="2.5"/>
+<text x="717.5" y="207" font-size="18" fill="#087868" font-weight="600" text-anchor="middle">C03</text>
+<rect x="761" y="182" width="67" height="38" rx="8" fill="#f6f8fc" stroke="#d7dfea" stroke-width="1"/>
+<text x="794.5" y="207" font-size="18" fill="#52647b" font-weight="600" text-anchor="middle">C04</text>
+<image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHAAAABwCAYAAADG4PRLAAAAxElEQVR42u3XSw7CMAxAwTjq/a9slnwWlCCQGntmi4TUviayxwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoK8o/GzZ4Zlns3hnv23nqHy9ZD63iqh34cyBgAiIgAJ2klWm0aP5B5y774dROczrGvHBShECXmhxfxfwJOY272VWjXfB/3QCv70ul17I/TSGE4iACCggFvn/T2MPq8CvBhon0CQt4ELEEBABEZDGA0B2ezfTB2myBQAAAAAAAAAAAAAAAABgwQ1h2RsznqzmVwAAAABJRU5ErkJggg==" x="624" y="108" width="210" height="210" style="image-rendering:pixelated"/>
+<rect x="760" y="224" width="118" height="40" rx="10" fill="#060a12" stroke="#394353"/>
+<text x="819" y="250" font-size="18" fill="#ffffff" font-weight="600" text-anchor="middle">Click C03</text>
+
+</g>
+</svg>
