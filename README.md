@@ -15,7 +15,11 @@
 </p>
 
 <p align="center">
-  <a aria-label="build from source" href="#quick-start"><b>Build from source</b></a>
+  <a aria-label="quick start" href="#quick-start"><b>Quick start</b></a>
+&ensp;•&ensp;
+  <a aria-label="npm package" href="https://www.npmjs.com/package/leadhand">npm</a>
+&ensp;•&ensp;
+  <a aria-label="releases" href="https://github.com/devchristian1337/leadhand/releases">Releases</a>
 &ensp;•&ensp;
   <a aria-label="report issues" href="https://github.com/devchristian1337/leadhand/issues">Report Issues</a>
 &ensp;•&ensp;
@@ -30,7 +34,7 @@ It is built to be fast. On Windows 11, Leadhand 0.20.1 reads a File Explorer win
 
 **Works with Claude Code, Codex and Cursor**, or any other MCP client, with any model — no vision model is required for interaction.
 
-**Leadhand is a fork of [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use)**, which Munim Technologies built as the Computer Use engine of MT Code. The fork adds teaching a task on screen (by demonstrating it or by guiding the person's own clicks), a pixel-art hand for the Windows agent pointer, and faster app starts. It is built from source: there is no Leadhand package or release, and `npx munim-computer-use` installs the original without these changes.
+**Leadhand is a fork of [munim-computer-use](https://github.com/munimtechnologies/munim-computer-use)**, which Munim Technologies built as the Computer Use engine of MT Code. The fork adds teaching a task on screen (by demonstrating it or by guiding the person's own clicks), a pixel-art hand for the Windows agent pointer, and faster app starts. It has its own npm package, `leadhand`, with a prebuilt binary for Windows; on macOS and Linux it is [built from source](#macos-and-linux-build-it). `npx munim-computer-use` installs the original without these changes.
 
 ## Table of contents
 
@@ -53,12 +57,44 @@ It is built to be fast. On Windows 11, Leadhand 0.20.1 reads a File Explorer win
 
 ## Quick start
 
-Leadhand has no package or release yet, so you build it ([Build from source](#build-from-source) lists what Fedora needs first).
+### Windows
+
+You need [Node.js](https://nodejs.org) 18 or later and an x64 PC. Register Leadhand with your agent:
+
+```sh
+# Claude Code. Add `--scope user` to register it for every project instead of just this one.
+claude mcp add leadhand -- npx -y leadhand
+```
+
+```sh
+# Codex — writes the entry below into ~/.codex/config.toml for you
+codex mcp add leadhand -- npx -y leadhand
+```
+
+```toml
+# Codex — ~/.codex/config.toml, if you would rather edit it yourself
+[mcp_servers.leadhand]
+command = "npx"
+args = ["-y", "leadhand"]
+```
+
+```json
+// Cursor — in ~/.cursor/mcp.json (every project) or .cursor/mcp.json (one repository)
+{ "mcpServers": { "leadhand": { "command": "npx", "args": ["-y", "leadhand"] } } }
+```
+
+The first start downloads the binary for that version from the [GitHub release](https://github.com/devchristian1337/leadhand/releases) into `%LOCALAPPDATA%\leadhand\npm`; later ones use that copy. Without Node, download `leadhand-windows-x64.zip` from the release, put `leadhand.exe` somewhere that stays put and register it by its path. The binary is not signed, so Windows may warn about one downloaded with a browser.
+
+For the `browser_*` tools, also set up the [Chrome extension](#chrome-extension-optional).
+
+### macOS and Linux: build it
+
+There is no prebuilt binary for these yet ([Build from source](#build-from-source) lists what Fedora needs first). The same steps work on Windows.
 
 1. Build the server for your system:
 
 ```sh
-# Windows / Linux — the binary is windows-linux/target/release/leadhand (leadhand.exe on Windows)
+# Linux / Windows — the binary is windows-linux/target/release/leadhand (leadhand.exe on Windows)
 cd windows-linux && cargo build --release
 # macOS — the binary is macos/.build/release/leadhand
 cd macos && swift build -c release
@@ -66,33 +102,17 @@ cd macos && swift build -c release
 
 2. Copy the binary somewhere that stays put (`/usr/local/bin/leadhand`, or `%LOCALAPPDATA%\Programs\leadhand\leadhand.exe`). A server that is running keeps its file open, so registering the build folder itself makes the next build fail on Windows.
 3. macOS only: run `leadhand request-permissions` once to be prompted for Accessibility and Screen Recording.
-4. Register it with your agent, by its path:
+4. Register it with your agent as above, with the binary's path in place of `npx -y leadhand`:
 
 ```sh
-# Claude Code. Add `--scope user` to register it for every project instead of just this one.
 claude mcp add leadhand -- /usr/local/bin/leadhand
 ```
 
-```sh
-# Codex — writes the entry below into ~/.codex/config.toml for you (needs a Codex CLI
-# with `codex mcp`; check with `codex mcp --help`)
-codex mcp add leadhand -- /usr/local/bin/leadhand
-```
-
-```toml
-# Codex — ~/.codex/config.toml, if you would rather edit it yourself
-[mcp_servers.leadhand]
-command = "/usr/local/bin/leadhand"
-```
-
-```json
-// Cursor — in ~/.cursor/mcp.json (every project) or .cursor/mcp.json (one repository)
-{ "mcpServers": { "leadhand": { "command": "/usr/local/bin/leadhand" } } }
-```
+### Try it
 
 Then ask: _"Open Safari, find the cheapest flight to Denver on Tuesday and put it in a note."_ The agent reads the UI with `get_app_state`, acts by element id, and verifies with `screenshot`.
 
-On Windows you can also skip the agent and talk to Leadhand directly: `leadhand voice` needs only a Gemini API key ([Voice assistant](#voice-assistant)).
+On Windows you can also skip the agent and talk to Leadhand directly: `npx -y leadhand voice` needs only a Gemini API key ([Voice assistant](#voice-assistant)).
 
 ## Capability coverage
 
@@ -288,25 +308,25 @@ To explain a whole page the agent annotates what is visible, scrolls the page or
 
 ### Set it up
 
-1. **Build Leadhand** as in the [Quick start](#quick-start). You do not need to register it with an agent for this.
+1. **Have Node.js**, as in the [Quick start](#windows). You do not need to register Leadhand with an agent for this. With a binary of your own, use its path in place of `npx -y leadhand` below.
 2. **Get a Gemini API key.** Sign in to [Google AI Studio](https://aistudio.google.com/apikey) with a Google account, choose **Create API key** and copy it. The free tier is enough to try it; [What leaves the computer](#what-to-know-before-you-use-it) says how it differs from the paid one.
-3. **Save the key.** In your own terminal, from the folder you cloned:
+3. **Save the key.** In your own terminal:
 
    ```powershell
-   .\windows-linux\target\release\leadhand.exe voice set-key
+   npx -y leadhand voice set-key
    ```
 
    Paste the key and press Enter. It is not shown as you paste it, and goes into Windows Credential Manager. Do not put it in a file of the repository. (Setting the `GEMINI_API_KEY` environment variable works too, and wins over the saved key.)
 4. **Check that everything works**: the key, the connection, the microphone and the speaker.
 
    ```powershell
-   .\windows-linux\target\release\leadhand.exe voice check
+   npx -y leadhand voice check
    ```
 
 5. **Start talking.**
 
    ```powershell
-   .\windows-linux\target\release\leadhand.exe voice
+   npx -y leadhand voice
    ```
 
    Close it with the indicator's ✕, by running the same command again, or by saying goodbye or "close Leadhand".
@@ -512,8 +532,8 @@ Chrome's actual classifier. See the [Italian detection investigation](docs/troub
 
 ### Chrome extension (optional)
 
-1. `chrome://extensions` → Developer mode → **Load unpacked** → select `chrome-extension/`.
-2. Register the native messaging host: `leadhand install-native-host`, or from a checkout `sh chrome-extension/install.sh` (macOS/Linux) / `powershell -File chrome-extension/install.ps1` (Windows), which find the build and run the same command. Point `COMPUTER_USE_PATH` at the binary if it is not in the default build location.
+1. Get the extension: `leadhand-chrome-extension.zip` from the [release](https://github.com/devchristian1337/leadhand/releases), extracted to a folder that stays put, or `chrome-extension/` in a checkout. Then `chrome://extensions` → Developer mode → **Load unpacked** → select that folder.
+2. Register the native messaging host: `npx -y leadhand install-native-host` on Windows (again after each update of Leadhand, since every version has its own folder), `leadhand install-native-host` with a binary of your own, or from a checkout `sh chrome-extension/install.sh` (macOS/Linux) / `powershell -File chrome-extension/install.ps1` (Windows), which find the build and run the same command. Point `COMPUTER_USE_PATH` at the binary if it is not in the default build location.
 
 If the extension still gets `Specified native messaging host not found.`, or the browser tools say the extension is not connected, run `leadhand check-native-host` in an ordinary terminal. It looks the host up the way Chrome does (on Windows: registry views and policies; everywhere: the manifest's encoding, name, type and allowed origins), starts it with Chrome's command line, and names the step that would fail. Two Windows causes look fine from the inside. An installer run by an MSIX-packaged app (some agent desktop apps are packaged) writes to a private, virtualised copy of HKCU and `%LOCALAPPDATA%` that Chrome never reads. One run by a sandbox with its own Windows account writes to that account's HKCU. The check detects both; run `install-native-host` again from your own terminal. `install-native-host` reports the same findings under `problems`.
 
