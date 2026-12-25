@@ -22,6 +22,7 @@ mod language;
 mod marks;
 mod reach;
 mod spoken;
+mod tour;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,7 @@ use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 
 use gemini::{Closed, Event, Link, Setup};
 use indicator::{Mood, Press, Status};
+use tour::{Next, Tour};
 
 /// How long the server gets to accept a session.
 const SETUP_WITHIN: Duration = Duration::from_secs(15);
@@ -275,6 +277,14 @@ a tab they name or count, such as the first one: position 1; no list is needed),
 they are on it before that has answered. To close tabs, list them all and call browser_close_tabs once; never use keys or \
 clicks for it, and tell them what its answer says is closed and what is still open, not what you meant to close. If they talk while you work, listen: a correction changes what you do next.
 
+When they want a whole program, an extension, a site or all its sections explained, or to be shown around it, even \"slowly\" or \
+\"step by step\", what is on screen is only the beginning. Open and read it, call start_tour with every section it has, and then go \
+through all of it by yourself: here you may press its tabs, sections, menus and panels to open them, as each part needs, but nothing \
+that changes a setting, creates, installs, sends or deletes. For each part press it, annotate everything in it and explain that \
+aloud. Messages that begin with [tour] are Leadhand's own, not the person's: they tell you to go on, so do it at once and never speak \
+of them. Never wait for the person to say \"go on\", and never ask whether you should. If they ask something meanwhile, answer it; \
+if they want you to stop or to do something else, call end_tour.
+
 When they want to see the desktop, or everything minimized, call show_desktop (restore true to undo it); for one window \
 use list_windows and set_window. If a step fails, try another way before giving up. Never say that you lack a permission \
 or that Windows does not allow something unless a result says exactly that: say what the result said went wrong.
@@ -501,6 +511,8 @@ struct Session {
     /// The person asked the assistant to close itself, then; and whether it
     /// has said something since.
     leaving: Option<(Instant, bool)>,
+    /// It is going through a program, part by part.
+    tour: Option<Tour>,
     /// The rest of the interrupted answer is not to be played.
     hush: bool,
     /// The Escape stop counts an answer in progress as the agent at work.
@@ -537,6 +549,7 @@ impl Session {
             noise: 0.004,
             stopped_at: None,
             leaving: None,
+            tour: None,
             hush: false,
             armed: false,
             caption: String::new(),
@@ -695,9 +708,68 @@ impl Session {
                 link.close();
                 return Left::Parked;
             }
+            if calm
+                && let Err(closed) = self.go_on(now, &mut link)
+            {
+                return Left::Lost(closed);
+            }
             // Muted, it sees only as long as it is still working on something.
-            self.parts.watching.store(self.ready && !(self.muted && calm), Ordering::SeqCst);
+            self.parts.watching.store(self.ready && !(self.muted && calm && self.tour.is_none()), Ordering::SeqCst);
             self.show();
+        }
+    }
+
+    /// On a tour the end of one part is the beginning of the next: nobody has
+    /// to ask for it.
+    fn go_on(&mut self, now: Instant, link: &mut Link) -> Result<(), Closed> {
+        let Some(tour) = self.tour.as_mut().filter(|tour| now - self.calm_since >= tour.pause()) else { return Ok(()) };
+        let next = tour.next();
+        let place = tour.place();
+        let (text, line) = match next {
+            Next::GoOn(text) => (Some(text), place),
+            Next::Finish(text) => {
+                self.set_tour(None);
+                (Some(text), "that was all of it".to_string())
+            }
+            Next::GiveUp => {
+                self.set_tour(None);
+                (None, format!("given up: no answer at {place}"))
+            }
+        };
+        let _ = writeln!(std::io::stdout(), "  [tour → {line}]");
+        if let Some(text) = text {
+            lock(&self.parts.spoken).went_on();
+            link.send(&gemini::text(&text))?;
+            self.asked_at = Some(now);
+        }
+        Ok(())
+    }
+
+    fn set_tour(&mut self, tour: Option<Tour>) {
+        lock(&self.parts.spoken).touring = tour.is_some();
+        self.tour = tour;
+    }
+
+    /// The calls that are about the conversation itself.
+    fn answer(&mut self, call: &gemini::Call) -> Result<String, String> {
+        let now = Instant::now();
+        match call.name.as_str() {
+            hands::END_SESSION => {
+                self.set_tour(None);
+                self.leaving = Some((now, false));
+                Ok("closing as soon as you have said a goodbye of two or three words".to_string())
+            }
+            "start_tour" => {
+                match &mut self.tour {
+                    Some(tour) => tour.asked_again(&call.args, now)?,
+                    None => self.set_tour(Some(Tour::new(&call.args, now)?)),
+                }
+                Ok(self.tour.as_ref().map(Tour::begin).unwrap_or_default())
+            }
+            _ => {
+                self.set_tour(None);
+                Ok("the tour is over. Now do what they asked for, if anything".to_string())
+            }
         }
     }
 
@@ -746,6 +818,10 @@ impl Session {
                     if let Some(link) = link.filter(|_| !done.outcomes.is_empty()) {
                         link.send(&gemini::tool_response(&done.outcomes))?;
                         self.reading = done.reading;
+                        let drew = |(call, outcome): &(gemini::Call, Result<_, _>)| matches!(call.name.as_str(), "annotate" | "point_at") && outcome.is_ok();
+                        if let Some(tour) = self.tour.as_mut().filter(|_| done.outcomes.iter().any(drew)) {
+                            tour.shown();
+                        }
                         // It has something to go on with now.
                         self.asked_at = Some(Instant::now());
                     }
@@ -796,6 +872,9 @@ impl Session {
             Event::Audio(samples) => {
                 self.asked_at = None;
                 self.busy = true;
+                if let Some(tour) = &mut self.tour {
+                    tour.said();
+                }
                 if let Some((_, spoke)) = &mut self.leaving {
                     *spoke = true;
                 }
@@ -817,6 +896,7 @@ impl Session {
                     self.leaving = None;
                 }
                 self.say(Voice::Person, &text);
+                self.tour_heard();
                 self.asked_at = Some(Instant::now());
             }
             Event::Said(text) => {
@@ -837,6 +917,7 @@ impl Session {
                     self.running.retain(|(id, _)| !dropped.iter().any(|(call, _)| call.id == *id));
                     link.send(&gemini::tool_response(&dropped))?;
                 }
+                self.tour_heard();
                 self.parts.speaker.flush();
                 self.busy = false;
                 self.hush = self.stopped_at.is_some();
@@ -850,12 +931,17 @@ impl Session {
                 }
                 self.end_line();
             }
-            Event::Calls(mut calls) => {
+            Event::Calls(calls) => {
                 self.asked_at = None;
-                if let Some(at) = calls.iter().position(|call| call.name == hands::END_SESSION) {
-                    let answer = Ok("closing as soon as you have said a goodbye of two or three words".to_string());
-                    link.send(&gemini::tool_response(&[(calls.remove(at), answer)]))?;
-                    self.leaving = Some((Instant::now(), false));
+                let (own, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(hands::of_the_session);
+                for call in own {
+                    let answer = self.answer(&call);
+                    let _ = writeln!(std::io::stdout(), "{}", hands::trace(&call, &answer));
+                    link.send(&gemini::tool_response(&[(call, answer)]))?;
+                    if self.tour.is_some() {
+                        // It has the first part to go on with.
+                        self.asked_at = Some(Instant::now());
+                    }
                 }
                 self.running.extend(calls.iter().map(|call| (call.id.clone(), call.name.clone())));
                 self.asked_for.extend(calls);
@@ -870,6 +956,13 @@ impl Session {
             Event::GoAway => {}
         }
         Ok(())
+    }
+
+    fn tour_heard(&mut self) {
+        let since = self.voice.map(|(since, _)| since);
+        if let Some(tour) = &mut self.tour {
+            tour.talked(since, Instant::now());
+        }
     }
 
     /// Hand the step that has come in to the tools.
@@ -891,13 +984,15 @@ impl Session {
         if (self.parts.stopped)() {
             if self.stopped_at.is_none() {
                 self.stopped_at = Some(now);
+                self.set_tour(None);
                 self.hush = true;
                 self.parts.speaker.flush();
             }
         } else {
             self.stopped_at = None;
         }
-        if self.armed && self.calm(now) {
+        // Between two parts of a tour it can still be stopped.
+        if self.armed && self.tour.is_none() && self.calm(now) {
             self.disarm();
         }
     }
@@ -1263,6 +1358,68 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         rig.session.join().unwrap();
+    }
+
+    /// One part of a tour, as the model does it: it draws, talks, and stops.
+    fn explain(rig: &Rig, peer: &mut Peer) {
+        tell(peer, json!({ "toolCall": { "functionCalls": [{ "id": "a", "name": "annotate", "args": { "annotations": [] } }] } }));
+        rig.input.send(finished(rig.job(), "drew 4")).unwrap();
+        assert!(next(peer)["toolResponse"].is_object());
+        tell(peer, speech(&[1; 480]));
+        tell(peer, json!({ "serverContent": { "turnComplete": true, "interactionStatus": "IDLE" } }));
+        rig.until("it explains", |status| status.mood == Mood::Speaking);
+    }
+
+    fn begin_tour(rig: &Rig, parts: &[&str]) -> Peer {
+        let mut peer = rig.ready();
+        tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "t", "name": "start_tour", "args": { "parts": parts } }] } }));
+        let begun = next(&mut peer)["toolResponse"]["functionResponses"][0]["response"]["result"].to_string();
+        assert!(begun.contains("part 1 of"), "{begun}");
+        peer
+    }
+
+    // It explained the first four controls of an extension, and then waited to
+    // be told "vai avanti", part after part.
+    #[test]
+    fn a_tour_goes_on_by_itself_to_the_end() {
+        let rig = Rig::start();
+        let mut peer = begin_tour(&rig, &["Activity", "Collections"]);
+        for told in ["part 2 of 2, Collections", "That was the last part"] {
+            explain(&rig, &mut peer);
+            std::thread::sleep(Duration::from_millis(1800));
+            assert!(rig.speaker.playing(), "it is still talking");
+            rig.speaker.flush();
+            let quiet = Instant::now();
+            let text = next(&mut peer)["realtimeInput"]["text"].to_string();
+            assert!(text.contains(told), "{text}");
+            assert!(quiet.elapsed() > Duration::from_secs(1), "a breath between two parts");
+        }
+        tell(&mut peer, json!({ "serverContent": { "turnComplete": true } }));
+        std::thread::sleep(Duration::from_millis(2000));
+        rig.input.send(Input::Picture(vec![1])).unwrap();
+        assert!(next(&mut peer)["realtimeInput"].get("video").is_some(), "nothing more is said after the end");
+        rig.end();
+    }
+
+    #[test]
+    fn a_tour_ends_when_they_stop_it() {
+        for escape in [true, false] {
+            let rig = Rig::start();
+            let mut peer = begin_tour(&rig, &["Activity", "Collections"]);
+            explain(&rig, &mut peer);
+            rig.speaker.flush();
+            if escape {
+                rig.stopped.store(true, Ordering::SeqCst);
+                rig.until("it stopped", |status| status.mood == Mood::Stopped);
+            } else {
+                tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "e", "name": "end_tour" }] } }));
+                assert_eq!(next(&mut peer)["toolResponse"]["functionResponses"][0]["id"], "e");
+            }
+            std::thread::sleep(Duration::from_millis(2200));
+            rig.input.send(Input::Picture(vec![1])).unwrap();
+            assert!(next(&mut peer)["realtimeInput"].get("video").is_some(), "escape: {escape}");
+            rig.end();
+        }
     }
 
     #[test]
@@ -1840,6 +1997,143 @@ mod tests {
             wrong.extend(converse(&mut FakeSettings::default(), &asks));
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// An extension with three sections, one of which shows at a time.
+    #[derive(Default)]
+    struct FakeClient {
+        section: usize,
+        /// The sections that were annotated while they showed.
+        shown: [bool; 3],
+    }
+
+    const SECTIONS: [(&str, [&str; 3]); 3] = [
+        ("Activity", ["Filter activity", "Clear history", "GET api.example.com"]),
+        ("Collections", ["New Collection", "Import", "Sort collections"]),
+        ("Env", ["New Environment", "Global variables", "Link to .env file"]),
+    ];
+
+    impl FakeClient {
+        fn window(&self) -> String {
+            let mut text = "Visual Studio Code (pid 9944), 1 window(s)\n\n── window 0: \"Thunder Client - Visual Studio Code\"  window_id=5\n  \
+                            [e23] TabItem \"Thunder Client\" (selected)\n  [e50] Button \"New Request\"\n"
+                .to_string();
+            for (at, (name, _)) in SECTIONS.iter().enumerate() {
+                text += &format!("  [e{}] TabItem \"{name}\"{}\n", 52 + at, if at == self.section { " (selected)" } else { "" });
+            }
+            for (at, name) in SECTIONS[self.section].1.iter().enumerate() {
+                text += &format!("  [e{}] Button \"{name}\"\n", 60 + self.section * 10 + at);
+            }
+            text
+        }
+    }
+
+    impl World for FakeClient {
+        fn right(&self, _: usize) -> bool {
+            self.shown == [true; 3]
+        }
+
+        fn answer(&mut self, name: &str, args: &Value, _: bool) -> Result<String, String> {
+            Ok(match name {
+                "get_app_state" | "launch_app" | "activate_app" => self.window(),
+                "click" | "perform_action" => {
+                    let id = match args["name"].as_str().filter(|_| args["element_id"].is_null()) {
+                        Some(name) => hands::by_name(&self.window(), name)?.0,
+                        None => args["element_id"].as_str().unwrap_or_default().to_string(),
+                    };
+                    if let Some(at) = ["e52", "e53", "e54"].iter().position(|tab| *tab == id) {
+                        self.section = at;
+                    }
+                    format!("pressed {id}\n\nstate after the action:\n{}", self.window())
+                }
+                "annotate" => {
+                    let on: Vec<&str> = args["annotations"].as_array().into_iter().flatten().filter_map(|one| one["element_id"].as_str()).collect();
+                    if let Some(id) = on.iter().find(|id| !self.window().contains(&format!("[{id}]"))) {
+                        return Err(format!("error: {id} changed since get_app_state (now gone); call get_app_state again\n\n{}", self.window()));
+                    }
+                    let own = |at: usize| format!("e{}", 60 + self.section * 10 + at);
+                    self.shown[self.section] |= (0..3).any(|at| on.contains(&own(at).as_str()));
+                    format!("drew {} annotations", on.len())
+                }
+                _ => "done".into(),
+            })
+        }
+    }
+
+    /// Plays a few times faster than one listens, to spare the quota.
+    struct QuickSpeaker(Mutex<Instant>);
+
+    impl Speaker for QuickSpeaker {
+        fn play(&self, samples: &[i16]) {
+            let mut until = lock(&self.0);
+            *until = (*until).max(Instant::now()) + Duration::from_micros(samples.len() as u64 * 1_000_000 / u64::from(gemini::OUTPUT_RATE) / 4);
+        }
+        fn flush(&self) {
+            *lock(&self.0) = Instant::now();
+        }
+        fn playing(&self) -> bool {
+            Instant::now() < *lock(&self.0)
+        }
+    }
+
+    /// Asked once, aloud, to explain an extension, it goes through all of its
+    /// sections: the whole session with the real model, in a world made up here.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_explains_a_whole_program_unasked() {
+        let voice = spoken_aloud("In Visual Studio Code ho aperto Thunder Client. Spiegami tutto il programma, ogni sezione, passo passo, con le annotazioni a schermo.");
+        let key = key::load().expect(key::HOW_TO);
+        let (input, inputs) = input_channel().unwrap();
+        let wake = Arc::clone(&input.wake);
+        let (jobs, work) = channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let shown = Arc::clone(&status);
+        let session = std::thread::spawn(move || {
+            Session::new(Parts {
+                setup: setup(&parse_options(&[]).unwrap()),
+                open: Box::new(move || Link::open(&key)),
+                inputs,
+                wake,
+                jobs,
+                withdrawn: Default::default(),
+                spoken: Default::default(),
+                speaker: Arc::new(QuickSpeaker(Mutex::new(Instant::now()))),
+                mute: Box::new(|_| {}),
+                trouble: Box::new(|| None),
+                stopped: Box::new(|| false),
+                resume: Box::new(|| {}),
+                watching: Default::default(),
+                status: shown,
+            })
+            .run();
+        });
+        let (mut world, mut reading) = (FakeClient::default(), 0);
+        let deadline = Instant::now() + Duration::from_secs(100);
+        while lock(&status).mood != Mood::Listening {
+            assert!(Instant::now() < deadline, "no session: {:?}", lock(&status));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (began, mut sent) = (Instant::now(), 0usize);
+        while !world.right(0) && Instant::now() < deadline && lock(&status).mood != Mood::Failed {
+            while began.elapsed() >= Duration::from_millis(u64::from(audio::PIECE_MS)) * sent as u32 {
+                let piece = (0..audio::PIECE).map(|at| voice.get(sent * audio::PIECE + at).copied().unwrap_or((at % 7) as i16)).collect();
+                input.send(Input::Mic(piece)).unwrap();
+                sent += 1;
+            }
+            if let Ok(hands::Work::Run(job)) = work.recv_timeout(Duration::from_millis(5)) {
+                reading += 1;
+                let outcomes = job.calls.into_iter().map(|call| {
+                    let answer = world.answer(&call.name, &call.args, true);
+                    (call, answer)
+                });
+                input.send(Input::Done(hands::Done { outcomes: outcomes.collect(), link: job.link, reading })).unwrap();
+            }
+        }
+        let end = lock(&status).clone();
+        input.send(Input::Close).unwrap();
+        session.join().unwrap();
+        println!("sections explained after {:?}: {:?}", began.elapsed(), world.shown);
+        assert!(world.right(0), "it stopped before the end: {end:?}");
     }
 
     /// `text` in an Italian voice of Windows, as the microphone would give it,

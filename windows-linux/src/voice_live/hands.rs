@@ -323,6 +323,34 @@ const CLOSE_TABS: Hand = Hand {
     state: false,
 };
 
+/// The two tools the session answers itself to go through a program part by
+/// part (`tour`).
+const START_TOUR: Hand = Hand {
+    name: "start_tour",
+    about: "Call this first when the person wants a whole program, extension or site explained, or shown around, step by step: anything with more than the one screen in front of them. It has you go on from part to part by yourself, so they never have to say \"go on\". Call it again to add parts you find on the way.",
+    params: &[("parts", "strings!", "Every tab, section, panel or toolbar to explain, in order, by its name on screen")],
+    acts: true,
+    state: false,
+};
+const END_TOUR: Hand = Hand {
+    name: "end_tour",
+    about: "Stop the tour, when the person wants it to stop or wants something else.",
+    params: &[],
+    acts: true,
+    state: false,
+};
+
+/// Whether the session answers this call: it is about the conversation, and
+/// not about the computer.
+pub fn of_the_session(call: &Call) -> bool {
+    [END_SESSION, START_TOUR.name, END_TOUR.name].contains(&call.name.as_str())
+}
+
+/// What follows the drawings where no tour is on: it explained one screen of
+/// a program, and took that for all of it.
+const ONE_SCREEN: &str = "\n\nIf they asked to have a whole program or several sections explained, this is only one of them: call \
+start_tour now with all of them. If they asked only about what is on screen, explain it and that is all.";
+
 /// Close tabs, and have an extension from before this could be done named as
 /// what is wrong: the assistant would try again and again.
 pub fn close_tabs(args: &Value, close: impl FnOnce(&Value) -> Result<String, String>) -> Result<String, String> {
@@ -618,6 +646,8 @@ pub fn declarations(look_only: bool) -> Vec<Value> {
     let mut declared: Vec<Value> = hands(look_only, crate::tools::browser_control_enabled()).map(declaration).collect();
     if !look_only {
         declared.push(declaration(&SHOW_DESKTOP));
+        declared.push(declaration(&START_TOUR));
+        declared.push(declaration(&END_TOUR));
         if crate::tools::browser_control_enabled() {
             declared.push(declaration(&SHOW_TAB));
             declared.push(declaration(&CLOSE_TABS));
@@ -631,7 +661,7 @@ pub fn declarations(look_only: bool) -> Vec<Value> {
     declared
 }
 
-/// The one tool the session answers itself: it is about the session.
+/// Answered by the session too.
 pub const END_SESSION: &str = "end_session";
 
 fn declaration(hand: &Hand) -> Value {
@@ -1367,7 +1397,10 @@ fn work(
                         let tab = args["tab_id"].as_i64();
                         reach.tool(name, args).map(|said| page_read(&mut reach, tab, &said))
                     }
-                    "annotate" => reach.tool("annotate", args).map(|said| said + &not_marked),
+                    "annotate" => {
+                        let more = if look_only || lock(spoken).touring { "" } else { ONE_SCREEN };
+                        reach.tool("annotate", args).map(|said| said + &not_marked + more)
+                    }
                     name => reach.tool(name, args),
                 }?;
                 if let Some(control) = control {
@@ -1581,7 +1614,7 @@ mod tests {
         assert!(names.contains(&"get_app_state") && names.contains(&"annotate") && names.contains(&"browser_read"));
         assert!(!names.iter().any(|name| ["click", "type_text", "launch_app", "browser_click"].contains(name)));
         assert!(!hands(false, false).any(|hand| hand.name.starts_with("browser_")));
-        for own in ["show_desktop", "browser_show_tab", "browser_close_tabs"] {
+        for own in ["show_desktop", "browser_show_tab", "browser_close_tabs", "start_tour", "end_tour"] {
             let told = |look_only: bool| declarations(look_only).iter().any(|tool| tool["name"] == own);
             assert!(told(false) && !told(true), "{own}");
         }

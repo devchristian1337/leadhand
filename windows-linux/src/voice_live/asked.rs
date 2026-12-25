@@ -113,7 +113,8 @@ impl Asked {
     /// None when the press may be made. One that something is lost by is made
     /// only when they said so. Any other is questioned once, when the control
     /// they named was pressed already and this one they did not name: on the
-    /// way to a thing there may be others, but not behind it.
+    /// way to a thing there may be others, but not behind it. Shown around a
+    /// program, they want to see what is behind each of its parts.
     pub fn refuses(&mut self, spoken: &Spoken, control: &str) -> Option<Refusal> {
         self.follow(spoken);
         let name = parts(control).1;
@@ -126,7 +127,7 @@ it. If what they asked for is done already, stop here and tell them; if it does 
                 wait: Duration::from_millis(800),
             });
         }
-        if self.used.is_empty() || self.refused.as_deref() == Some(control) || !naming(&spoken.person, control).is_subset(&self.used) {
+        if spoken.touring || self.used.is_empty() || self.refused.as_deref() == Some(control) || !naming(&spoken.person, control).is_subset(&self.used) {
             return None;
         }
         Some(Refusal {
@@ -198,6 +199,17 @@ mod tests {
         spoken.said("Fatto.");
         spoken.heard("Attiva l'altro");
         assert!(asked.refuses(&spoken, "Button \"Enable\"").is_none());
+    }
+
+    // "Spiegami Thunder Client": only the first press was named.
+    #[test]
+    fn on_a_tour_the_parts_of_a_program_are_opened_but_nothing_is_lost() {
+        let (mut asked, mut spoken) = (Asked::default(), said("Spiegami tutto Thunder Client"));
+        asked.pressed(&spoken, "TabItem \"Thunder Client\"");
+        assert!(asked.refuses(&spoken, "TabItem \"Collections\"").is_some());
+        spoken.touring = true;
+        assert!(asked.refuses(&spoken, "TabItem \"Collections\"").is_none());
+        assert!(asked.refuses(&spoken, "Button \"Delete collection\"").is_some());
     }
 
     #[test]

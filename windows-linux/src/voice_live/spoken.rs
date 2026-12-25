@@ -15,6 +15,8 @@ pub struct Spoken {
     /// Which request this is: a new one begins when they talk after the
     /// assistant did.
     pub request: u64,
+    /// It is showing them around a program (`tour`).
+    pub touring: bool,
 }
 
 /// Beginnings of words that ask for something to be closed.
@@ -65,6 +67,12 @@ impl Spoken {
 
     pub fn said(&mut self, text: &str) {
         self.since.push_str(text);
+    }
+
+    /// It goes on by itself with something else: a yes from now on does not
+    /// answer what it said before, and still begins a new request.
+    pub fn went_on(&mut self) {
+        self.since = " ".into();
     }
 
     /// Whether the person asked for one of these things, given by the
@@ -139,6 +147,11 @@ mod tests {
         spoken.said("Fatto. La chiudo?");
         spoken.heard("No, ok così");
         assert!(!spoken.wants_closing());
+        spoken.said("Lo chiudo?");
+        spoken.went_on();
+        let request = spoken.request;
+        spoken.heard("Sì");
+        assert!(!spoken.wants_closing() && spoken.request == request + 1, "that was in another part");
         spoken.heard("");
     }
 }
