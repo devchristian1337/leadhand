@@ -25,7 +25,7 @@ mod spoken;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -53,11 +53,21 @@ const SILENT_FOR: Duration = Duration::from_secs(15);
 /// of the turn. That end comes only seconds later when the model talks while it
 /// calls, so without it they are run after this long: longer for those that
 /// go wrong apart, as a click moves the ids of the next one.
-const MORE_CALLS_WITHIN: Duration = Duration::from_millis(150);
-const MORE_LOOSE_CALLS_WITHIN: Duration = Duration::from_millis(50);
+const MORE_CALLS_WITHIN: Duration = Duration::from_millis(65);
+const MORE_LOOSE_CALLS_WITHIN: Duration = Duration::from_millis(25);
 
 fn more_within(calls: &[gemini::Call]) -> Duration {
-    if calls.iter().any(hands::belongs_with_others) { MORE_CALLS_WITHIN } else { MORE_LOOSE_CALLS_WITHIN }
+    if calls.iter().any(hands::belongs_with_others) {
+        MORE_CALLS_WITHIN
+    } else if let [call] = calls
+        && matches!(call.name.as_str(), "launch_app" | "activate_app" | "browser_show_tab" | "browser_open_tab" | "show_desktop"
+            | "get_app_state" | "list_apps" | "list_windows" | "browser_list_tabs" | "browser_snapshot" | "browser_read")
+    {
+        // Only after consuming the entire network batch, including cancellations.
+        Duration::ZERO
+    } else {
+        MORE_LOOSE_CALLS_WITHIN
+    }
 }
 
 /// The last words stay readable this long.
@@ -68,8 +78,13 @@ const PARK_AFTER: Duration = Duration::from_secs(20);
 /// After the server says it will close, how long a conversation in progress
 /// may go on before the connection is renewed anyway.
 const RENEW_WITHIN: Duration = Duration::from_secs(25);
-/// Speech kept while there is no connection, in 20 ms pieces.
-const MOST_UNHEARD: usize = 500;
+/// Keep up to ten seconds during connection setup.
+const MOST_UNHEARD: usize = 10_000 / audio::PIECE_MS as usize;
+
+fn timings() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::identity::env_var("VOICE_TIMINGS").as_deref() == Some("1"))
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -83,6 +98,25 @@ trait Speaker: Send + Sync {
     fn playing(&self) -> bool;
 }
 
+#[derive(Clone)]
+struct InputSender {
+    tx: Sender<Input>,
+    wake: Arc<gemini::Wake>,
+}
+
+impl InputSender {
+    fn send(&self, input: Input) -> Result<(), std::sync::mpsc::SendError<Input>> {
+        self.tx.send(input)?;
+        self.wake.signal();
+        Ok(())
+    }
+}
+
+fn input_channel() -> Result<(InputSender, Receiver<Input>), String> {
+    let (tx, rx) = channel();
+    Ok((InputSender { tx, wake: Arc::new(gemini::Wake::new()?) }, rx))
+}
+
 /// What reaches the session from the other threads.
 enum Input {
     Mic(Vec<i16>),
@@ -94,12 +128,13 @@ enum Input {
 
 // ------------------------------------------------------------------ command
 
-const USAGE: &str = "usage: leadhand voice [--look-only] [--voice NAME] [--model ID]
+const USAGE: &str = "usage: leadhand voice [--look-only] [--voice NAME] [--model ID] [--silence-ms MS]
        leadhand voice check       test the key, the connection, the microphone and the speaker
        leadhand voice set-key     keep a Gemini API key in Windows Credential Manager
        leadhand voice remove-key
 
 Starts talking with the assistant; run again while it is open to close it.
+--silence-ms: end-of-speech silence, 300 by default. Use 500 for longer pauses.
 --look-only: it sees, talks and points, but cannot click, type or open anything.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,11 +142,12 @@ struct Options {
     look_only: bool,
     voice: Option<String>,
     model: String,
+    silence_ms: u32,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut options =
-        Options { look_only: false, voice: None, model: gemini::DEFAULT_MODEL.into() };
+        Options { look_only: false, voice: None, model: gemini::DEFAULT_MODEL.into(), silence_ms: gemini::DONE_TALKING_MS };
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = || {
@@ -121,6 +157,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--look-only" => options.look_only = true,
             "--voice" => options.voice = Some(value()?),
             "--model" => options.model = value()?,
+            "--silence-ms" => {
+                options.silence_ms = value()?.parse().ok().filter(|ms| (250..=1500).contains(ms))
+                    .ok_or("--silence-ms must be an integer from 250 to 1500")?;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -158,6 +198,7 @@ fn setup(options: &Options) -> Setup {
     let language = language::of_windows();
     Setup {
         model: options.model.clone(),
+        silence_ms: options.silence_ms,
         instructions: instructions(options.look_only, &language.name),
         voice: options.voice.clone(),
         language: Some(language.tag),
@@ -223,13 +264,13 @@ only for things that have no id. Work through the steps without commenting \
 each one, check the result, and say in a few words how it went. Never say something is done before a result shows it, and saying that you do it does not do it: call the tool, \
 and go on until what they asked for is done. App names reach you \
 by ear and may be misspelled: launch_app knows every installed app and names the ones close to what you heard, so take \
-its suggestion, or ask; do not look for apps in the Start menu yourself. For a \
+its suggestion, or ask. For \"Apri Chrome\" use launch_app with app \"Google Chrome\" immediately, without opening a tab. For a \
 page in Chrome, find the person's tab with browser_list_tabs all=true, take it with browser_use_tab, work with the \
 browser tools, and release it at the end. A page's controls have ids such as p12, for the browser tools, point_at and \
 annotate; the window's have e12, for the others. While you work in a tab, Chrome shows a bar that \
 says so: it is yours and in nobody's way, so leave it, and never close it or anything else to tidy up. Escape closes the \
-panel the person is looking at: press it only when they ask. They see only the tab in front, and the pages you open are behind it: when they \
-ask to open, see or search for something, or to change tab, bring the page in front with browser_show_tab (straight away for \
+panel the person is looking at: press it only when they ask. To open a website or a search for them use browser_open_tab with url and show=true, in one call. \
+Never pass a URL to launch_app. Leave show off for background work. For an existing tab, use browser_show_tab (straight away for \
 a tab they name or count, such as the first one: position 1; no list is needed), and do not say \
 they are on it before that has answered. To close tabs, list them all and call browser_close_tabs once; never use keys or \
 clicks for it, and tell them what its answer says is closed and what is still open, not what you meant to close. If they talk while you work, listen: a correction changes what you do next.
@@ -254,8 +295,7 @@ fn talk(options: &Options) -> Result<(), String> {
         println!("The voice session was open: closed it.");
         return Ok(());
     }
-    // They watch what they asked for being done: the finger, then the click.
-    crate::speed::watched();
+    crate::speed::start_voice();
     let key = key::load();
     // Started from a shortcut, the console window is only in the way, and
     // the indicator says what a terminal would.
@@ -264,12 +304,12 @@ fn talk(options: &Options) -> Result<(), String> {
     } else if key.is_none() {
         return Err(key::HOW_TO.into());
     }
-    let (sender, inputs) = channel();
+    let (sender, inputs) = input_channel()?;
     let status = Arc::new(Mutex::new(Status::default()));
-    let post = |sender: &Sender<Input>| {
-        let sender = Mutex::new(sender.clone());
+    let post = |sender: &InputSender| {
+        let sender = sender.clone();
         move |input: Input| {
-            let _ = lock(&sender).send(input);
+            let _ = sender.send(input);
         }
     };
 
@@ -309,6 +349,7 @@ fn talk(options: &Options) -> Result<(), String> {
             None => Err(Closed { reason: key::HOW_TO.into(), refused: true }),
         }),
         inputs,
+        wake: Arc::clone(&sender.wake),
         jobs,
         withdrawn,
         spoken,
@@ -392,7 +433,8 @@ struct Parts {
     setup: Setup,
     open: Box<dyn FnMut() -> Result<Link, Closed>>,
     inputs: Receiver<Input>,
-    jobs: Sender<hands::Job>,
+    wake: Arc<gemini::Wake>,
+    jobs: Sender<hands::Work>,
     withdrawn: hands::Withdrawn,
     /// What was said last, for the tools to go by.
     spoken: Arc<Mutex<spoken::Spoken>>,
@@ -580,27 +622,35 @@ impl Session {
         if let Err(closed) = link.send(&self.parts.setup.message(self.handle.as_deref())) {
             return Left::Lost(closed);
         }
+        if let Err(closed) = self.parts.wake.attach(&link) {
+            return Left::Lost(closed);
+        }
         let opened = Instant::now();
         let mut renew_by: Option<Instant> = None;
         self.calm_since = opened;
         loop {
-            // What the person says goes out at once; the network is looked at
-            // every few milliseconds in between.
-            let mut input = self.parts.inputs.recv_timeout(Duration::from_millis(4));
+            // Inputs and network activity wake us immediately. The timeout
+            // only services batch deadlines, stop checks and indicator changes.
+            let mut wait = Duration::from_millis(40);
+            if !self.asked_for.is_empty() {
+                wait = wait.min(more_within(&self.asked_for).saturating_sub(self.asked_for_at.elapsed()));
+            }
+            if let Err(closed) = self.parts.wake.wait(&link, wait) {
+                return Left::Lost(closed);
+            }
             loop {
-                match input {
+                match self.parts.inputs.try_recv() {
                     Ok(input) => {
                         if let Err(closed) = self.take(input, Some(&mut link)) {
                             return Left::Lost(closed);
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
                         self.closing = true;
                         break;
                     }
                 }
-                input = self.parts.inputs.recv_timeout(Duration::ZERO);
             }
             if self.closing {
                 link.close();
@@ -621,7 +671,7 @@ impl Session {
             if !self.ready && now - opened > SETUP_WITHIN {
                 return Left::Lost(Closed { reason: "the server did not accept the session in time".into(), refused: false });
             }
-            if now.saturating_duration_since(self.asked_for_at) >= more_within(&self.asked_for) {
+            if !self.asked_for.is_empty() && now.saturating_duration_since(self.asked_for_at) >= more_within(&self.asked_for) {
                 self.run_step();
             }
             self.watch_stop(now);
@@ -723,11 +773,14 @@ impl Session {
     fn listen(&mut self, level: f32, now: Instant) {
         if level > (self.noise * 3.0).max(0.012) {
             let since = self.voice.filter(|(_, until)| now < *until).map_or(now, |(since, _)| since);
+            if since == now && self.running.is_empty() && !self.hush && crate::speed::realtime() {
+                let _ = self.parts.jobs.send(hands::Work::Prepare);
+            }
             self.voice = Some((since, now + VOICE_GAP));
             // A room that got louder for good is noise too, in time.
-            self.noise += (level - self.noise) * 0.0015;
+            self.noise += (level - self.noise) * 0.00075;
         } else {
-            self.noise += (level - self.noise) * 0.03;
+            self.noise += (level - self.noise) * 0.015;
         }
     }
 
@@ -823,7 +876,12 @@ impl Session {
     fn run_step(&mut self) {
         let calls = std::mem::take(&mut self.asked_for);
         if !calls.is_empty() {
-            let _ = self.parts.jobs.send(hands::Job { calls, link: self.link_number, reading: self.reading });
+            let job = hands::Job { calls, link: self.link_number, reading: self.reading };
+            let _ = self.parts.jobs.send(hands::Work::Run(job));
+            if timings() {
+                let speech = self.voice.map(|(_, until)| self.asked_for_at.saturating_duration_since(until - VOICE_GAP).as_millis());
+                eprintln!("voice: last loud input to last tool request {speech:?} ms, dispatch {} us", self.asked_for_at.elapsed().as_micros());
+            }
         }
     }
 
@@ -955,8 +1013,8 @@ mod tests {
     /// in the test's hands.
     struct Rig {
         server: TcpListener,
-        input: Sender<Input>,
-        jobs: Receiver<hands::Job>,
+        input: InputSender,
+        jobs: Receiver<hands::Work>,
         speaker: Arc<FakeSpeaker>,
         watching: Arc<AtomicBool>,
         status: Arc<Mutex<Status>>,
@@ -971,7 +1029,8 @@ mod tests {
         fn start() -> Self {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("ws://{}/live", server.local_addr().unwrap());
-            let (input, inputs) = channel();
+            let (input, inputs) = input_channel().unwrap();
+            let wake = Arc::clone(&input.wake);
             let (jobs_in, jobs) = channel();
             let speaker = Arc::new(FakeSpeaker { queue: Mutex::default() });
             let watching = Arc::new(AtomicBool::new(false));
@@ -987,6 +1046,7 @@ mod tests {
                     setup: setup(&options),
                     open: Box::new(move || Link::open_at(url.parse().unwrap(), "test-key")),
                     inputs,
+                    wake,
                     jobs: jobs_in,
                     withdrawn: Default::default(),
                     spoken: Default::default(),
@@ -1017,6 +1077,14 @@ mod tests {
             let setup = next(&mut peer);
             assert!(setup.get("setup").is_some(), "the first message is the setup: {setup}");
             (peer, setup)
+        }
+
+        fn job(&self) -> hands::Job {
+            loop {
+                if let hands::Work::Run(job) = self.jobs.recv_timeout(Duration::from_secs(3)).unwrap() {
+                    return job;
+                }
+            }
         }
 
         fn ready(&self) -> Peer {
@@ -1087,7 +1155,7 @@ mod tests {
 
         tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "c1", "name": "launch_app", "args": { "app": "Notepad" } }] } }));
         rig.until("it works", |status| status.mood == Mood::Working("launch_app".into()));
-        let job = rig.jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+        let job = rig.job();
         assert_eq!(job.calls[0].args["app"], "Notepad");
         rig.input.send(finished(job, "opened")).unwrap();
         let response = &next(&mut peer)["toolResponse"]["functionResponses"][0];
@@ -1103,6 +1171,47 @@ mod tests {
         rig.end();
     }
 
+    /// Local server, real WebSocket and session, no microphone or desktop.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn measure_voice_dispatch() {
+        let rig = Rig::start();
+        let mut peer = rig.ready();
+        peer.get_ref().set_nodelay(true).unwrap();
+        for (name, args) in [("launch_app", json!({"app":"Chrome"})), ("click", json!({"element_id":"e1"}))] {
+            let mut times = Vec::new();
+            for i in 0..21 {
+                let call = json!({"toolCall":{"functionCalls":[{"id":format!("{name}{i}"), "name":name, "args":args}]}});
+                let began = Instant::now();
+                tell(&mut peer, call);
+                let job = rig.job();
+                times.push(began.elapsed().as_micros());
+                assert_eq!(job.calls.len(), 1);
+                rig.input.send(finished(job, "ok")).unwrap();
+                assert!(next(&mut peer)["toolResponse"].is_object());
+            }
+            times.sort_unstable();
+            println!("{name} dispatch (us) p50={} p95={}", times[10], times[19]);
+        }
+        rig.end();
+    }
+
+    #[test]
+    fn immediate_calls_honor_cancellations_and_clicks_still_group() {
+        let rig = Rig::start();
+        let mut peer = rig.ready();
+        let calls = json!({"functionCalls":[{"id":"a","name":"launch_app","args":{"app":"Chrome"}}]});
+        tell(&mut peer, json!({"toolCall":calls,"toolCallCancellation":{"ids":["a"]}}));
+        tell(&mut peer, json!({"toolCall":{"functionCalls":[{"id":"b","name":"list_apps"}]}}));
+        let job = rig.job();
+        assert_eq!(job.calls.len(), 1);
+        assert_eq!(job.calls[0].id, "b");
+        assert_eq!(more_within(&job.calls), Duration::ZERO);
+        let click = gemini::Call { id: "c".into(), name: "click".into(), args: json!({"element_id":"e1"}) };
+        assert!((Duration::from_millis(45)..Duration::from_millis(100)).contains(&more_within(&[click])));
+        rig.end();
+    }
+
     // Gemini sends the clicks of one step in a message each, then the end of
     // the turn. Run as they came, the first one moved the ids of the rest.
     #[test]
@@ -1114,13 +1223,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         tell(&mut peer, click("b"));
         tell(&mut peer, json!({ "serverContent": { "turnComplete": true, "interactionStatus": "IDLE" } }));
-        let job = rig.jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+        let job = rig.job();
         assert_eq!(job.calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         rig.input.send(finished(job, "pressed")).unwrap();
         assert_eq!(next(&mut peer)["toolResponse"]["functionResponses"].as_array().unwrap().len(), 2);
         // The next step knows the reading that came with those answers.
         tell(&mut peer, click("c"));
-        assert_eq!(rig.jobs.recv_timeout(Duration::from_secs(5)).unwrap().reading, 1, "run even without an end of turn");
+        assert_eq!(rig.job().reading, 1, "run even without an end of turn");
         rig.end();
     }
 
@@ -1196,7 +1305,7 @@ mod tests {
         let mut peer = rig.ready();
         tell(&mut peer, json!({ "sessionResumptionUpdate": { "newHandle": "h7", "resumable": true } }));
         tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "old", "name": "list_apps" }] } }));
-        let job = rig.jobs.recv_timeout(Duration::from_secs(5)).unwrap();
+        let job = rig.job();
         drop(peer);
         let (mut peer, setup) = rig.accept();
         assert_eq!(setup["setup"]["sessionResumption"]["handle"], "h7");
@@ -1264,6 +1373,9 @@ mod tests {
         let options = parse(&["--look-only", "--voice", "Puck"]).unwrap();
         assert!(options.look_only && options.voice.as_deref() == Some("Puck"));
         assert_eq!(parse(&[]).unwrap().model, "gemini-live-1");
+        assert!(parse(&["--silence-ms", "0"]).is_err());
+        let custom = setup(&parse(&["--silence-ms", "500"]).unwrap()).message(None);
+        assert_eq!(custom["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 500);
         assert!(parse(&["--voice"]).unwrap_err().contains("needs a value"));
         assert!(parse(&["--voice", "--look-only"]).is_err());
         assert!(parse(&["now"]).unwrap_err().contains("unknown argument"));
@@ -1431,7 +1543,9 @@ mod tests {
                 }
                 "browser_open_tab" => {
                     self.add(1);
-                    format!("opened about:blank in the agent tab group (tab_id={})", self.next)
+                    let url = args["url"].as_str().unwrap_or("about:blank");
+                    let shown = if args["show"] == true { ". Already shown in front. Do not open or select it again." } else { "" };
+                    format!("tab_id={} opened {url} in the agent tab group (tab_id={}){shown}", self.next, self.next)
                 }
                 "browser_list_tabs" => {
                     let line = |tab: &i64| format!("{} tab_id={tab}  {}", if *tab == self.active { "*" } else { " " }, Self::title(*tab));
@@ -1779,10 +1893,15 @@ mod tests {
             println!("== run {run}");
             let mut world = FakeChrome { tabs: vec![1, 2], next: 2, in_front: false, active: 2, plus: 24 };
             let mut link = Link::open(&key).unwrap();
-            link.send(&setup(&parse_options(&[]).unwrap()).message(None)).unwrap();
+            let args = std::env::var("TEST_SILENCE_MS").map(|ms| vec!["--silence-ms".into(), ms]).unwrap_or_default();
+            link.send(&setup(&parse_options(&args).unwrap()).message(None)).unwrap();
+            let deadline = Instant::now() + SETUP_WITHIN;
             while !link.poll().unwrap().contains(&Event::Ready) {
+                assert!(Instant::now() < deadline, "the model did not accept the setup");
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let wake = gemini::Wake::new().unwrap();
+            wake.attach(&link).unwrap();
             let mut pictured = Instant::now() - Duration::from_secs(1);
             let (mut last_done, mut step) = (hands::LastDone::default(), 0);
             for (heard, ((ask, meant), voice)) in asks.iter().zip(&voices).enumerate() {
@@ -1794,10 +1913,10 @@ mod tests {
                 let mut calls: Vec<gemini::Call> = Vec::new();
                 let mut called = Instant::now();
                 loop {
-                    while began.elapsed() >= Duration::from_millis(20) * sent {
+                    while began.elapsed() >= Duration::from_millis(u64::from(audio::PIECE_MS)) * sent {
                         // Half a second of silence, the request, and silence.
-                        let from = (sent as usize * 320).checked_sub(8000);
-                        let piece: Vec<i16> = (0..320).map(|at| from.and_then(|from| voice.get(from + at)).copied().unwrap_or((at % 7) as i16)).collect();
+                        let from = (sent as usize * audio::PIECE).checked_sub(8000);
+                        let piece: Vec<i16> = (0..audio::PIECE).map(|at| from.and_then(|from| voice.get(from + at)).copied().unwrap_or((at % 7) as i16)).collect();
                         link.send(&gemini::audio(&piece)).unwrap();
                         sent += 1;
                     }
@@ -1859,7 +1978,8 @@ mod tests {
                     if Instant::now() > ends + Duration::from_secs(3) && news.elapsed() > Duration::from_millis(2500) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(3));
+                    let next = Duration::from_millis(u64::from(audio::PIECE_MS)) * sent;
+                    wake.wait(&link, next.saturating_sub(began.elapsed())).unwrap();
                 }
                 println!("{ask} → {first:?} ms, done {acts} times\n   {log}");
                 // An old id presses another control here; the real one refuses it.
@@ -1874,7 +1994,8 @@ mod tests {
             link.close();
         }
         waits.sort_unstable();
-        println!("last word to the action: {waits:?}, median {:?} ms; not done: {wrong:?}; more than once: {twice:?}", waits.get(waits.len() / 2));
+        let median = waits.get(waits.len() / 2).map(|&hi| (hi + waits[(waits.len() - 1) / 2]) as f64 / 2.0);
+        println!("last word to the action: {waits:?}, median {median:?} ms; not done: {wrong:?}; more than once: {twice:?}");
         assert!(wrong.len() * 7 <= waits.len(), "{wrong:?}");
     }
 }

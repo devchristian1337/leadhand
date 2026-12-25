@@ -70,16 +70,21 @@ impl Speed {
 /// The pace this process runs at, read once.
 pub fn current() -> Speed {
     static SPEED: OnceLock<Speed> = OnceLock::new();
-    *SPEED.get_or_init(|| Speed::parse(crate::identity::env_var("SPEED").as_deref()))
+    let speed = *SPEED.get_or_init(|| Speed::parse(crate::identity::env_var("SPEED").as_deref()));
+    if speed == Speed::Fast && realtime() { Speed::Fastest } else { speed }
 }
 
-/// Whether somebody watches every action, as in a voice session.
-#[cfg_attr(not(windows), allow(dead_code))]
-static WATCHED: AtomicBool = AtomicBool::new(false);
+/// Voice has its own process. Animate at the usual rate in parallel with
+/// input, unless the user specifically asked for the smooth pace.
+static VOICE: AtomicBool = AtomicBool::new(false);
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn watched() {
-    WATCHED.store(true, Ordering::SeqCst);
+pub fn start_voice() {
+    VOICE.store(true, Ordering::Relaxed);
+}
+
+pub fn realtime() -> bool {
+    VOICE.load(Ordering::Relaxed)
 }
 
 /// Whether a press waits until the pointer is there and its finger is down,
@@ -87,11 +92,7 @@ pub fn watched() {
 /// else see the control react first and the pointer come to it afterwards.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn shows_presses() -> bool {
-    match current() {
-        Speed::Smooth => true,
-        Speed::Fast => WATCHED.load(Ordering::SeqCst),
-        Speed::Fastest => false,
-    }
+    current() == Speed::Smooth
 }
 
 #[cfg(test)]

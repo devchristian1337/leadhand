@@ -1736,7 +1736,13 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
             if let Some(note) = result.get("note").and_then(Value::as_str) {
                 line = format!("opened {url} as tab_id={tab} — {note}");
             }
-            line
+            // Voice can open and show a tab in one model turn. Put its
+            // trusted numeric id first, ahead of any URL or page title.
+            if crate::speed::realtime() && tab >= 0 {
+                format!("tab_id={tab} {line}")
+            } else {
+                line
+            }
         }
         "list_tabs" => describe_tabs(result),
         CLOSE_USER_TABS => describe_closed_tabs(result),

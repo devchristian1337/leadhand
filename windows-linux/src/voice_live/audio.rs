@@ -30,7 +30,8 @@ use super::gemini::{INPUT_RATE, OUTPUT_RATE};
 use super::lock;
 
 /// Microphone audio is handed on in pieces this long.
-const PIECE: usize = (INPUT_RATE / 50) as usize;
+pub const PIECE_MS: u32 = 10;
+pub const PIECE: usize = (INPUT_RATE * PIECE_MS / 1000) as usize;
 /// How much speech is given to the speaker ahead of time, which is what still
 /// plays after the person interrupts.
 const AHEAD_MS: u32 = 40;
@@ -346,7 +347,7 @@ impl Default for EchoGate {
 impl EchoGate {
     const AUDIBLE: f32 = 0.004;
     const LOUDER: f32 = 2.2;
-    const HOLD: u32 = 20;
+    const HOLD: u32 = 400 / PIECE_MS;
 
     fn passes(&mut self, mic: f32, out: f32) -> bool {
         if out < Self::AUDIBLE {
@@ -361,7 +362,7 @@ impl EchoGate {
             self.open_for -= 1;
             return true;
         }
-        self.ratio = (self.ratio * 0.97 + (mic / out) * 0.03).clamp(0.02, 2.0);
+        self.ratio = (self.ratio * 0.985 + (mic / out) * 0.015).clamp(0.02, 2.0);
         false
     }
 }

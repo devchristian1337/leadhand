@@ -1746,7 +1746,7 @@ mod tests {
     #[ignore = "draws on this screen"]
     fn a_press_is_waited_for_only_when_somebody_watches() {
         let cursor = AgentCursor::shared();
-        let mut took = |x: f64, y: f64, press: fn(&AgentCursor, f64, f64)| {
+        let took = |x: f64, y: f64, press: fn(&AgentCursor, f64, f64)| {
             let (began, before) = (Instant::now(), FINGER_DOWN.load(Ordering::SeqCst));
             press(cursor, x, y);
             (began.elapsed(), FINGER_DOWN.load(Ordering::SeqCst) > before)
@@ -1754,11 +1754,18 @@ mod tests {
         let (behind, _) = took(300.0, 300.0, AgentCursor::press_behind);
         assert!(behind < Duration::from_millis(20), "{behind:?}");
         thread::sleep(Duration::from_millis(900));
-        crate::speed::watched();
+        crate::speed::start_voice();
         for (x, y) in [(900.0, 500.0), (960.0, 520.0), (960.0, 520.0)] {
+            let before = FINGER_DOWN.load(Ordering::SeqCst);
             let (held, down) = took(x, y, AgentCursor::press);
-            println!("held for {} ms", held.as_millis());
-            assert!(down && held < Duration::from_millis(420), "{held:?}, finger down: {down}");
+            println!("held for {held:?}");
+            if crate::speed::shows_presses() {
+                assert!(down && held < Duration::from_millis(850));
+            } else {
+                assert!(held < Duration::from_millis(40), "{held:?}");
+                thread::sleep(Duration::from_millis(450));
+                assert!(FINGER_DOWN.load(Ordering::SeqCst) > before, "the finger still presses");
+            }
         }
         thread::sleep(Duration::from_millis(170));
         if let Ok(out) = std::env::var("OUT") {

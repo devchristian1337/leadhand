@@ -743,7 +743,13 @@ fn call_tool(
     if name == "launch_app" {
         return match launch_app(&args) {
             Ok(text) => {
-                let state = state_after_launch(desktop, &text, &args);
+                // Voice activates an existing window and reads it immediately
+                // afterwards. Do not wait for or read the old background state.
+                let state = if speed::realtime() && text.contains(" is already running (pid ") {
+                    String::new()
+                } else {
+                    state_after_launch(desktop, &text, &args)
+                };
                 text_result(text + &state, false)
             }
             Err(error) => text_result(format!("error: {error}"), true),

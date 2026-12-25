@@ -2456,9 +2456,9 @@ async function dialogSnapshot(tabId, dialog, offset, limit) {
   };
 }
 
-async function clickAt(tabId, x, y, how = clickHow({})) {
+async function clickAt(tabId, x, y, how = clickHow({}), access = {}) {
   // Show the same agent pointer the desktop overlay uses, painted into the page.
-  const cursor = await paintCursor(tabId, x, y, true);
+  const cursor = await paintCursor(tabId, x, y, true, access);
   // A hover first, then press/release carrying the button bitmask. Single-page
   // apps route clicks through pointer/hover handlers, and without the leading
   // mouseMoved (or with buttons unset) the press lands on nothing.
@@ -2639,8 +2639,9 @@ const PAINT_CURSOR_JS = `
       const img = el.querySelector('img');
       const down = 70;
       el.__cupress.push(img.animate(
-        [{ transform: 'scale(1)' }, { transform: 'scale(.82)', offset: down / 220 }, { transform: 'scale(1)' }],
-        { delay: waitMs, duration: 220, easing: 'ease-in-out' }));
+        [{ transform: 'scale(1)' }, { transform: 'scale(.82)', offset: (down - 22) / 220 },
+         { transform: 'scale(.82)', offset: (down + 16) / 220 }, { transform: 'scale(1)' }],
+        { delay: waitMs, duration: 220, easing: 'linear' }));
       const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
       for (const after of still ? [0] : [0, 110]) {
         const wave = document.createElement('div');
@@ -2678,7 +2679,7 @@ const PAINT_CURSOR_JS = `
   })
 `;
 
-async function paintCursor(tabId, x, y, press = false) {
+async function paintCursor(tabId, x, y, press = false, access = {}) {
   try {
     const res = await send(tabId, "Runtime.evaluate", {
       expression:
@@ -2701,7 +2702,7 @@ async function paintCursor(tabId, x, y, press = false) {
     }
     const value = res?.result?.value || { ok: false, reason: "empty paint result" };
     const waitMs = Math.max(0, Math.min(1200, Number(value.waitMs) || 0));
-    if (waitMs > 0) {
+    if (waitMs > 0 && access.sessionId !== "leadhand-voice") {
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
     return value;
@@ -2979,9 +2980,9 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
     );
   }
   const { x, y } = point;
-  // The finger first, then the press. Whatever moved meanwhile is noticed by
-  // the hover below.
-  const cursor = await paintCursor(tabId, x, y, true);
+  // Voice lets the animation finish in parallel. Always recheck the
+  // target after hover in case the layout moved.
+  const cursor = await paintCursor(tabId, x, y, true, access);
   let route = "page-events";
   let why = found.why;
   if (found.reachable) {
@@ -4757,7 +4758,7 @@ async function waitForReadiness(p) {
 /** Navigation settling is only a heuristic; tab.complete says nothing about SPAs. */
 async function settle(tabId, pauseMs = 350, loadBudgetMs = 8000) {
   const start = Date.now();
-  await sleep(pauseMs);
+  if (pauseMs > 0) await sleep(pauseMs);
   const deadline = Date.now() + loadBudgetMs;
   while (true) {
     const tab = await chrome.tabs.get(tabId);
@@ -4767,13 +4768,53 @@ async function settle(tabId, pauseMs = 350, loadBudgetMs = 8000) {
   }
 }
 
+// A voice turn often changes a single control. Wait for a quiet DOM on
+// visible pages, then still check navigation. A page may disappear during
+// evaluation, or throttle its timers in the background.
+async function settleVoice(p) {
+  const started = Date.now();
+  const observe = () => {
+    if (document.visibilityState !== "visible") return false;
+    return new Promise((resolve) => {
+      let quiet;
+      const done = () => {
+        clearTimeout(quiet);
+        clearTimeout(limit);
+        observer.disconnect();
+        resolve(true);
+      };
+      const observer = new MutationObserver(() => {
+        clearTimeout(quiet);
+        quiet = setTimeout(done, 60);
+      });
+      const limit = setTimeout(done, 350);
+      observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+      quiet = setTimeout(done, 95);
+    });
+  };
+  let observed = false;
+  await checkTab(requireClientId(p), p.tabId, p.sites, "read");
+  try {
+    const result = await send(p.tabId, "Runtime.evaluate", {
+      expression: `(${observe})()`, awaitPromise: true, returnByValue: true, timeout: 500,
+    }, undefined, 550);
+    observed = result?.result?.value === true;
+  } catch {
+    // Navigation can replace the execution context.
+  }
+  const pause = observed ? 0 : Math.max(0, 350 - (Date.now() - started));
+  const result = await settle(p.tabId, pause);
+  return { ...result, elapsedMs: Date.now() - started };
+}
+
 /** Attach current state and separate action success from readiness/timeout. */
 async function withState(p, result) {
   // A dialog the page opened just after the action returned still pauses it.
   const pending = dialogs.get(p.tabId);
   if (pending && !result?.jsDialog) result = openedDialog(pending, result);
   if (p.returnState !== true) return result;
-  const readiness = hasWait(p) ? await waitForReadiness(p) : await settle(p.tabId);
+  const readiness = hasWait(p) ? await waitForReadiness(p)
+    : p.sessionId === "leadhand-voice" ? await settleVoice(p) : await settle(p.tabId);
   await checkTab(requireClientId(p), p.tabId, p.sites, "read");
   return { ...result, readiness, snapshot: await snapshot(p.tabId, { access: p }) };
 }
@@ -5582,7 +5623,7 @@ async function scrollTab(tabId, p) {
   if (p.to !== undefined && p.to !== "top" && p.to !== "bottom") throw new Error("to must be top or bottom");
   const at = await pointFor(tabId, p, p, "scroll");
   const horizontal = direction === "left" || direction === "right";
-  await paintCursor(tabId, at.x, at.y).catch(() => {});
+  await paintCursor(tabId, at.x, at.y, false, p).catch(() => {});
   let state;
   let jumped = null;
   if (p.to !== undefined) {
@@ -6369,7 +6410,7 @@ const handlers = {
     await checkTab(clientId, p.tabId, p.sites, "click in");
     noteAgentInput(clientId, p.tabId);
     const how = clickHow(p);
-    const result = p.index !== undefined ? await clickElement(p.tabId, p.index, p, how) : await clickAt(p.tabId, p.x, p.y, how);
+    const result = p.index !== undefined ? await clickElement(p.tabId, p.index, p, how) : await clickAt(p.tabId, p.x, p.y, how, p);
     return withState(p, result);
   },
   type: async (p) => {

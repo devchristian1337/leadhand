@@ -5,6 +5,12 @@
 
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::windows::io::{AsRawSocket, AsRawHandle, FromRawHandle, OwnedHandle};
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
+use windows::Win32::Networking::WinSock::{
+    FD_CLOSE, FD_READ, FD_WRITE, SOCKET, WSAEVENT, WSAEnumNetworkEvents, WSAEventSelect, WSANETWORKEVENTS,
+};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -29,16 +35,14 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(8);
 /// Bytes queued while the network stalls, before the link counts as lost.
 const MOST_UNSENT: usize = 8 << 20;
 
-/// The silence after which the server takes the person to be done. Its own 800
-/// ms or so was most of the time between a request and its first action. Below
-/// 500 nothing is gained: the model takes some 700 ms from the last word
-/// anyway (measured 23 December 2026), and a breath would cut a sentence in two.
-const DONE_TALKING_MS: u32 = 500;
+/// Short commands by default. Speakers who pause can choose a longer gap.
+pub const DONE_TALKING_MS: u32 = 300;
 
 /// What a session is opened with.
 #[derive(Debug, Clone)]
 pub struct Setup {
     pub model: String,
+    pub silence_ms: u32,
     pub instructions: String,
     /// A prebuilt voice's name; None for the model's own.
     pub voice: Option<String>,
@@ -74,7 +78,7 @@ impl Setup {
             "systemInstruction": { "parts": [{ "text": self.instructions }] },
             "inputAudioTranscription": heard,
             "outputAudioTranscription": {},
-            "realtimeInputConfig": { "automaticActivityDetection": { "silenceDurationMs": DONE_TALKING_MS } },
+            "realtimeInputConfig": { "automaticActivityDetection": { "silenceDurationMs": self.silence_ms } },
             // Without compression a session with video ends after two minutes.
             "contextWindowCompression": { "slidingWindow": {} },
             "sessionResumption": resume.map_or(json!({}), |handle| json!({ "handle": handle }))
@@ -242,6 +246,48 @@ fn endpoint(custom: Option<String>) -> Result<Uri, String> {
     }
 }
 
+/// A session waits on one manual-reset event. Local producers enqueue before
+/// signalling it. WSAEnumNetworkEvents resets it *before* we drain both queues,
+/// so a producer racing with the drain either gets consumed or wakes us again.
+pub struct Wake(OwnedHandle);
+
+impl Wake {
+    pub fn new() -> Result<Self, String> {
+        // SAFETY: CreateEventW returns a new, owned kernel handle.
+        let handle = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())?;
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
+    }
+
+    pub fn signal(&self) {
+        let _ = unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) };
+    }
+
+    fn event(&self) -> WSAEVENT {
+        WSAEVENT(self.0.as_raw_handle() as isize)
+    }
+
+    pub fn attach(&self, link: &Link) -> Result<(), Closed> {
+        // The socket is already nonblocking. Each renewed connection gets
+        // registered anew and closing it removes the association.
+        let mask = (FD_READ | FD_WRITE | FD_CLOSE) as i32;
+        if unsafe { WSAEventSelect(link.raw(), Some(self.event()), mask) } != 0 {
+            return Err(Closed::lost(io::Error::last_os_error().to_string()));
+        }
+        self.signal();
+        Ok(())
+    }
+
+    pub fn wait(&self, link: &Link, timeout: Duration) -> Result<(), Closed> {
+        let millis = timeout.as_nanos().div_ceil(1_000_000) as u32;
+        let result = unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), millis) };
+        let mut events = WSANETWORKEVENTS::default();
+        if result == WAIT_FAILED || unsafe { WSAEnumNetworkEvents(link.raw(), self.event(), &mut events) } != 0 {
+            return Err(Closed::lost(io::Error::last_os_error().to_string()));
+        }
+        Ok(())
+    }
+}
+
 /// One connection to the model. After the handshake it never blocks: `poll`
 /// returns what has arrived, and what cannot be sent yet is kept.
 pub struct Link {
@@ -249,6 +295,15 @@ pub struct Link {
 }
 
 impl Link {
+    fn raw(&self) -> SOCKET {
+        let stream = match self.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::NativeTls(stream) => stream.get_ref(),
+            _ => unreachable!("checked on open"),
+        };
+        SOCKET(stream.as_raw_socket() as usize)
+    }
+
     pub fn open(key: &str) -> Result<Self, Closed> {
         Self::open_at(endpoint(crate::identity::env_var("VOICE_URL")).map_err(Closed::refused)?, key)
     }
@@ -383,6 +438,7 @@ mod tests {
     fn setup() -> Setup {
         Setup {
             model: DEFAULT_MODEL.into(),
+            silence_ms: DONE_TALKING_MS,
             instructions: "Help.".into(),
             voice: None,
             language: None,
@@ -400,7 +456,7 @@ mod tests {
         assert!(sent["generationConfig"].get("speechConfig").is_none());
         assert_eq!(sent["contextWindowCompression"], json!({ "slidingWindow": {} }));
         assert_eq!(sent["sessionResumption"], json!({}));
-        assert_eq!(sent["realtimeInputConfig"]["automaticActivityDetection"], json!({ "silenceDurationMs": 500 }), "the rest is the server's");
+        assert_eq!(sent["realtimeInputConfig"]["automaticActivityDetection"], json!({ "silenceDurationMs": 300 }), "the rest is the server's");
         assert_eq!(sent["tools"][0]["functionDeclarations"][0]["name"], "click");
         assert_eq!(sent["inputAudioTranscription"], json!({}));
         let resumed = Setup { voice: Some("Puck".into()), functions: Vec::new(), language: Some("it-IT".into()), ..setup() }.message(Some("h1"));

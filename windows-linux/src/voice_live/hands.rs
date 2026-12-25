@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use serde_json::{Map, Value, json};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
 
 use super::asked::Asked as Wanted;
 use super::gemini::Call;
@@ -63,7 +63,7 @@ const HANDS: &[Hand] = &[
     Hand { name: "list_windows", about: "List the open windows.", params: &[], acts: false, state: false },
     Hand {
         name: "launch_app",
-        about: "Open an app (or files with it) and read its window. For a web page or a search use browser_open_tab, which opens Chrome too.",
+        about: "Open or focus an app, including Chrome itself, and read its window. Use browser_open_tab only for a URL, a search or a new tab.",
         params: &[("app", "string!", "App name"), ("open", "strings", "Files to open in it")],
         acts: true,
         state: true,
@@ -219,8 +219,8 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "browser_open_tab",
-        about: "Open a web address in a new Chrome tab of yours; Chrome is started first if it is closed. It opens behind the tab the person is looking at: they see it only after browser_show_tab.",
-        params: &[("url", "string", "Address")],
+        about: "Open a URL or new tab in Chrome. Starts Chrome if needed. Set show=true to bring it to the front in this same call.",
+        params: &[("url", "string", "Address"), ("show", "boolean", "True when asked to open or show it to the person")],
         acts: true,
         state: false,
     },
@@ -268,8 +268,8 @@ const HANDS: &[Hand] = &[
     },
     Hand {
         name: "browser_scroll",
-        about: "Scroll a tab's page.",
-        params: &[TAB, ("direction", "string", "up or down"), ("to", "string", "top or bottom")],
+        about: "Scroll a page. For a normal scroll use direction alone. Omit to unless explicitly asked for the beginning or end.",
+        params: &[TAB, ("direction", "string", "up or down"), ("to", "string", "Only for a jump to the very top or bottom, instead of direction")],
         acts: true,
         state: true,
     },
@@ -582,11 +582,31 @@ fn open_tab(args: &Value, mut tool: impl FnMut(&str, Value) -> Result<String, St
         tool("launch_app", json!({ "app": "Google Chrome" }))?;
         let until = Instant::now() + CHROME_WITHIN;
         while unreachable(&answer) && Instant::now() < until && !crate::user_stop::stopped() {
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(80));
             answer = tool("browser_open_tab", args.clone());
         }
     }
     answer
+}
+
+/// Select only the id supplied by the bridge. Never infer it from a page's
+/// title or URL. Selection goes through the foreground and stop checks.
+fn open_and_show(args: &Value, shown: &Mutex<HashSet<i64>>, mut tool: impl FnMut(&str, Value) -> Result<String, String>) -> Result<String, String> {
+    let opened = open_tab(args, &mut tool)?;
+    if args["show"] != true {
+        return Ok(opened);
+    }
+    let id = opened.strip_prefix("tab_id=").and_then(|s| s.split_once(' ')).and_then(|(id, _)| id.parse::<u32>().ok());
+    let Some(id) = id else {
+        return Ok(format!("{opened}. Opened in the background. Use browser_show_tab to show it."));
+    };
+    match tool("browser_select_tab", json!({"tab_id":id, "bring_to_front":true})) {
+        Ok(result) if result.contains("is reported active by Chrome and its window was brought to front") => {
+            lock(shown).insert(i64::from(id));
+            Ok(format!("{opened}. Already shown in front. Do not open or select it again."))
+        }
+        Ok(reason) | Err(reason) => Ok(format!("{opened}. Opened but NOT shown: {reason}. Do not open another tab.")),
+    }
 }
 
 fn hands(look_only: bool, browser: bool) -> impl Iterator<Item = &'static Hand> {
@@ -665,6 +685,11 @@ fn annotation() -> Value {
 fn prepare(call: &Call, frame: Option<CaptureFrame>, last: bool) -> Result<Value, String> {
     let hand = HANDS.iter().find(|hand| hand.name == call.name).ok_or_else(|| format!("there is no tool '{}'", call.name))?;
     let mut args = call.args.clone();
+    if call.name == "browser_scroll" && args["direction"].is_string() {
+        // A direction is a relative scroll. A simultaneous jump would
+        // override it in the extension, even in the opposite direction.
+        args.as_object_mut().unwrap().remove("to");
+    }
     own_ids(&call.name, &mut args)?;
     place(&mut args, frame)?;
     if hand.state && last {
@@ -786,7 +811,11 @@ impl LastDone {
     /// mistake. `control` is what a click is on.
     pub fn what(call: &Call, control: Option<&str>) -> Option<String> {
         match call.name.as_str() {
-            "launch_app" | "activate_app" | "show_desktop" | "browser_show_tab" => Some(format!("{} {}", call.name, call.args)),
+            "browser_open_tab" if call.args["url"].as_str().is_some_and(|url| !url.is_empty() && url != "about:blank") => {
+                Some(format!("browser_open_tab {}", call.args["url"]))
+            }
+            "show_desktop" => Some(format!("show_desktop {}", call.args["restore"] == true)),
+            "launch_app" | "activate_app" | "browser_show_tab" => Some(format!("{} {}", call.name, call.args)),
             "click" | "browser_click" => control.map(|control| format!("click {}", marks::what(control))),
             _ => None,
         }
@@ -1016,6 +1045,28 @@ of them, call again with the same x and y",
     })
 }
 
+/// Run preparation on the same thread as the tools. It cannot change
+/// the process being observed in the middle of an action.
+#[derive(Debug)]
+pub enum Work {
+    Prepare,
+    Run(Job),
+}
+
+fn prepare_front_window() {
+    // Listen only for change notifications. Never cache ids or text that
+    // could be stale by the time the model selects a control.
+    let policy = crate::policy::current();
+    if policy.has_app_rules() || policy.error().is_some() || crate::user_stop::stopped() {
+        return;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    if pid != 0 && pid != std::process::id() {
+        crate::settle::observe(pid);
+    }
+}
+
 /// Calls the model asked for together.
 #[derive(Debug)]
 pub struct Job {
@@ -1083,7 +1134,7 @@ pub fn start(
     withdrawn: Withdrawn,
     spoken: Arc<Mutex<Spoken>>,
     done: impl Fn(Done) + Send + 'static,
-) -> (Sender<Job>, Option<thread::JoinHandle<()>>, LettingGo) {
+) -> (Sender<Work>, Option<thread::JoinHandle<()>>, LettingGo) {
     let (sender, jobs) = channel();
     let browser = if crate::tools::browser_control_enabled() { BrowserBridge::new() } else { BrowserBridge::inert() };
     let leaving = LettingGo::new(&browser);
@@ -1135,7 +1186,7 @@ fn work(
     seen: &Mutex<Option<CaptureFrame>>,
     withdrawn: &Mutex<HashSet<String>>,
     spoken: &Mutex<Spoken>,
-    jobs: &Receiver<Job>,
+    jobs: &Receiver<Work>,
     done: &impl Fn(Done),
 ) {
     crate::launch::warm();
@@ -1145,7 +1196,14 @@ fn work(
     let mut wanted = Wanted::default();
     let mut step = 0;
     let shown = reach.shown();
-    while let Ok(mut job) = jobs.recv() {
+    while let Ok(work) = jobs.recv() {
+        let Work::Run(mut job) = work else {
+            if !look_only {
+                prepare_front_window();
+            }
+            continue;
+        };
+        let began = Instant::now();
         step += 1;
         let link = job.link;
         let counted = count_together(&mut job.calls);
@@ -1210,7 +1268,7 @@ fn work(
                 return Some(close_tabs(&call.args, |args| reach.browser.call(crate::browser::CLOSE_USER_TABS, args)));
             }
             if call.name == "browser_open_tab" && !look_only {
-                return Some(open_tab(&call.args, |name, arguments| reach.tool(name, arguments)));
+                return Some(open_and_show(&call.args, &shown, |name, arguments| reach.tool(name, arguments)));
             }
             if !hands(look_only, true).any(|hand| hand.name == call.name) {
                 return Some(Err(format!("there is no tool '{}'", call.name)));
@@ -1342,6 +1400,9 @@ fn work(
             // Trying again is right then.
             last_done.other();
         }
+        if super::timings() {
+            eprintln!("voice: {} tool(s), execution including state {} ms", outcomes.len(), began.elapsed().as_millis());
+        }
         done(Done { outcomes, link, reading });
     }
 }
@@ -1430,7 +1491,7 @@ mod tests {
             let schema = &tool["inputSchema"];
             for (name, kind, _) in hand.params {
                 // The voice assistant's own: see `click` and `own_ids`.
-                if matches!((hand.name, *name), ("click", "times" | "name")) || *name == "index" {
+                if matches!((hand.name, *name), ("click", "times" | "name") | ("browser_open_tab", "show")) || *name == "index" {
                     continue;
                 }
                 assert!(schema["properties"].get(*name).is_some(), "{} has no {name}", hand.name);
@@ -1475,6 +1536,13 @@ mod tests {
     }
 
     #[test]
+    fn default_desktop_action_is_not_a_new_request() {
+        let key = |args| LastDone::what(&call("show_desktop", args), None).unwrap();
+        assert_eq!(key(json!({})), key(json!({"restore":false})));
+        assert_ne!(key(json!({})), key(json!({"restore":true})));
+    }
+
+    #[test]
     fn what_was_just_done_is_not_done_again_for_the_same_words() {
         let mut last = LastDone::default();
         let show = call("browser_show_tab", json!({ "position": 1 }));
@@ -1499,6 +1567,12 @@ mod tests {
         assert_eq!(last.again(&press(json!({ "element_id": "e28" })), &on(""), 2, 6), None);
         // Three tabs may well be three calls.
         assert_eq!(LastDone::what(&call("browser_open_tab", json!({ "url": "about:blank" })), None), None);
+        let tab = call("browser_open_tab", json!({"url":"https://example.org/"}));
+        let key = LastDone::what(&tab, None).unwrap();
+        let mut recent = LastDone::default();
+        recent.did(key.clone(), 1, 1);
+        assert!(recent.again(&tab, &key, 1, 2).is_some());
+        assert!(recent.again(&tab, &key, 2, 2).is_none());
     }
 
     #[test]
@@ -1522,6 +1596,15 @@ mod tests {
         assert_eq!(declared["parameters"]["required"], json!(["app", "path"]));
         let bare = declaration(HANDS.iter().find(|hand| hand.name == "list_apps").unwrap());
         assert!(bare.get("parameters").is_none());
+    }
+
+    #[test]
+    fn relative_scroll_does_not_jump_to_an_edge() {
+        let scroll = |args| prepare(&call("browser_scroll", args), None, true).unwrap();
+        let step = scroll(json!({"tab_id":3, "direction":"down", "to":"top"}));
+        assert_eq!(step["direction"], "down");
+        assert!(step.get("to").is_none());
+        assert_eq!(scroll(json!({"tab_id":3, "to":"bottom"}))["to"], "bottom");
     }
 
     #[test]
@@ -1840,6 +1923,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_requested_tab_is_shown_and_kept() {
+        let shown = Mutex::new(HashSet::new());
+        let open = |show: bool, allow: bool| open_and_show(&json!({"show":show}), &shown, |tool, args| match tool {
+            "browser_open_tab" => Ok("tab_id=42 opened https://example.org/?tab_id=7".into()),
+            "browser_select_tab" => {
+                assert!(show);
+                assert_eq!(args, json!({"tab_id":42,"bring_to_front":true}));
+                if allow { Ok("tab 42 is reported active by Chrome and its window was brought to front".into()) } else { Err("foreground blocked".into()) }
+            }
+            _ => panic!("unexpected tool"),
+        }).unwrap();
+        assert!(!open(false, true).contains("shown"));
+        assert!(open(true, false).contains("NOT shown"));
+        assert!(lock(&shown).is_empty());
+        assert!(open(true, true).contains("Already shown"));
+        assert_eq!(*lock(&shown), HashSet::from([42]));
+    }
+
+    #[test]
     fn opening_a_page_starts_chrome_once_and_waits_for_it() {
         let run = |ready_after: usize| {
             let (mut tries, mut started) = (0, 0);
@@ -1970,7 +2072,7 @@ mod tests {
         });
         let mut reading = 0;
         let mut ask = |name: &str, args: Value| {
-            jobs.send(Job { calls: vec![call(name, args)], link: 1, reading }).unwrap();
+            jobs.send(Work::Run(Job { calls: vec![call(name, args)], link: 1, reading })).unwrap();
             let done = answers.recv_timeout(Duration::from_secs(40)).unwrap();
             reading = done.reading;
             let (call, outcome) = done.outcomes.into_iter().next().unwrap();

@@ -544,9 +544,28 @@ try {
     }
     const presses = await evaluate("presses");
     assert.deepEqual(presses.map((press) => press.on), ["One", "Two", "Two"]);
-    for (const press of presses) assert.ok(press.off < 1 && press.scale < 0.95 && press.waves === 2, JSON.stringify(press));
     await new Promise((resolve) => setTimeout(resolve, 900));
     assert.equal(await evaluate("document.querySelectorAll('#__munimAgentCursor div').length"), 0, "the waves are taken away");
+
+    // Measure the actual pointerdown, separately from any post-action snapshot.
+    const waits = [];
+    for (let i = 0; i < 9; i++) {
+      const [x, y] = i % 2 ? [540, 320] : [80, 60];
+      await evaluate("window.began = performance.now(); window.down = null; document.body.addEventListener('pointerdown', () => window.down = performance.now() - began, {once:true}); true");
+      const result = await clickAt(1, x, y, plain, { sessionId: "leadhand-voice" });
+      assert.equal(result.cursor.ok, true);
+      const elapsed = await evaluate("window.down");
+      assert.equal(typeof elapsed, "number");
+      waits.push(elapsed);
+      await new Promise((resolve) => setTimeout(resolve, 390));
+      const landed = await evaluate("new DOMMatrix(getComputedStyle(document.getElementById('__munimAgentCursor')).transform).e + 56");
+      assert.ok(Math.abs(landed - x) < 1, "the animated hand reaches the button");
+    }
+    const median = waits.sort((a, b) => a - b)[4];
+    console.log("Voice pointerdown median (ms)", median);
+    assert.ok(median < 100, "voice clicks must not wait for the animation");
+    assert.equal(await evaluate("presses.length"), 12, "one press per request");
+    for (const press of presses) assert.ok(press.off < 1 && press.scale < 0.95 && press.waves === 2, JSON.stringify(press));
     console.log("PASS the finger is there and down when a click is made, and waves run out from it");
 
     // #54: Backspace checks the field changed, and deletes itself when Chrome
@@ -767,6 +786,14 @@ try {
     assert.equal((await extension('waitForReadiness({tabId:1,waitForSelector:"#ready",waitTimeoutMs:100})')).status, "met");
     tab.status = "complete";
     const unconfigured = await extension("withState({tabId:1,returnState:true},{ok:true})");
+    const voice = await extension('withState({tabId:1,returnState:true,sessionId:"leadhand-voice"},{ok:true})');
+    console.log("Voice idle page readiness (ms)", voice.readiness.elapsedMs);
+    assert.ok(voice.readiness.elapsedMs < 300, "a quiet voice page should not wait for the full pause");
+    await evaluate("setTimeout(() => document.getElementById('ready').textContent = 'Updated', 55); true");
+    const updated = await extension('withState({tabId:1,returnState:true,sessionId:"leadhand-voice"},{ok:true})');
+    assert.ok(updated.snapshot.elements.some((el) => el.label === "Updated"));
+    assert.equal(updated.readiness.status, "not_requested");
+    assert.ok(unconfigured.readiness.elapsedMs >= 340, "other sessions keep their navigation pause");
     assert.equal(unconfigured.readiness.status, "not_requested");
     console.log("PASS explicit condition independent of resource loading; no implicit SPA-readiness claim");
 

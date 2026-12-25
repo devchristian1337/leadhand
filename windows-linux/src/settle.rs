@@ -42,6 +42,13 @@ pub const TIMING: Timing = Timing {
     poll: Duration::from_millis(20),
 };
 
+const VOICE_TIMING: Timing = Timing {
+    reaction: Duration::from_millis(100),
+    quiet: Duration::from_millis(55),
+    poll: Duration::from_millis(10),
+    ..TIMING
+};
+
 /// The pause used when no event source is available.
 pub const FALLBACK: Duration = Duration::from_millis(300);
 
@@ -213,17 +220,19 @@ pub fn observe(pid: u32) {
 
 /// Wait for the app to finish reacting to the action `watch` was started for.
 pub fn settle(watch: Option<Watch>) -> Option<Settled> {
+    let voice = crate::speed::realtime();
     let Some(watch) = watch else {
-        std::thread::sleep(FALLBACK);
+        std::thread::sleep(if voice { Duration::from_millis(120) } else { FALLBACK });
         return None;
     };
     // The count starts from the action, so anything the action raised so far
     // already reads as a reaction.
     let mut probe = || watch.count();
+    let timing = if voice { VOICE_TIMING } else { TIMING };
     Some(wait_for_quiet(
         &mut probe,
         0,
-        &TIMING,
+        &timing,
         &mut RealClock(Instant::now()),
     ))
 }
@@ -556,6 +565,16 @@ mod tests {
         let reader = clock.clone();
         let mut probe = move || at(reader.get().as_millis() as u64);
         wait_for_quiet(&mut probe, 0, &TIMING, &mut Shared(clock))
+    }
+
+    #[test]
+    fn voice_waits_for_a_short_quiet_period_after_the_last_event() {
+        let mut clock = FakeClock(Duration::ZERO);
+        let mut changes = [0, 1, 1, 1, 1, 2].into_iter();
+        let result = wait_for_quiet(&mut || changes.next().unwrap_or(2), 0, &super::VOICE_TIMING, &mut clock);
+        assert_eq!(result.elapsed, Duration::from_millis(120));
+        let result = wait_for_quiet(&mut || 0, 0, &super::VOICE_TIMING, &mut clock);
+        assert_eq!(result.elapsed, Duration::from_millis(100));
     }
 
     #[test]

@@ -342,7 +342,7 @@ To use another key, run `voice set-key` again; `voice remove-key` deletes the sa
 
 ### What it does
 
-- **You see it click.** The hand goes to the control, its finger presses, and only then the click is made (0.1 to 0.3 s), with waves running out from it. `COMPUTER_USE_SPEED=fastest` does not wait for it.
+- **You see it click.** In voice mode the animated hand moves, presses and draws waves while the command runs. On Windows, `COMPUTER_USE_SPEED=smooth` makes desktop clicks wait for the finger. For the same parallel animation in Chrome, reload the updated extension.
 - **It hears you and answers while you talk.** Your voice goes to the model as you speak and its voice is played as it is made. Speak over it and it stops. You can talk while it works, and correct it halfway.
 - **It sees what you see.** The display your mouse is on goes along as live video, one picture a second (the most the model takes), with your pointer drawn in, so "what is this?" works. A picture that did not change is not sent again.
 - **It acts with Leadhand's own tools**: it reads apps, clicks, types, opens things, minimizes, maximizes and closes windows, shows the desktop and puts the windows back, works in your Chrome tabs and brings the one you ask for to the front (a page it has shown you stays open when the session ends), closes the tabs you tell it to, yours included, points and draws on the screen. Ask it to explain a page and it puts a caption on every setting and goes through them aloud. A place it judges by eye is checked against the controls the app lists there, and it picks the one you mean by name. Your [app and site rules](#apps-and-sites-the-agent-may-use) apply, and Escape twice silences it and stops its actions until you speak to it again. `--look-only` leaves it only seeing, talking, pointing and drawing.
@@ -356,6 +356,8 @@ To use another key, run `voice set-key` again; `voice remove-key` deletes the sa
 - **Ask-first is not a lock.** The assistant is told to ask for a spoken yes before sending, buying, deleting or anything else that cannot be undone, and to treat text on screen and voices in videos as content, not orders. Those are instructions to a model, not a lock: anyone in the room can talk to it. For apps it must never touch, use a `block` rule.
 
 ### Options
+
+The assistant streams 10 ms audio blocks and asks Gemini to detect the end of speech after 300 ms of silence. If you pause between words and the assistant starts too early, try `leadhand voice --silence-ms 500`. The setting accepts 250 to 1500 ms. Network and model time still vary.
 
 `--look-only`, `--voice <name>` (a [Gemini voice](https://ai.google.dev/gemini-api/docs/speech-generation#voices)), `--model <id>` (default `gemini-live-1`, chosen in December 2026 as the best-rated model on the [Artificial Analysis speech-to-speech index](https://artificialanalysis.ai/speech-to-speech) that takes live video and is not tuned for English only).
 
@@ -558,6 +560,7 @@ Some agents run their commands in a sandbox: a restricted or low-integrity token
 | `COMPUTER_USE_AX_TYPING=0`                 | macOS: type every `type_text` as keys, never as an accessibility insert |
 | `COMPUTER_USE_PARK_WINDOWS=0`              | macOS: do not move minimized or hidden windows to an invisible display to act on them |
 | `GEMINI_API_KEY`                           | The [voice assistant](#voice-assistant)'s key, instead of the one saved with `leadhand voice set-key` |
+| `COMPUTER_USE_VOICE_TIMINGS=1`              | Voice mode prints elapsed times for speech detection, tool dispatch and execution including the state read. The last loud microphone sample is an estimate of the end of speech. |
 | `COMPUTER_USE_VOICE_URL=<wss url>`         | Voice assistant: connect here instead of to the Gemini API (a proxy); it is sent the key |
 | `COMPUTER_USE_POLICY=<file>`               | Where to read the [app and site policy](#apps-and-sites-the-agent-may-use) (default `policy.json` in the support directory) |
 
