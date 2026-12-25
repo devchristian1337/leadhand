@@ -12,6 +12,7 @@
 
 mod asked;
 mod audio;
+mod cover;
 mod eyes;
 mod gemini;
 mod glass;
@@ -51,6 +52,15 @@ const GOODBYE_WITHIN: Duration = Duration::from_secs(10);
 /// How long the server may say nothing while it claims to be busy. After that
 /// it has lost the thread, and the indicator says that it listens.
 const SILENT_FOR: Duration = Duration::from_secs(15);
+/// The same two on a tour, where the person is waiting: after a call that
+/// failed, it once said nothing until it was told to go on.
+const STUCK_FOR: Duration = Duration::from_secs(8);
+/// After an answer to somebody who wants to be taught it all, the silence
+/// before the model is asked whether that was all.
+const MORE_AFTER: Duration = Duration::from_millis(2500);
+const MORE: &str = "[tour] They want to be taken through all of it, from beginning to end, and not to have to ask after each answer. If \
+anything is left to show or explain, such as the next steps, or the tabs, fields and parts of a result you only named, call start_tour now \
+with all of that and go on. If nothing is left, say nothing. Never speak of this message.";
 /// The calls of one step come one by one, some 20 ms apart, and then the end
 /// of the turn. That end comes only seconds later when the model talks while it
 /// calls, so without it they are run after this long: longer for those that
@@ -282,7 +292,11 @@ When they want a whole program, an extension, a site or all its sections explain
 through all of it by yourself: here you may press its tabs, sections, menus and panels to open them, as each part needs, but nothing \
 that changes a setting, creates, installs, sends or deletes. For each part press it, annotate everything in it and explain that \
 aloud. Messages that begin with [tour] are Leadhand's own, not the person's: they tell you to go on, so do it at once and never speak \
-of them. Never wait for the person to say \"go on\", and never ask whether you should. If they ask something meanwhile, answer it; \
+of them. Never wait for the person to say \"go on\", and never ask whether you should.
+
+The same goes when they want to see how something is done, or an example tried out: start_tour again, with the steps as its parts, and after \
+them every tab and part of the result, each explained. If they want to learn to use a program, end its tour with such an example. A step \
+that needs their yes, such as sending, is asked about when you get there; once they agree, do it and go on through the result. If they ask something meanwhile, answer it; \
 if they want you to stop or to do something else, call end_tour.
 
 When they want to see the desktop, or everything minimized, call show_desktop (restore true to undo it); for one window \
@@ -722,11 +736,19 @@ impl Session {
     /// On a tour the end of one part is the beginning of the next: nobody has
     /// to ask for it.
     fn go_on(&mut self, now: Instant, link: &mut Link) -> Result<(), Closed> {
-        let Some(tour) = self.tour.as_mut().filter(|tour| now - self.calm_since >= tour.pause()) else { return Ok(()) };
-        let next = tour.next();
-        let place = tour.place();
+        let quiet = now - self.calm_since;
+        let Some(tour) = &mut self.tour else { return if quiet >= MORE_AFTER { self.offer_more(now, link) } else { Ok(()) } };
+        if quiet < tour.pause() {
+            return Ok(());
+        }
+        let left = std::mem::take(&mut lock(&self.parts.spoken).left);
+        let next = tour.next(left);
+        let (place, at) = (tour.place(), tour.at());
         let (text, line) = match next {
-            Next::GoOn(text) => (Some(text), place),
+            Next::GoOn(text) => {
+                lock(&self.parts.spoken).part = Some(at);
+                (Some(text), place)
+            }
             Next::Finish(text) => {
                 self.set_tour(None);
                 (Some(text), "that was all of it".to_string())
@@ -745,8 +767,24 @@ impl Session {
         Ok(())
     }
 
+    /// They asked to be taught something, and it stopped after one answer.
+    fn offer_more(&mut self, now: Instant, link: &mut Link) -> Result<(), Closed> {
+        let can = self.stopped_at.is_none() && self.leaving.is_none() && self.parts.setup.functions.iter().any(|tool| tool["name"] == hands::START_TOUR.name);
+        if can && lock(&self.parts.spoken).owes_more() {
+            let _ = writeln!(std::io::stdout(), "  [tour → is there more?]");
+            lock(&self.parts.spoken).went_on();
+            link.send(&gemini::text(MORE))?;
+            self.asked_at = Some(now);
+        }
+        Ok(())
+    }
+
     fn set_tour(&mut self, tour: Option<Tour>) {
-        lock(&self.parts.spoken).touring = tour.is_some();
+        let mut spoken = lock(&self.parts.spoken);
+        spoken.part = tour.as_ref().map(Tour::at);
+        spoken.left.clear();
+        spoken.settle();
+        drop(spoken);
         self.tour = tour;
     }
 
@@ -759,11 +797,13 @@ impl Session {
                 self.leaving = Some((now, false));
                 Ok("closing as soon as you have said a goodbye of two or three words".to_string())
             }
-            "start_tour" => {
+            name if name == hands::START_TOUR.name => {
                 match &mut self.tour {
                     Some(tour) => tour.asked_again(&call.args, now)?,
                     None => self.set_tour(Some(Tour::new(&call.args, now)?)),
                 }
+                // Begun anew, it is at its first part again.
+                lock(&self.parts.spoken).part = self.tour.as_ref().map(Tour::at);
                 Ok(self.tour.as_ref().map(Tour::begin).unwrap_or_default())
             }
             _ => {
@@ -873,7 +913,7 @@ impl Session {
                 self.asked_at = None;
                 self.busy = true;
                 if let Some(tour) = &mut self.tour {
-                    tour.said();
+                    tour.said("");
                 }
                 if let Some((_, spoke)) = &mut self.leaving {
                     *spoke = true;
@@ -900,6 +940,9 @@ impl Session {
                 self.asked_at = Some(Instant::now());
             }
             Event::Said(text) => {
+                if let Some(tour) = &mut self.tour {
+                    tour.said(&text);
+                }
                 if !self.hush {
                     self.say(Voice::Assistant, &text);
                 }
@@ -1058,10 +1101,11 @@ impl Session {
 
     fn show(&mut self) {
         let now = Instant::now();
-        if self.asked_at.is_some_and(|asked| now - asked >= ANSWER_WITHIN) && self.running.is_empty() {
+        let (answer, silent) = if self.tour.is_some() { (STUCK_FOR, STUCK_FOR) } else { (ANSWER_WITHIN, SILENT_FOR) };
+        if self.asked_at.is_some_and(|asked| now - asked >= answer) && self.running.is_empty() {
             self.asked_at = None;
         }
-        if self.running.is_empty() && !self.parts.speaker.playing() && now - self.news_at >= SILENT_FOR {
+        if self.running.is_empty() && !self.parts.speaker.playing() && now - self.news_at >= silent {
             self.busy = false;
         }
         let mood = self.mood(now);
@@ -1401,6 +1445,41 @@ mod tests {
         rig.end();
     }
 
+    // An annotation failed, and it waited for "Ok, prosegui".
+    #[test]
+    fn a_tour_that_is_stuck_goes_on_too() {
+        let rig = Rig::start();
+        let mut peer = begin_tour(&rig, &["Activity", "Collections"]);
+        std::thread::sleep(STUCK_FOR - Duration::from_secs(1));
+        let text = next(&mut peer)["realtimeInput"]["text"].to_string();
+        assert!(text.contains("not shown and explained part 1 of 2"), "{text}");
+        rig.end();
+    }
+
+    // "Devi continuare a spiegarmi tutto", and one more sentence came.
+    #[test]
+    fn who_wants_it_all_explained_gets_more_than_one_answer() {
+        for (ask, more) in [("Devi continuare a spiegarmi tutto.", true), ("Che cos'è questo?", false)] {
+            let rig = Rig::start();
+            let mut peer = rig.ready();
+            for round in 0..2 {
+                if round == 0 {
+                    tell(&mut peer, json!({ "serverContent": { "inputTranscription": { "text": ask } } }));
+                }
+                tell(&mut peer, json!({ "serverContent": { "outputTranscription": { "text": "È la risposta." } } }));
+                tell(&mut peer, json!({ "serverContent": { "turnComplete": true } }));
+                std::thread::sleep(MORE_AFTER + Duration::from_millis(400));
+                rig.input.send(Input::Picture(vec![1])).unwrap();
+                let sent = next(&mut peer);
+                assert_eq!(sent["realtimeInput"]["text"].as_str().is_some_and(|text| text.contains("start_tour")), more && round == 0, "{ask}: {sent}");
+                if more && round == 0 {
+                    next(&mut peer);
+                }
+            }
+            rig.end();
+        }
+    }
+
     #[test]
     fn a_tour_ends_when_they_stop_it() {
         for escape in [true, false] {
@@ -1560,6 +1639,10 @@ mod tests {
         /// What an id is, where presses are held against what was asked.
         fn control(&self, _id: &str) -> Option<String> {
             None
+        }
+        /// The window as it is read, where a test needs to look at it.
+        fn window(&self) -> String {
+            String::new()
         }
     }
 
@@ -2013,9 +2096,9 @@ mod tests {
         ("Env", ["New Environment", "Global variables", "Link to .env file"]),
     ];
 
-    impl FakeClient {
+    impl World for FakeClient {
         fn window(&self) -> String {
-            let mut text = "Visual Studio Code (pid 9944), 1 window(s)\n\n── window 0: \"Thunder Client - Visual Studio Code\"  window_id=5\n  \
+            let mut text = "Visual Studio Code (pid 9944), 1 window(s)\n\n── window 0: \"Thunder Client - Visual Studio Code\"  window_id=5\n[e22] Document \"Thunder Client\"\n  \
                             [e23] TabItem \"Thunder Client\" (selected)\n  [e50] Button \"New Request\"\n"
                 .to_string();
             for (at, (name, _)) in SECTIONS.iter().enumerate() {
@@ -2026,9 +2109,11 @@ mod tests {
             }
             text
         }
-    }
 
-    impl World for FakeClient {
+        fn control(&self, id: &str) -> Option<String> {
+            self.window().lines().find_map(|line| line.trim_start().strip_prefix(&format!("[{id}] ")).map(String::from))
+        }
+
         fn right(&self, _: usize) -> bool {
             self.shown == [true; 3]
         }
@@ -2076,18 +2161,87 @@ mod tests {
         }
     }
 
-    /// Asked once, aloud, to explain an extension, it goes through all of its
-    /// sections: the whole session with the real model, in a world made up here.
-    #[test]
-    #[ignore = "talks to the real model"]
-    fn the_real_model_explains_a_whole_program_unasked() {
-        let voice = spoken_aloud("In Visual Studio Code ho aperto Thunder Client. Spiegami tutto il programma, ogni sezione, passo passo, con le annotazioni a schermo.");
+    /// A request that can be sent, and a result with tabs of its own.
+    #[derive(Default)]
+    struct FakeRequest {
+        sent: bool,
+        tab: usize,
+        shown: [bool; 3],
+    }
+
+    const RESULT: [(&str, &str); 3] =
+        [("Response", "{ \"message\": Welcome }"), ("Headers 2", "content-type application/json"), ("Cookies", "No cookies received")];
+
+    impl World for FakeRequest {
+        fn right(&self, _: usize) -> bool {
+            self.sent && self.shown == [true; 3]
+        }
+
+        fn control(&self, id: &str) -> Option<String> {
+            self.window().lines().find_map(|line| line.trim_start().strip_prefix(&format!("[{id}] ")).map(String::from))
+        }
+
+        fn window(&self) -> String {
+            let mut text = "Visual Studio Code (pid 9944), 1 window(s)\n\n── window 0: \"New Request - Visual Studio Code\"  window_id=5\n  [e64] Document \"ThunderClient\"\n    \
+                            [e65] ComboBox \"Method\" = \"GET\"\n    [e66] Edit \"Enter Request Url\" = \"https://www.thunderclient.com/welcome\"\n    [e67] Button \"Send\"\n"
+                .to_string();
+            if self.sent {
+                text += "    [e76] Text \"Status: 200 OK\"\n    [e80] Text \"Time: 349 ms\"\n";
+                RESULT.iter().enumerate().for_each(|(at, (tab, _))| text += &format!("    [e{}] ListItem \"{tab}\"\n", 81 + at));
+                text += &format!("    [e{}] ListItem \"{}\"\n", 90 + self.tab, RESULT[self.tab].1);
+            }
+            text
+        }
+
+        fn answer(&mut self, name: &str, args: &Value, _: bool) -> Result<String, String> {
+            Ok(match name {
+                "get_app_state" | "launch_app" | "activate_app" => self.window(),
+                "click" | "perform_action" => {
+                    let id = pressed_id(&self.window(), args)?;
+                    match id.as_str() {
+                        "e67" => self.sent = true,
+                        _ => self.tab = ["e81", "e82", "e83"].iter().position(|tab| *tab == id).unwrap_or(self.tab),
+                    }
+                    format!("pressed {id}\n\nstate after the action:\n{}", self.window())
+                }
+                "annotate" => {
+                    self.shown[self.tab] |= self.sent && marked(&self.window(), args)?.contains(&format!("e{}", 90 + self.tab));
+                    "drew it".into()
+                }
+                _ => "done".into(),
+            })
+        }
+    }
+
+    /// What a press is on, by its name or its id.
+    fn pressed_id(window: &str, args: &Value) -> Result<String, String> {
+        match args["name"].as_str().filter(|_| args["element_id"].is_null()) {
+            Some(name) => Ok(hands::by_name(window, name)?.0),
+            None => Ok(args["element_id"].as_str().unwrap_or_default().to_string()),
+        }
+    }
+
+    /// The ids an annotate call is on, all of which have to be there.
+    fn marked(window: &str, args: &Value) -> Result<Vec<String>, String> {
+        let on: Vec<String> = args["annotations"].as_array().into_iter().flatten().filter_map(|one| one["element_id"].as_str()).map(String::from).collect();
+        match on.iter().find(|id| !window.contains(&format!("[{id}]"))) {
+            Some(id) => Err(format!("error: {id} changed since get_app_state (now gone)\n\n{window}")),
+            None => Ok(on),
+        }
+    }
+
+    /// Say `ask` aloud, once, to the whole session with the real model in a
+    /// world made up here, and "Sì, procedi" whenever it asks something.
+    /// Whether everything was done within the time there is.
+    fn taught(world: &mut dyn World, ask: &str) -> bool {
+        let (ask, yes) = (spoken_aloud(ask), spoken_aloud("Sì, procedi."));
         let key = key::load().expect(key::HOW_TO);
         let (input, inputs) = input_channel().unwrap();
         let wake = Arc::clone(&input.wake);
         let (jobs, work) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
-        let shown = Arc::clone(&status);
+        let spoken = Arc::new(Mutex::new(spoken::Spoken::default()));
+        let (shown, heard) = (Arc::clone(&status), Arc::clone(&spoken));
         let session = std::thread::spawn(move || {
             Session::new(Parts {
                 setup: setup(&parse_options(&[]).unwrap()),
@@ -2096,7 +2250,7 @@ mod tests {
                 wake,
                 jobs,
                 withdrawn: Default::default(),
-                spoken: Default::default(),
+                spoken: heard,
                 speaker: Arc::new(QuickSpeaker(Mutex::new(Instant::now()))),
                 mute: Box::new(|_| {}),
                 trouble: Box::new(|| None),
@@ -2107,33 +2261,76 @@ mod tests {
             })
             .run();
         });
-        let (mut world, mut reading) = (FakeClient::default(), 0);
-        let deadline = Instant::now() + Duration::from_secs(100);
+        let (mut wanted, mut cover, mut reading) = (asked::Asked::default(), cover::Cover::default(), 0);
+        let deadline = Instant::now() + Duration::from_secs(150);
         while lock(&status).mood != Mood::Listening {
             assert!(Instant::now() < deadline, "no session: {:?}", lock(&status));
             std::thread::sleep(Duration::from_millis(20));
         }
         let (began, mut sent) = (Instant::now(), 0usize);
-        while !world.right(0) && Instant::now() < deadline && lock(&status).mood != Mood::Failed {
+        let (mut voice, mut from) = (&ask, 0usize);
+        // How much it had said when it last drew: that is explained too.
+        let mut drawn = 0;
+        while !(world.right(0) && lock(&spoken).told > drawn) && Instant::now() < deadline && lock(&status).mood != Mood::Failed {
             while began.elapsed() >= Duration::from_millis(u64::from(audio::PIECE_MS)) * sent as u32 {
-                let piece = (0..audio::PIECE).map(|at| voice.get(sent * audio::PIECE + at).copied().unwrap_or((at % 7) as i16)).collect();
+                let piece = (0..audio::PIECE).map(|at| voice.get((sent - from) * audio::PIECE + at).copied().unwrap_or((at % 7) as i16)).collect();
                 input.send(Input::Mic(piece)).unwrap();
                 sent += 1;
+            }
+            let silent = (sent - from) * audio::PIECE > voice.len() + 16_000 * 2;
+            let now = lock(&status).clone();
+            if silent && now.mood == Mood::Listening && now.caption.trim_end().ends_with('?') {
+                (voice, from) = (&yes, sent);
             }
             if let Ok(hands::Work::Run(job)) = work.recv_timeout(Duration::from_millis(5)) {
                 reading += 1;
                 let outcomes = job.calls.into_iter().map(|call| {
-                    let answer = world.answer(&call.name, &call.args, true);
+                    let window = world.window();
+                    let part = lock(&spoken).part;
+                    let control = hands::presses(&call).then(|| pressed_id(&window, &call.args).ok().and_then(|id| world.control(&id))).flatten();
+                    let refusal = control.as_ref().and_then(|control| wanted.refuses(&lock(&spoken), control)).map(|refusal| refusal.why);
+                    let on = hands::drawn_on(&call);
+                    let refusal = refusal.or_else(|| control.as_ref().and_then(|_| cover.hurries(part, lock(&spoken).told)));
+                    let refusal = refusal.or_else(|| (call.name == "annotate").then(|| cover.refuses(part, &window, &on)).flatten());
+                    let mut answer = refusal.map_or_else(|| world.answer(&call.name, &call.args, true), Err);
+                    if let (Some(control), Ok(_)) = (&control, &answer) {
+                        wanted.pressed(&lock(&spoken), control);
+                        cover.pressed(part, control);
+                    }
+                    if let (true, Ok(said)) = (call.name == "annotate", &mut answer) {
+                        let mut spoken = lock(&spoken);
+                        let left = cover.drew(part, &window, &on, spoken.told);
+                        spoken.left = cover::names(&left);
+                        said.push_str(&cover::besides(&left));
+                        drawn = spoken.told;
+                    }
                     (call, answer)
                 });
                 input.send(Input::Done(hands::Done { outcomes: outcomes.collect(), link: job.link, reading })).unwrap();
             }
         }
-        let end = lock(&status).clone();
+        println!("after {:?}: {:?}", began.elapsed(), lock(&status));
         input.send(Input::Close).unwrap();
         session.join().unwrap();
-        println!("sections explained after {:?}: {:?}", began.elapsed(), world.shown);
-        assert!(world.right(0), "it stopped before the end: {end:?}");
+        world.right(0)
+    }
+
+    /// Asked once to explain an extension, it goes through all its sections.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_explains_a_whole_program_unasked() {
+        let mut world = FakeClient::default();
+        let ask = "In Visual Studio Code ho aperto Thunder Client. Spiegami tutto il programma, ogni sezione, passo passo, con le annotazioni a schermo.";
+        assert!(taught(&mut world, ask), "{:?}", world.shown);
+    }
+
+    /// Asked for an example, it sent one, said a sentence about it and stopped.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_goes_through_an_example_to_the_end() {
+        let mut world = FakeRequest::default();
+        let ask = "Fai una prova con una richiesta di esempio in Thunder Client, e fammi vedere i risultati e tutto quanto. Devi spiegarmi le cose passo passo, non so nulla.";
+        assert!(taught(&mut world, ask), "sent {}, {:?}", world.sent, world.shown);
     }
 
     /// `text` in an Italian voice of Windows, as the microphone would give it,

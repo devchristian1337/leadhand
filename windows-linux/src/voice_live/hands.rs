@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
 
 use super::asked::Asked as Wanted;
+use super::cover::{self, Cover};
 use super::gemini::Call;
 use super::marks::{self, Listed, PAGE_IDS, Page, listed, page_number};
 use super::reach::{AtTheEnd, LettingGo, Reach, SESSION};
@@ -27,8 +28,8 @@ use crate::platform::windows::WindowsDesktop;
 use crate::capture::CaptureFrame;
 
 /// A tool as the model is told of it.
-struct Hand {
-    name: &'static str,
+pub struct Hand {
+    pub name: &'static str,
     about: &'static str,
     /// Name, kind and description; a kind that ends in `!` is required.
     params: &'static [(&'static str, &'static str, &'static str)],
@@ -325,10 +326,10 @@ const CLOSE_TABS: Hand = Hand {
 
 /// The two tools the session answers itself to go through a program part by
 /// part (`tour`).
-const START_TOUR: Hand = Hand {
+pub const START_TOUR: Hand = Hand {
     name: "start_tour",
-    about: "Call this first when the person wants a whole program, extension or site explained, or shown around, step by step: anything with more than the one screen in front of them. It has you go on from part to part by yourself, so they never have to say \"go on\". Call it again to add parts you find on the way.",
-    params: &[("parts", "strings!", "Every tab, section, panel or toolbar to explain, in order, by its name on screen")],
+    about: "Call this first when the person wants a whole program, extension or site explained, or shown around, step by step, or how something is done tried out and explained: anything with more than the one screen in front of them. It has you go on from part to part by yourself, so they never have to say \"go on\". Call it again to add parts you find on the way.",
+    params: &[("parts", "strings!", "In order, every tab, section, panel or toolbar to explain, by its name on screen; or every step of what is tried out, and at the end every tab and part of its result")],
     acts: true,
     state: false,
 };
@@ -350,6 +351,9 @@ pub fn of_the_session(call: &Call) -> bool {
 /// a program, and took that for all of it.
 const ONE_SCREEN: &str = "\n\nIf they asked to have a whole program or several sections explained, this is only one of them: call \
 start_tour now with all of them. If they asked only about what is on screen, explain it and that is all.";
+
+/// What follows a reading on a tour: it read a section, and then said nothing.
+const NOW_EXPLAIN: &str = "\n\nGo on with this part now: open it if it is not open yet, annotate what is in it, and explain that aloud.";
 
 /// Close tabs, and have an extension from before this could be done named as
 /// what is wrong: the assistant would try again and again.
@@ -895,6 +899,14 @@ fn done_already(last: &mut LastDone, call: &Call, what: &str, spoken: &Mutex<Spo
     }
 }
 
+/// The ids an annotate call draws on.
+pub fn drawn_on(call: &Call) -> Vec<&str> {
+    fn id(one: &Value) -> Option<&str> {
+        Some(one.get("element_id")?.as_str()?.trim_matches(['[', ']']))
+    }
+    call.args["annotations"].as_array().into_iter().flatten().filter_map(id).collect()
+}
+
 /// Whether a call presses the control it is on.
 pub fn presses(call: &Call) -> bool {
     let quiet = ["scroll_into_view", "expand", "collapse"];
@@ -1224,6 +1236,7 @@ fn work(
     let mut asked: Asked = None;
     let mut last_done = LastDone::default();
     let mut wanted = Wanted::default();
+    let mut cover = Cover::default();
     let mut step = 0;
     let shown = reach.shown();
     while let Ok(work) = jobs.recv() {
@@ -1366,6 +1379,12 @@ fn work(
                     return Ok(answer);
                 }
                 let control = on.filter(|_| presses(call));
+                if control.is_some() {
+                    let (part, told) = (lock(spoken).part, lock(spoken).told);
+                    if let Some(why) = cover.hurries(part, told) {
+                        return Err(why);
+                    }
+                }
                 if let Some(why) = control.as_ref().and_then(|control| not_asked(&mut wanted, spoken, control)) {
                     return Err(why);
                 }
@@ -1397,14 +1416,30 @@ fn work(
                         let tab = args["tab_id"].as_i64();
                         reach.tool(name, args).map(|said| page_read(&mut reach, tab, &said))
                     }
+                    "get_app_state" => {
+                        let more = if lock(spoken).part.is_some() { NOW_EXPLAIN } else { "" };
+                        reach.tool("get_app_state", args).map(|said| said + more)
+                    }
                     "annotate" => {
-                        let more = if look_only || lock(spoken).touring { "" } else { ONE_SCREEN };
-                        reach.tool("annotate", args).map(|said| said + &not_marked + more)
+                        let part = lock(spoken).part;
+                        let ids = drawn_on(call);
+                        if let Some(why) = cover.refuses(part, &reach.outline, &ids) {
+                            return Err(why);
+                        }
+                        let more = if look_only || part.is_some() || ids.is_empty() { "" } else { ONE_SCREEN };
+                        reach.tool("annotate", args).map(|said| {
+                            let mut spoken = lock(spoken);
+                            let left = cover.drew(part, &reach.outline, &ids, spoken.told);
+                            spoken.left = cover::names(&left);
+                            said + &not_marked + &cover::besides(&left) + more
+                        })
                     }
                     name => reach.tool(name, args),
                 }?;
                 if let Some(control) = control {
-                    wanted.pressed(&lock(spoken), &control);
+                    let spoken = lock(spoken);
+                    wanted.pressed(&spoken, &control);
+                    cover.pressed(spoken.part, &control);
                 }
                 let result = if call.name.ends_with("scroll") { SCROLLED.to_string() + &result } else { result };
                 match scrolled.zip(before) {

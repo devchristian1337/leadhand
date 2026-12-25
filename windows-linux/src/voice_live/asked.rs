@@ -15,7 +15,7 @@ const RISKS: [&[&str]; 4] = [
         "uninstall", "disinstall", "delete", "deleting", "elimin", "cancella", "remov", "rimuov", "rimoz", "discard", "scart", "erase", "svuot",
         "wipe", "formatta", "reset", "desinstal", "désinstall", "borra", "supprim", "deinstall", "lösch", "exclui", "togli", "butta",
     ],
-    &["send", "invia", "manda", "spedi", "submit", "publish", "pubblica", "envia", "envoy", "publier", "publicar"],
+    &["send", "invia", "invio", "inoltr", "manda", "spedi", "submit", "publish", "pubblica", "envia", "envio", "envío", "envoy", "publier", "publicar"],
     &["buy", "acquist", "compra", "pay", "paga", "purchase", "checkout", "subscribe", "abbona", "ordina", "achet", "kauf", "bezahl"],
     &["logout", "signout", "disconnet", "scolleg", "deactivat", "disattiva"],
 ];
@@ -127,7 +127,7 @@ it. If what they asked for is done already, stop here and tell them; if it does 
                 wait: Duration::from_millis(800),
             });
         }
-        if spoken.touring || self.used.is_empty() || self.refused.as_deref() == Some(control) || !naming(&spoken.person, control).is_subset(&self.used) {
+        if spoken.part.is_some() || self.used.is_empty() || self.refused.as_deref() == Some(control) || !naming(&spoken.person, control).is_subset(&self.used) {
             return None;
         }
         Some(Refusal {
@@ -207,7 +207,7 @@ mod tests {
         let (mut asked, mut spoken) = (Asked::default(), said("Spiegami tutto Thunder Client"));
         asked.pressed(&spoken, "TabItem \"Thunder Client\"");
         assert!(asked.refuses(&spoken, "TabItem \"Collections\"").is_some());
-        spoken.touring = true;
+        spoken.part = Some(1);
         assert!(asked.refuses(&spoken, "TabItem \"Collections\"").is_none());
         assert!(asked.refuses(&spoken, "Button \"Delete collection\"").is_some());
     }
@@ -231,6 +231,11 @@ mod tests {
         spoken.said("Vuoi che la disinstalli?");
         spoken.heard("Sì");
         assert!(Asked::default().refuses(&spoken, "Button \"Uninstall\"").is_none(), "they were asked, and said yes");
+        // Asked with a noun, their yes did not count, four times.
+        let mut spoken = said("Fai una prova con una richiesta di esempio");
+        spoken.said("Per procedere con l'invio della richiesta di prova, devo premere Invio. Sei d'accordo?");
+        spoken.heard("Sì, procedi.");
+        assert!(Asked::default().refuses(&spoken, "Button \"Send\"").is_none());
     }
 
     #[test]

@@ -15,8 +15,17 @@ pub struct Spoken {
     /// Which request this is: a new one begins when they talk after the
     /// assistant did.
     pub request: u64,
-    /// It is showing them around a program (`tour`).
-    pub touring: bool,
+    /// Which part it is showing them while on a tour (`tour`).
+    pub part: Option<usize>,
+    /// The names of what the panels of that part list besides (`cover`).
+    pub left: Vec<String>,
+    /// How much the assistant has said, in letters: more than before when it
+    /// has spoken since.
+    pub told: usize,
+    /// They want to be taught, and had to be asked something first.
+    owed: bool,
+    /// The request that was seen to.
+    settled: Option<u64>,
 }
 
 /// Beginnings of words that ask for something to be closed.
@@ -31,6 +40,30 @@ const NOT: [&str; 14] = ["non", "not", "don't", "don’t", "dont", "never", "sen
 const YES: [&str; 20] = [
     "sì", "si", "sí", "yes", "yeah", "yep", "ok", "okay", "certo", "vai", "bene", "sure", "please", "ja", "oui", "sim", "fallo", "네", "да", "はい",
 ];
+
+/// Beginnings of the words that ask to be taught something.
+const TEACH: [&str; 16] = [
+    "spieg", "guidam", "insegn", "illustra", "annot", "capire", "impar", "explain", "teach", "tutorial", "learn", "expliq", "explic", "erklär", "enseñ",
+    "ensin",
+];
+/// And of those that say it is not about one thing.
+const ALL_OF_IT: [&str; 24] = [
+    "tutt", "ogni", "passo", "passi", "piano", "inter", "complet", "prova", "esempio", "every", "whole", "all", "entire", "step", "example", "todo", "toda",
+    "cada", "paso", "tout", "chaque", "étape", "alles", "schritt",
+];
+const GO_ON: [&str; 6] = ["continu", "prosegu", "weiter", "keep going", "go on", "vai avanti"];
+
+/// Whether they want to be taken through something from beginning to end.
+fn teaches(text: &str) -> bool {
+    let words = words(text);
+    let asks = |stems: &[&str]| {
+        words.iter().enumerate().any(|(at, word)| {
+            stems.iter().any(|stem| word.starts_with(stem)) && !words[at.saturating_sub(2)..at].iter().any(|before| NOT.contains(&before.as_str()))
+        })
+    };
+    let (alone, together): (Vec<&str>, Vec<&str>) = GO_ON.iter().partition(|stem| !stem.contains(' '));
+    asks(&TEACH) && asks(&ALL_OF_IT) || asks(&alone) || together.iter().any(|said| words.join(" ").contains(said))
+}
 
 pub fn words(text: &str) -> Vec<String> {
     let edge = |c: char| !c.is_alphanumeric();
@@ -67,12 +100,39 @@ impl Spoken {
 
     pub fn said(&mut self, text: &str) {
         self.since.push_str(text);
+        self.told += text.trim().len();
     }
 
     /// It goes on by itself with something else: a yes from now on does not
     /// answer what it said before, and still begins a new request.
     pub fn went_on(&mut self) {
         self.since = " ".into();
+    }
+
+    /// The last thing it said is a question, not answered yet.
+    fn asks(&self) -> bool {
+        self.since.trim_end().ends_with('?')
+    }
+
+    /// Whether they asked to be taught something from beginning to end, and
+    /// got one answer. True once for each request: the model may see that
+    /// there is nothing more to it.
+    pub fn owes_more(&mut self) -> bool {
+        if self.settled == Some(self.request) || self.since.trim().is_empty() {
+            return false;
+        }
+        self.owed = teaches(&self.person) || self.owed && self.agrees();
+        // Then what they say to that comes first.
+        let more = self.owed && !self.asks();
+        if more {
+            self.settle();
+        }
+        more
+    }
+
+    pub fn settle(&mut self) {
+        self.settled = Some(self.request);
+        self.owed = false;
     }
 
     /// Whether the person asked for one of these things, given by the
@@ -126,6 +186,38 @@ mod tests {
         ] {
             assert!(!wants(other), "{other}");
         }
+    }
+
+    // As it happened on 25 December 2026.
+    #[test]
+    fn who_wants_to_be_taught_is_not_left_after_one_answer() {
+        for all in [
+            "Devi continuare, non ti devi fermare, devi continuare a spiegarmi tutto.",
+            "Ora voglio che mi annoti tutto quanto qui l'estensione, quindi guidami passo passo.",
+            "Explain the whole app to me",
+            "Ok, vai avanti",
+        ] {
+            assert!(teaches(all), "{all}");
+        }
+        for other in ["Apri Chrome", "Spiegami questo pulsante", "Chiudi tutte le schede", "Non spiegarmi tutto", "Non continuare", ""] {
+            assert!(!teaches(other), "{other}");
+        }
+        let mut spoken = Spoken::default();
+        spoken.heard("Fai una prova con una richiesta di esempio. Devi spiegarmi le cose passo passo.");
+        assert!(!spoken.owes_more(), "not answered yet");
+        spoken.said("Per farlo ho bisogno del tuo consenso: posso procedere?");
+        assert!(!spoken.owes_more() && !spoken.owes_more(), "it waits for them");
+        spoken.heard("Sì, procedi.");
+        assert!(!spoken.owes_more());
+        spoken.said("La richiesta è andata a buon fine.");
+        assert!(spoken.owes_more());
+        assert!(!spoken.owes_more(), "once");
+        spoken.heard("Spiegami tutto");
+        spoken.said("Vuoi che apra la risposta?");
+        assert!(!spoken.owes_more());
+        spoken.heard("No, apri Chrome");
+        spoken.said("Fatto.");
+        assert!(!spoken.owes_more(), "something else now");
     }
 
     #[test]

@@ -54,6 +54,8 @@ pub struct Reach {
     /// the model was told last: some calls read the window for themselves.
     now: HashMap<String, String>,
     told: HashMap<String, String>,
+    /// The reading the model was given last, with what is in what.
+    pub outline: String,
     /// The page whose controls the model was given last.
     pub page: Option<Page>,
 }
@@ -61,7 +63,7 @@ pub struct Reach {
 impl Reach {
     pub fn new(look_only: bool, browser: BrowserBridge, leaving: LettingGo) -> Self {
         let desktop = crate::platform::backend().map_err(|error| eprintln!("leadhand: voice: {error}")).ok();
-        Self { desktop, browser, look_only, leaving, now: HashMap::new(), told: HashMap::new(), page: None }
+        Self { desktop, browser, look_only, leaving, now: HashMap::new(), told: HashMap::new(), outline: String::new(), page: None }
     }
 
     /// Run one of the server's tools, and give its whole answer.
@@ -109,6 +111,7 @@ impl Reach {
         let read = names(text);
         if !read.is_empty() {
             self.told = read;
+            self.outline = text.to_string();
         }
     }
 
@@ -384,7 +387,7 @@ mod tests {
     fn an_id_that_became_another_control_is_noticed() {
         let inert = BrowserBridge::inert();
         let leaving = LettingGo::new(&inert);
-        let mut reach = Reach { desktop: None, browser: inert, look_only: false, leaving, now: HashMap::new(), told: HashMap::new(), page: None };
+        let mut reach = Reach { desktop: None, browser: inert, look_only: false, leaving, now: HashMap::new(), told: HashMap::new(), outline: String::new(), page: None };
         reach.tell("[e1] Button \"Indietro\"\n[e2] Edit \"Nome\" = \"a\"\n[e3] Button \"Invia\"");
         reach.now = names("[e1] Button \"Indietro\"\n[e2] Edit \"Nome\" = \"abc\"\n[e3] Button \"Elimina\"");
         assert!(!reach.moved(&json!({ "element_id": "e1" })) && !reach.moved(&json!({ "element_id": "e2" })));
@@ -405,7 +408,7 @@ mod tests {
 
         let inert = BrowserBridge::inert();
         let leaving = LettingGo::new(&inert);
-        let mut reach = Reach { desktop: None, browser: inert, look_only: false, leaving: leaving.clone(), now: HashMap::new(), told: HashMap::new(), page: None };
+        let mut reach = Reach { desktop: None, browser: inert, look_only: false, leaving: leaving.clone(), now: HashMap::new(), told: HashMap::new(), outline: String::new(), page: None };
         let panicked = thread::spawn({
             let leaving = leaving.clone();
             move || {
