@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use super::marks;
 use super::spoken::{Spoken, words};
 
 /// Things that are lost, seen by others or paid for when a button does them:
@@ -94,6 +95,8 @@ pub struct Asked {
     /// The words that named a control which was pressed.
     used: HashSet<String>,
     refused: Option<String>,
+    /// What was refused because it needs their yes, and in which request.
+    needs_yes: Option<(String, u64)>,
 }
 
 /// Why a press is not made, and how long what they said may take to arrive:
@@ -106,7 +109,7 @@ pub struct Refusal {
 impl Asked {
     fn follow(&mut self, spoken: &Spoken) {
         if self.request != spoken.request {
-            *self = Self { request: spoken.request, ..Self::default() };
+            *self = Self { request: spoken.request, needs_yes: self.needs_yes.take(), ..Self::default() };
         }
     }
 
@@ -121,10 +124,14 @@ impl Asked {
         if let Some(stems) = risk(control) {
             // "Fai una chiamata di test" is made with a button called Send.
             let trial = stems.contains(&"send") && spoken.wants_a_call();
-            return (!trial && !spoken.wants(stems)).then(|| Refusal {
+            // They were told that it needs their yes, and have answered since.
+            let answered = self.needs_yes.as_ref().is_some_and(|(what, then)| what == marks::what(control) && *then < spoken.request);
+            return (!trial && !spoken.wants(stems) && !(answered && spoken.lets(stems))).then(|| Refusal {
                 why: format!(
                     "not done: they did not ask for \"{name}\", and it may not be possible to undo. Do not look for another way to do \
-it. If what they asked for is done already, stop here and tell them; if it does need this, ask them and wait for their yes"
+it. If what they asked for is done already, stop here and tell them. If it does need this, ask them in one short question whether to press \
+\"{name}\"; when they agree, in whatever words, make this same call again and it will be done. It is not forbidden to you: never tell them \
+that a policy or the system blocks it, or to press it themselves"
                 ),
                 wait: Duration::from_millis(800),
             });
@@ -143,6 +150,9 @@ done. Only if what they asked for is not reached without this, call again"
 
     pub fn refused(&mut self, control: &str) {
         self.refused = Some(control.to_string());
+        if risk(control).is_some() {
+            self.needs_yes = Some((marks::what(control).to_string(), self.request));
+        }
     }
 
     pub fn pressed(&mut self, spoken: &Spoken, control: &str) {
@@ -240,6 +250,58 @@ mod tests {
         spoken.said("Per procedere con l'invio della richiesta di prova, devo premere Invio. Sei d'accordo?");
         spoken.heard("Sì, procedi.");
         assert!(Asked::default().refuses(&spoken, "Button \"Send\"").is_none());
+    }
+
+    // As it happened on 26 December 2026: five ways to say yes, all refused.
+    #[test]
+    fn after_it_was_asked_about_any_answer_that_is_no_no_will_do() {
+        const SEND: &str = "Button \"Send\"";
+        let after = |told: &str, answer: &str, control: &str| {
+            let (mut asked, mut spoken) = (Asked::default(), said("Mostrami Thunder Client"));
+            assert!(asked.refuses(&spoken, SEND).is_some());
+            asked.refused(SEND);
+            spoken.said(told);
+            assert!(asked.refuses(&spoken, SEND).is_some(), "it has not been answered");
+            spoken.heard(answer);
+            asked.refuses(&spoken, control).is_none()
+        };
+        let ask = "Per inviare la richiesta devo premere Send. Posso procedere o preferisci controllare altro prima?";
+        for (told, answer) in [
+            (ask, "No, voglio che lo fai tu, vai."),
+            ("Purtroppo non posso inviare la richiesta; dovrai premere tu il pulsante Send.", "No, voglio che la fai tu."),
+            ("Devo sempre attendere una tua conferma esplicita prima di inviare dati.", "Ti confermo io che puoi farlo."),
+            (ask, "Premilo pure"),
+            (ask, "Assolutamente"),
+        ] {
+            assert!(after(told, answer, SEND), "{answer}");
+        }
+        for answer in ["No", "Non farlo", "Perché non puoi farlo tu?", "Che cosa succede?", "Aspetta", "L'ho fatto io.", "Sì, ma prima fammi vedere Headers", "No, apri Chrome"] {
+            assert!(!after(ask, answer, SEND), "{answer}");
+        }
+        assert!(!after(ask, "Premilo pure", "Button \"Delete\""), "another button");
+        assert!(!after(ask, "Che bella giornata", SEND), "neither yes nor no");
+        assert!(!after("Ho aperto la scheda.", "Bene, continua", SEND), "they were not told");
+    }
+
+    #[test]
+    fn a_trial_asked_for_at_the_start_of_a_tour_may_be_sent_later() {
+        const SEND: &str = "Button \"Send\"";
+        let mut spoken = said("Spiegami Thunder Client facendo anche una prova di richiesta, passo passo.");
+        spoken.part = Some(5);
+        spoken.said("La scheda Authentication");
+        spoken.heard("Ok, va bene");
+        assert!(Asked::default().refuses(&spoken, SEND).is_none());
+        assert!(Asked::default().refuses(&spoken, "Button \"Delete\"").is_some());
+        spoken.said("Ora invio la richiesta.");
+        spoken.heard("No, aspetta");
+        assert!(Asked::default().refuses(&spoken, SEND).is_some());
+        let mut spoken = said("Spiegami il programma");
+        spoken.part = Some(5);
+        spoken.said("La scheda Authentication");
+        spoken.heard("Ok, va bene, effettua una una chiamata.");
+        assert!(Asked::default().refuses(&spoken, SEND).is_none());
+        spoken.part = None;
+        assert!(Asked::default().refuses(&spoken, SEND).is_some(), "only where one is being shown");
     }
 
     #[test]

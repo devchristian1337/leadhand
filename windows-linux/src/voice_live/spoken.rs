@@ -45,6 +45,26 @@ const YES: [&str; 20] = [
     "sì", "si", "sí", "yes", "yeah", "yep", "ok", "okay", "certo", "vai", "bene", "sure", "please", "ja", "oui", "sim", "fallo", "네", "да", "はい",
 ];
 
+/// A yes in more words than one: "ti do il consenso, procedi".
+const CONSENT: [&str; 14] = [
+    "consens", "acconsent", "autorizz", "permess", "conferm", "proced", "proceed", "confirm", "permission", "consent", "authoriz", "autoris", "d'accord",
+    "agree",
+];
+/// How a sentence goes that has a yes in it and still is none.
+const NOT_YET: [&str; 14] = ["ma", "però", "but", "aspetta", "wait", "prima", "first", "dopo", "later", "invece", "instead", "pero", "mais", "aber"];
+/// "No, voglio che lo fai tu": a no to doing it themselves.
+const YOU_DO_IT: [&str; 9] = ["tu", "fallo", "falla", "farlo", "farla", "procedi", "you", "tú", "toi"];
+/// Beginnings of other words that are for it.
+const FOR_IT: [&str; 10] = ["prem", "pure", "assolut", "cert", "vogl", "press", "absolut", "want", "claro", "natur"];
+/// They want it left alone.
+const LEAVE_IT: [&str; 12] = ["ferm", "basta", "stop", "annull", "lascia", "smett", "cancel", "leave", "niente", "nothing", "faccio", "fatto"];
+/// "Effettua una chiamata": the words beside it that ask for one.
+const MAKE: [&str; 14] = [
+    "effettu", "fai", "fammi", "fare", "facci", "esegu", "lancia", "manda", "invia", "make", "run", "send", "do", "execute",
+];
+/// The most words a yes has.
+const LONGEST_YES: usize = 12;
+
 /// Beginnings of the words that ask to be taught something.
 const TEACH: [&str; 16] = [
     "spieg", "guidam", "insegn", "illustra", "annot", "capire", "impar", "explain", "teach", "tutorial", "learn", "expliq", "explic", "erklär", "enseñ",
@@ -129,6 +149,12 @@ impl Spoken {
         }
     }
 
+    /// The part, its section and how much was said, all at once: locked for
+    /// each in one statement, the second waits for the first forever.
+    pub fn tour(&self) -> (Option<usize>, Option<String>, usize) {
+        (self.part, self.section.clone(), self.told)
+    }
+
     pub fn said(&mut self, text: &str) {
         self.since.push_str(text);
         self.told += text.trim().len();
@@ -141,9 +167,45 @@ impl Spoken {
     }
 
     /// Whether they asked for a trial call to be made: that is the yes to
-    /// sending it.
+    /// sending it, also when they have said something else since on the same
+    /// tour. There, any call they ask for is one: "effettua una chiamata".
     pub fn wants_a_call(&self) -> bool {
-        trial_call(&self.person, true)
+        let words = words(&self.person);
+        let starts = |word: &String, stems: &[&str]| stems.iter().any(|stem| word.starts_with(stem));
+        let asks = || {
+            words.iter().enumerate().any(|(at, word)| {
+                let before = &words[at.saturating_sub(5)..at];
+                starts(word, &MADE) && before.iter().any(|word| starts(word, &MAKE)) && !before.iter().any(|word| NOT.contains(&word.as_str()))
+            })
+        };
+        trial_call(&self.person, true) || self.part.is_some() && (asks() || self.example.as_ref().is_some_and(|said| trial_call(said, true)) && !self.objects())
+    }
+
+    /// Whether what they said last is a no, a question, or not yet.
+    fn objects(&self) -> bool {
+        let words = words(&self.person);
+        let is = |word: &String, list: &[&str]| list.contains(&word.as_str());
+        // "No" to doing it themselves is a yes.
+        let rest = match words.split_first() {
+            Some((no, rest)) if no == "no" && rest.iter().any(|word| is(word, &YOU_DO_IT)) => rest,
+            _ => &words,
+        };
+        self.person.trim_end().ends_with('?')
+            || rest.iter().any(|word| is(word, &NOT) || is(word, &NOT_YET) || LEAVE_IT.iter().any(|stem| word.starts_with(stem)))
+    }
+
+    /// Whether their answer to being told that something needs their yes lets
+    /// it be done. What a yes sounds like is the model's to hear: it asks for
+    /// the same thing again. Here it is only made sure that they were told of
+    /// this, by the beginnings of its words, and did not object. Not to object
+    /// is enough only for the call of a tour: for all else they are for it.
+    pub fn lets(&self, stems: &[&str]) -> bool {
+        let a_call = self.part.is_some() && stems.contains(&"send");
+        let for_it = words(&self.person).iter().any(|word| {
+            YES.contains(&word.as_str()) || YOU_DO_IT.contains(&word.as_str()) || FOR_IT.iter().chain(&CONSENT).any(|stem| word.starts_with(stem))
+        });
+        let told = words(&self.before).iter().any(|word| stems.iter().chain(&CONSENT).any(|stem| word.starts_with(stem)));
+        told && (for_it || a_call) && !self.person.trim().is_empty() && !self.objects()
     }
 
     /// The last thing it said is a question, not answered yet.
@@ -185,10 +247,16 @@ impl Spoken {
         names(&self.person) || self.agrees() && names(&self.before)
     }
 
-    /// A short yes to a question.
+    /// A yes to a question. A short one may be any of these words; a longer one
+    /// has to begin with it or to speak of consent, and take nothing back.
     fn agrees(&self) -> bool {
         let words = words(&self.person);
-        words.len() <= 5 && words.iter().any(|word| YES.contains(&word.as_str())) && !words.iter().any(|word| word == "no") && self.before.contains('?')
+        let yes = |word: &String| YES.contains(&word.as_str());
+        let consents = words.iter().any(|word| CONSENT.iter().any(|stem| word.starts_with(stem)));
+        let short = words.len() <= 5 && (words.iter().any(yes) || consents);
+        let long = words.len() <= LONGEST_YES && (consents || words.first().is_some_and(yes));
+        let but = words.iter().any(|word| NOT.contains(&word.as_str()) || NOT_YET.contains(&word.as_str()));
+        (short || long) && !but && self.before.contains('?')
     }
 
     /// Whether the person asked for something to be closed, or said yes when
@@ -223,6 +291,34 @@ mod tests {
         ] {
             assert!(!wants(other), "{other}");
         }
+    }
+
+    // Told "Sì, ti do il consenso, procedi", it was refused twice: six words.
+    #[test]
+    fn a_yes_may_be_a_whole_sentence_but_takes_nothing_back() {
+        let sends = |question: &str, answer: &str| {
+            let mut spoken = Spoken::default();
+            spoken.heard("Spiegami Thunder Client");
+            spoken.said(question);
+            spoken.heard(answer);
+            spoken.wants(&["send", "invia"])
+        };
+        let asked = "Provo a inviare la richiesta al server, ma ho bisogno del tuo consenso per procedere: mi dai l'autorizzazione?";
+        for yes in ["Sì, ti do il consenso, procedi.", "Sì", "Procedi pure", "Hai il mio permesso", "Certo, vai avanti e fai pure la prova", "Yes, you have my permission"] {
+            assert!(sends(asked, yes), "{yes}");
+        }
+        for no in [
+            "No, non ti do il consenso",
+            "Non procedere",
+            "Sì, ma prima spiegami il metodo",
+            "Aspetta, non ho ancora deciso",
+            "Dimmi prima che cosa fa",
+            "Sì adesso però voglio vedere le raccolte e poi anche gli ambienti e tutto il resto",
+        ] {
+            assert!(!sends(asked, no), "{no}");
+        }
+        assert!(!sends("Vuoi che apra le raccolte?", "Sì, ti do il consenso, procedi."), "to something else");
+        assert!(!sends("Il pulsante serve a inviare la richiesta.", "Sì, procedi."), "it was not asked");
     }
 
     // As it happened on 25 December 2026.

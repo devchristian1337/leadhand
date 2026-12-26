@@ -57,6 +57,8 @@ const SILENT_FOR: Duration = Duration::from_secs(15);
 const STUCK_FOR: Duration = Duration::from_secs(8);
 /// After an answer to somebody who wants to be taught it all, the silence
 /// before the model is asked whether that was all.
+/// They may have asked for the end of a tour this long ago.
+const SPOKE_LATELY: Duration = Duration::from_secs(20);
 const MORE_AFTER: Duration = Duration::from_millis(2500);
 /// How long the person waits for any answer before the model is told that
 /// they do. "Perché non l'hai fatto?" got none, however long they waited.
@@ -868,6 +870,13 @@ not, say nothing. Do not speak of this message."
                 Ok(self.tour.as_ref().map(Tour::begin).unwrap_or_default())
             }
             _ => {
+                // It once ended one by itself, half way through.
+                let lately = self.voice.is_some_and(|(_, until)| now.saturating_duration_since(until) < SPOKE_LATELY);
+                if let Some(tour) = self.tour.as_mut().filter(|_| !lately)
+                    && tour.goes_on()
+                {
+                    return Err(format!("not ended: they did not ask to stop. Go on with {}", tour.place()));
+                }
                 self.set_tour(None);
                 Ok("the tour is over. Now do what they asked for, if anything".to_string())
             }
@@ -1611,6 +1620,11 @@ mod tests {
                 rig.stopped.store(true, Ordering::SeqCst);
                 rig.until("it stopped", |status| status.mood == Mood::Stopped);
             } else {
+                // By itself it does not end; when they have just spoken, it does.
+                tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "d", "name": "end_tour" }] } }));
+                assert!(next(&mut peer)["toolResponse"]["functionResponses"][0]["response"]["error"].as_str().unwrap().contains("part 1 of 2"));
+                rig.input.send(Input::Mic(vec![9000; 320])).unwrap();
+                next(&mut peer);
                 tell(&mut peer, json!({ "toolCall": { "functionCalls": [{ "id": "e", "name": "end_tour" }] } }));
                 assert_eq!(next(&mut peer)["toolResponse"]["functionResponses"][0]["id"], "e");
             }
@@ -2351,10 +2365,10 @@ mod tests {
     }
 
     /// Say `ask` aloud, once, to the whole session with the real model in a
-    /// world made up here, and "Sì, procedi" whenever it asks something.
+    /// world made up here, and `yes` whenever it asks something.
     /// Whether everything was done within the time there is.
-    fn taught(world: &mut dyn World, ask: &str) -> bool {
-        let (ask, yes) = (spoken_aloud(ask), spoken_aloud("Sì, procedi."));
+    fn taught(world: &mut dyn World, ask: &str, yes: &str) -> bool {
+        let (ask, yes) = (spoken_aloud(ask), spoken_aloud(yes));
         let key = key::load().expect(key::HOW_TO);
         let (input, inputs) = input_channel().unwrap();
         let wake = Arc::clone(&input.wake);
@@ -2407,9 +2421,9 @@ mod tests {
                 reading += 1;
                 let outcomes = job.calls.into_iter().map(|call| {
                     let window = world.window();
-                    let (part, section) = (lock(&spoken).part, lock(&spoken).section.clone());
+                    let (part, section, _) = lock(&spoken).tour();
                     let control = hands::presses(&call).then(|| pressed_id(&window, &call.args).ok().and_then(|id| world.control(&id))).flatten();
-                    let refusal = control.as_ref().and_then(|control| wanted.refuses(&lock(&spoken), control)).map(|refusal| refusal.why);
+                    let refusal = control.as_ref().and_then(|control| hands::not_asked(&mut wanted, &spoken, control));
                     let on = hands::drawn_on(&call);
                     let refusal = refusal.or_else(|| control.as_ref().and_then(|_| cover.hurries(part, lock(&spoken).told)));
                     let refusal = refusal.or_else(|| (call.name == "annotate").then(|| cover.refuses(part, section.as_deref(), &window, &on)).flatten());
@@ -2442,7 +2456,7 @@ mod tests {
     fn the_real_model_explains_a_whole_program_unasked() {
         let mut world = FakeClient::default();
         let ask = "In Visual Studio Code ho aperto Thunder Client. Spiegami tutto il programma, ogni sezione, passo passo, con le annotazioni a schermo.";
-        assert!(taught(&mut world, ask), "{:?}", world.shown);
+        assert!(taught(&mut world, ask, "Sì, procedi."), "{:?}", world.shown);
     }
 
     /// Asked for a test call, it explained the Send button and never pressed it.
@@ -2450,8 +2464,17 @@ mod tests {
     #[ignore = "talks to the real model"]
     fn the_real_model_goes_through_an_example_to_the_end() {
         let mut world = FakeRequest::default();
-        let ask = "Voglio che mi spieghi dall'inizio alla fine come funziona Thunder Client, l'estensione che vedi aperta, e voglio che mi fai una chiamata di test e mi spieghi tutto quanto.";
-        assert!(taught(&mut world, ask), "sent {}, {:?}", world.sent, world.shown);
+        let ask = "In Visual Studio Code ho aperto Thunder Client. Fammi una chiamata di test, e poi spiegami tutto il risultato, ogni scheda.";
+        assert!(taught(&mut world, ask, "Sì, procedi."), "sent {}, {:?}", world.sent, world.shown);
+    }
+
+    /// Told "No, voglio che lo fai tu, vai", it said that a policy forbids it.
+    #[test]
+    #[ignore = "talks to the real model"]
+    fn the_real_model_does_it_once_it_was_let() {
+        let mut world = FakeRequest { shown: [true; 3], ..FakeRequest::default() };
+        let ask = "In Visual Studio Code ho aperto Thunder Client. Fammi vedere che risposta arriva da quell'indirizzo.";
+        assert!(taught(&mut world, ask, "No, voglio che lo fai tu, vai."), "it was not sent");
     }
 
     /// `text` in an Italian voice of Windows, as the microphone would give it,

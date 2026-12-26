@@ -929,7 +929,7 @@ pub fn presses(call: &Call) -> bool {
 
 /// Why this press is not made (`asked`), once what they said has had the time
 /// to be written down.
-fn not_asked(wanted: &mut Wanted, spoken: &Mutex<Spoken>, control: &str) -> Option<String> {
+pub fn not_asked(wanted: &mut Wanted, spoken: &Mutex<Spoken>, control: &str) -> Option<String> {
     let began = Instant::now();
     loop {
         let refusal = wanted.refuses(&lock(spoken), control)?;
@@ -1390,7 +1390,7 @@ fn work(
                 }
                 let control = on.filter(|_| presses(call));
                 if control.is_some() {
-                    let (part, told) = (lock(spoken).part, lock(spoken).told);
+                    let (part, _, told) = lock(spoken).tour();
                     if let Some(why) = cover.hurries(part, told) {
                         return Err(why);
                     }
@@ -1431,7 +1431,7 @@ fn work(
                         reach.tool("get_app_state", args).map(|said| said + more)
                     }
                     "annotate" => {
-                        let (part, section) = (lock(spoken).part, lock(spoken).section.clone());
+                        let (part, section, _) = lock(spoken).tour();
                         let ids = drawn_on(call);
                         if let Some(why) = cover.refuses(part, section.as_deref(), &reach.outline, &ids) {
                             return Err(why);
@@ -1587,6 +1587,48 @@ mod tests {
             let looks = crate::tools::is_read_only(hand.name);
             // Drawing and pointing change nothing in any app.
             assert!(hand.acts != looks || hand.name == "annotate" || hand.name == "point_at", "{}: acts is wrong", hand.name);
+        }
+    }
+
+    /// As the tools ask it: refused, told of it, answered, and let.
+    #[test]
+    fn a_refused_press_is_made_once_they_have_agreed() {
+        let (mut wanted, spoken) = (Wanted::default(), Mutex::new(Spoken::default()));
+        let send = "Button \"Send\"";
+        lock(&spoken).heard("Fammi vedere che risposta arriva.");
+        assert!(not_asked(&mut wanted, &spoken, send).unwrap().contains("in whatever words"));
+        lock(&spoken).said("Posso procedere con l'invio della richiesta?");
+        assert!(not_asked(&mut wanted, &spoken, send).is_some(), "not answered yet");
+        lock(&spoken).heard("No, voglio che lo fai tu. Vai.");
+        assert!(not_asked(&mut wanted, &spoken, send).is_none());
+    }
+
+    // The first drawing or press on a tour stopped the whole session for good:
+    // what was said was locked twice in one statement. Neither of these gets
+    // as far as an app, but both go through all that is asked before.
+    #[test]
+    fn drawing_and_pressing_on_a_tour_get_an_answer() {
+        let browser = BrowserBridge::inert();
+        for call in [
+            call("annotate", json!({ "annotations": [{ "kind": "highlight", "element_id": "e1" }] })),
+            call("invoke_menu", json!({ "app": "no app is called this", "path": ["Nothing"] })),
+            call("get_app_state", json!({ "app": "no app is called this" })),
+        ] {
+            let name = call.name.clone();
+            let spoken = Arc::new(Mutex::new(Spoken::default()));
+            lock(&spoken).part = Some(0);
+            lock(&spoken).section = Some("Env".into());
+            let (jobs, work_in) = channel();
+            let (answers, answered) = channel();
+            let (heard, browser) = (Arc::clone(&spoken), browser.clone());
+            thread::spawn(move || {
+                let reach = Reach::new(false, browser.clone(), LettingGo::new(&browser));
+                work(false, reach, &Mutex::new(None), &Mutex::default(), &heard, &work_in, &|done| drop(answers.send(done)));
+            });
+            jobs.send(Work::Run(Job { calls: vec![call], link: 1, reading: 0 })).unwrap();
+            let done = answered.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{name}: no answer"));
+            assert!(done.outcomes[0].1.is_err(), "{name}: {:?}", done.outcomes);
+            assert!(spoken.try_lock().is_ok(), "{name}");
         }
     }
 

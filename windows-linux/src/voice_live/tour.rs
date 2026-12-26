@@ -17,6 +17,9 @@ const AFTER_THEM: Duration = Duration::from_secs(4);
 /// After it asked them something. It may also ask what it was told not to,
 /// whether to go on, and then they need not say.
 const FOR_AN_ANSWER: Duration = Duration::from_secs(12);
+/// The same in a step that is to be done: it needs their yes, and asked three
+/// times in half a minute instead of waiting for it.
+const FOR_THEIR_YES: Duration = Duration::from_secs(45);
 /// Their words are written down a moment after the model has heard them: the
 /// request for the tour itself is not an interruption of it.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
@@ -38,7 +41,7 @@ do not ask whether to go on";
 const DO: &str = "This is to be done for real, not described: work the app itself with your tools, choose from the list, fill in the field, press \
 the button. Say in a sentence what you do and why, do it, read the app, and then draw on what came of it and explain that aloud to somebody \
 who has never seen it. Use harmless values, such as a GET to the address that is there. If a tool says that it needs their yes, ask for it in \
-one short question. Keep to the language you have been speaking, say nothing of this message, and do not ask whether to go on";
+one short question, and wait. To change what a field holds use set_value, and leave it when it is right already. Keep to the language you have been speaking, say nothing of this message, and do not ask whether to go on";
 
 /// What the model is told when nothing is going on.
 #[derive(Debug, PartialEq)]
@@ -82,11 +85,13 @@ pub struct Tour {
     talked: bool,
     /// The last thing it said is a question.
     asked: bool,
+    /// It was kept from ending this by itself.
+    kept: bool,
 }
 
 impl Tour {
     pub fn new(args: &Value, now: Instant) -> Result<Self, String> {
-        let mut tour = Self { parts: Vec::new(), at: 0, began: now, shown: false, said: false, acted: false, urged: 0, again: false, rounds: 0, silent: 0, offered: Vec::new(), offering: Vec::new(), talked: false, asked: false };
+        let mut tour = Self { parts: Vec::new(), at: 0, began: now, shown: false, said: false, acted: false, urged: 0, again: false, rounds: 0, silent: 0, offered: Vec::new(), offering: Vec::new(), talked: false, asked: false, kept: false };
         tour.add(args);
         if tour.parts.is_empty() {
             return Err("say in parts which sections there are to explain, in order, and in try_out what is to be done".into());
@@ -162,6 +167,12 @@ impl Tour {
         }
     }
 
+    /// Asked by the model to end although nobody spoke: whether it goes on
+    /// instead. Once: it may know better.
+    pub fn goes_on(&mut self) -> bool {
+        !self.talked && !std::mem::replace(&mut self.kept, true)
+    }
+
     /// Which part this is, from 0.
     pub fn at(&self) -> usize {
         self.at
@@ -176,6 +187,7 @@ impl Tour {
     pub fn pause(&self) -> Duration {
         match (self.talked, self.asked) {
             (true, false) => AFTER_THEM,
+            (_, true) if self.parts[self.at].step => FOR_THEIR_YES,
             (_, true) => FOR_AN_ANSWER,
             _ => BREATH,
         }
@@ -360,6 +372,8 @@ mod tests {
         let text = talk(&mut tour);
         assert!(text.contains("part 3 of 4") && text.contains("for real"), "{text}");
         assert_eq!(tour.section(), None);
+        tour.said("Posso premere Invia?");
+        assert_eq!(tour.pause(), FOR_THEIR_YES);
         assert!(talk(&mut tour).contains("only talked about part 3 of 4"));
         tour.acted();
         assert!(talk(&mut tour).contains("part 4 of 4, Press Send"));
